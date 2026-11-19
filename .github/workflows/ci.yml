@@ -36,6 +36,9 @@ jobs:
       - name: Lint
         run: uv run --group dev ruff check .
 
+      - name: Format
+        run: uv run --group dev ruff format --check .
+
       - name: Type check
         run: uv run --group dev ty check --error-on-warning src tests
 
