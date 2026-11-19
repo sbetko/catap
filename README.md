@@ -130,8 +130,10 @@ metadata, and Core Audio timing metadata:
 ```python
 from catap import AudioBuffer, record_process
 
+
 def on_buffer(buffer: AudioBuffer) -> None:
     print(buffer.frame_count, buffer.format.sample_rate, buffer.input_sample_time)
+
 
 session = record_process("Safari", on_buffer=on_buffer)
 session.record_for(5)
@@ -149,11 +151,13 @@ from catap import AudioBuffer, record_process
 stop_requested = Event()
 frames_received = 0
 
+
 def on_buffer(buffer: AudioBuffer) -> None:
     global frames_received
     frames_received += buffer.frame_count
     if frames_received >= buffer.format.sample_rate * 5:
         stop_requested.set()
+
 
 session = record_process("Safari", on_buffer=on_buffer)
 session.start()
@@ -214,9 +218,9 @@ from catap import (
     record_system_audio,
 )
 
-record_processes(["Safari", "Music"], "both.wav")       # one mixed tap
+record_processes(["Safari", "Music"], "both.wav")  # one mixed tap
 record_system_audio("mix.wav", exclude=["Zoom"], mono=True)
-record_device("MacBook Pro Speakers", "speakers.wav")   # one device stream
+record_device("MacBook Pro Speakers", "speakers.wav")  # one device stream
 record_processes(["Safari"], "s.wav", mute=TapMuteBehavior.MUTED_WHEN_TAPPED)
 
 # macOS 26+: tap by bundle ID; the tap re-attaches if the app restarts.
@@ -272,8 +276,8 @@ A running session's tap can be modified without interrupting the capture:
 ```python
 session = record_processes(["Safari"], "out.wav")
 session.start()
-session.set_processes(["Safari", "Music"])   # add Music mid-capture
-session.set_mute_behavior(True)              # mute the apps mid-capture
+session.set_processes(["Safari", "Music"])  # add Music mid-capture
+session.set_mute_behavior(True)  # mute the apps mid-capture
 session.stop()
 ```
 
@@ -295,12 +299,14 @@ dispatcher thread (never the HAL thread):
 ```python
 from catap import events
 
+
 def on_change(event: events.AudioPropertyEvent) -> None:
     print("audio processes changed", event.selector_fourcc)
 
+
 with events.watch_audio_processes(on_change):
     ...  # also: watch_audio_taps, watch_audio_devices,
-         # watch_default_output_device, watch_tap, watch_property
+    # watch_default_output_device, watch_tap, watch_property
 ```
 
 The CLI equivalent is `catap watch`.

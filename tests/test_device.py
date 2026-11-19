@@ -145,9 +145,7 @@ def test_list_audio_devices_returns_stream_metadata(
         assert struct_type is AudioStreamBasicDescription
         return stream_formats[object_id]
 
-    monkeypatch.setattr(
-        device_module, "_get_audio_object_ids", _get_audio_object_ids
-    )
+    monkeypatch.setattr(device_module, "_get_audio_object_ids", _get_audio_object_ids)
     monkeypatch.setattr(
         device_module, "_get_audio_object_property", _get_audio_object_property
     )
@@ -278,9 +276,7 @@ def test_find_audio_device_by_name_matches_exact_uid_after_name_check(
         is_default_output=False,
         is_default_system_output=False,
     )
-    monkeypatch.setattr(
-        device_module, "list_audio_devices", lambda: [speaker, monitor]
-    )
+    monkeypatch.setattr(device_module, "list_audio_devices", lambda: [speaker, monitor])
 
     assert device_module.find_audio_device_by_name("speaker-main") is speaker
 
@@ -296,6 +292,9 @@ def test_get_object_id_property_returns_none_for_short_payloads(
         lambda object_id, selector, scope=0: payload,
     )
 
-    assert device_module._get_object_id_property(
-        device_module.kAudioHardwarePropertyDefaultOutputDevice
-    ) is None
+    assert (
+        device_module._get_object_id_property(
+            device_module.kAudioHardwarePropertyDefaultOutputDevice
+        )
+        is None
+    )

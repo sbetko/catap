@@ -134,11 +134,7 @@ def test_editable_build_generates_bundled_native_library(tmp_path: Path) -> None
         )
 
     bundled_library = (
-        editable_project
-        / "src"
-        / "catap"
-        / "native"
-        / "libcatap_coreaudio.dylib"
+        editable_project / "src" / "catap" / "native" / "libcatap_coreaudio.dylib"
     )
     assert not bundled_library.exists()
 
@@ -182,11 +178,7 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
         )
 
     generated_library = (
-        source_project
-        / "src"
-        / "catap"
-        / "native"
-        / "libcatap_coreaudio.dylib"
+        source_project / "src" / "catap" / "native" / "libcatap_coreaudio.dylib"
     )
     generated_library.parent.mkdir(parents=True, exist_ok=True)
     generated_library.write_bytes(b"editable build output")
@@ -195,8 +187,7 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
         [
             sys.executable,
             "-c",
-            "from setuptools.build_meta import build_sdist; "
-            "build_sdist('dist')",
+            "from setuptools.build_meta import build_sdist; build_sdist('dist')",
         ],
         cwd=source_project,
         capture_output=True,

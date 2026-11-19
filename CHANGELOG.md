@@ -201,8 +201,8 @@ through macOS 26.
 
   ```python
   # Before
-  def on_data(data: bytes, num_frames: int) -> None:
-      ...
+  def on_data(data: bytes, num_frames: int) -> None: ...
+
 
   # After
   def on_buffer(buffer: AudioBuffer) -> None:

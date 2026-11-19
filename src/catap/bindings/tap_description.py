@@ -226,9 +226,7 @@ class TapDescription:
     @process_restore_enabled.setter
     def process_restore_enabled(self, value: bool) -> None:
         if not _supports_selector(self._desc, b"setProcessRestoreEnabled:"):
-            raise RuntimeError(
-                "Tap process restore requires macOS 26 or later"
-            )
+            raise RuntimeError("Tap process restore requires macOS 26 or later")
         self._desc.setProcessRestoreEnabled_(value)
 
     @property

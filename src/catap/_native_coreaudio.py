@@ -294,9 +294,7 @@ class NativeAudioRing:
             source_buffer = (ctypes.c_ubyte * byte_count).from_buffer_copy(raw_data)
             source = ctypes.cast(source_buffer, ctypes.c_void_p)
         flags = (
-            CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME
-            if input_sample_time is not None
-            else 0
+            CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME if input_sample_time is not None else 0
         )
         return int(
             self._library.cdll.catap_audio_ring_try_write(

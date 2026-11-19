@@ -215,8 +215,7 @@ def test_find_process_by_pid_returns_none_for_unknown_pid(
     def _translate(object_id: int, selector: int, qualifier: object) -> int:
         assert object_id == process_module.kAudioObjectSystemObject
         assert (
-            selector
-            == process_module.kAudioHardwarePropertyTranslatePIDToProcessObject
+            selector == process_module.kAudioHardwarePropertyTranslatePIDToProcessObject
         )
         assert qualifier.value == 4242  # ty: ignore[unresolved-attribute]
         return process_module.kAudioObjectUnknown
@@ -269,8 +268,7 @@ def test_find_process_by_pid_builds_process_from_translated_id(
     def _translate(object_id: int, selector: int, qualifier: object) -> int:
         assert object_id == process_module.kAudioObjectSystemObject
         assert (
-            selector
-            == process_module.kAudioHardwarePropertyTranslatePIDToProcessObject
+            selector == process_module.kAudioHardwarePropertyTranslatePIDToProcessObject
         )
         assert qualifier.value == 9001  # ty: ignore[unresolved-attribute]
         return 41

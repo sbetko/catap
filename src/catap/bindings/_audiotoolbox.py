@@ -135,9 +135,7 @@ def make_linear_pcm_asbd(
     """Create an interleaved linear PCM AudioStreamBasicDescription."""
     bytes_per_sample = bits_per_sample // 8
     flags = kAudioFormatFlagIsPacked | (
-        kAudioFormatFlagIsFloat
-        if is_float
-        else kAudioFormatFlagIsSignedInteger
+        kAudioFormatFlagIsFloat if is_float else kAudioFormatFlagIsSignedInteger
     )
     bytes_per_frame = num_channels * bytes_per_sample
     return AudioStreamBasicDescription(

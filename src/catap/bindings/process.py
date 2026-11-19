@@ -59,9 +59,7 @@ class AmbiguousAudioProcessError(LookupError):
             for process in self.matches[:5]
         )
         if len(self.matches) > 5:
-            formatted_matches = (
-                f"{formatted_matches}, and {len(self.matches) - 5} more"
-            )
+            formatted_matches = f"{formatted_matches}, and {len(self.matches) - 5} more"
 
         super().__init__(
             f"Multiple audio processes match '{query}': {formatted_matches}"
