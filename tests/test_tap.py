@@ -225,9 +225,7 @@ def test_get_tap_format_maps_interleaved_float_stream_description(
         assert struct_type is AudioStreamBasicDescription
         return asbd
 
-    monkeypatch.setattr(
-        tap_module, "_get_audio_object_struct_property", _get_struct
-    )
+    monkeypatch.setattr(tap_module, "_get_audio_object_struct_property", _get_struct)
 
     stream_format = tap_module.get_tap_format(321)
 
@@ -281,9 +279,7 @@ def test_get_tap_format_raises_audio_tap_not_found_for_bad_object(
     monkeypatch.setattr(
         tap_module,
         "_get_audio_object_struct_property",
-        lambda object_id, selector, struct_type: (_ for _ in ()).throw(
-            stale_error
-        ),
+        lambda object_id, selector, struct_type: (_ for _ in ()).throw(stale_error),
     )
 
     with pytest.raises(
@@ -393,9 +389,7 @@ def test_find_tap_by_uid_falls_back_to_listing_when_translation_fails(
     monkeypatch.setattr(
         tap_module,
         "_translate_qualifier",
-        lambda object_id, selector, qualifier: (_ for _ in ()).throw(
-            translate_error
-        ),
+        lambda object_id, selector, qualifier: (_ for _ in ()).throw(translate_error),
     )
     monkeypatch.setattr(tap_module, "list_audio_taps", lambda: [fallback_tap])
 

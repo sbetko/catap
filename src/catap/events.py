@@ -55,9 +55,7 @@ def _selector_to_int(selector: int | str) -> int:
         return selector
     encoded = selector.encode("latin-1")
     if len(encoded) != 4:
-        raise ValueError(
-            f"Property selectors must be 4 characters, got {selector!r}"
-        )
+        raise ValueError(f"Property selectors must be 4 characters, got {selector!r}")
     return int.from_bytes(encoded, "big")
 
 
@@ -113,9 +111,7 @@ class AudioPropertyWatch:
         self._callback = callback
         self._scope = scope
         self._element = element
-        self._events: queue.SimpleQueue[AudioPropertyEvent | None] = (
-            queue.SimpleQueue()
-        )
+        self._events: queue.SimpleQueue[AudioPropertyEvent | None] = queue.SimpleQueue()
         self._registered_selectors: list[int] = []
         self._closed = False
         self._close_lock = threading.Lock()

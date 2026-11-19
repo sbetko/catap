@@ -153,12 +153,7 @@ def test_get_property_bytes_raises_status_error(
     monkeypatch.setattr(
         coreaudio_module,
         "_AudioObjectGetPropertyData",
-        lambda object_id,
-        address,
-        qualifier_size,
-        qualifier_data,
-        actual_size,
-        buffer: 12,
+        lambda *_args: 12,
     )
 
     with pytest.raises(OSError, match="status 12") as exc_info:
@@ -201,12 +196,9 @@ def test_get_property_struct_raises_status_error(
     monkeypatch.setattr(
         coreaudio_module,
         "_AudioObjectGetPropertyData",
-        lambda object_id,
-        address,
-        qualifier_size,
-        qualifier_data,
-        actual_size,
-        value: 42,
+        lambda object_id, address, qualifier_size, qualifier_data, actual_size, value: (
+            42
+        ),
     )
 
     with pytest.raises(OSError, match="status 42") as exc_info:
@@ -281,12 +273,9 @@ def test_get_property_cfstring_raises_status_error(
     monkeypatch.setattr(
         coreaudio_module,
         "_AudioObjectGetPropertyData",
-        lambda object_id,
-        address,
-        qualifier_size,
-        qualifier_data,
-        actual_size,
-        value: 42,
+        lambda object_id, address, qualifier_size, qualifier_data, actual_size, value: (
+            42
+        ),
     )
 
     with pytest.raises(OSError, match="status 42") as exc_info:
@@ -495,12 +484,9 @@ def test_get_property_objc_object_raises_status_error(
     monkeypatch.setattr(
         coreaudio_module,
         "_AudioObjectGetPropertyData",
-        lambda object_id,
-        address,
-        qualifier_size,
-        qualifier_data,
-        actual_size,
-        value: 42,
+        lambda object_id, address, qualifier_size, qualifier_data, actual_size, value: (
+            42
+        ),
     )
 
     with pytest.raises(OSError, match="status 42") as exc_info:

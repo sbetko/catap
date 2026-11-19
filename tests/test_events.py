@@ -55,9 +55,7 @@ def _install_listeners(
     listeners: _RecordingListeners,
 ) -> None:
     monkeypatch.setattr(events_module, "_add_property_listener", listeners.add)
-    monkeypatch.setattr(
-        events_module, "_remove_property_listener", listeners.remove
-    )
+    monkeypatch.setattr(events_module, "_remove_property_listener", listeners.remove)
 
 
 def test_selector_fourcc_renders_printable_selector() -> None:
@@ -353,9 +351,7 @@ def test_close_treats_destroyed_object_listener_removal_as_success(
         raise stale_error
 
     monkeypatch.setattr(events_module, "_add_property_listener", listeners.add)
-    monkeypatch.setattr(
-        events_module, "_remove_property_listener", _remove_destroyed
-    )
+    monkeypatch.setattr(events_module, "_remove_property_listener", _remove_destroyed)
     monkeypatch.setattr(events_module, "_ABANDONED_LISTENER_PROCS", abandoned)
 
     watch = AudioPropertyWatch(12, ["tfmt"], lambda event: None)
@@ -597,9 +593,7 @@ def test_partial_registration_failure_removes_registered_listeners(
         listeners.add(object_id, selector, proc, scope, element)
 
     monkeypatch.setattr(events_module, "_add_property_listener", _add_then_fail)
-    monkeypatch.setattr(
-        events_module, "_remove_property_listener", listeners.remove
-    )
+    monkeypatch.setattr(events_module, "_remove_property_listener", listeners.remove)
     monkeypatch.setattr(events_module, "_ACTIVE_WATCHES", active_watches)
 
     with pytest.raises(OSError, match="second add failed"):
