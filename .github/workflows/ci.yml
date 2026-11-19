@@ -29,9 +29,15 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --group dev
+
+      - name: Check interpreter
+        run: |
+          uv run --group dev python -c "import sys; v = '%d.%d' % sys.version_info[:2]; print(sys.version); assert v == '${{ matrix.python-version }}', v"
 
       - name: Lint
         run: uv run --group dev ruff check .
