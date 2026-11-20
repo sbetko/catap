@@ -14,7 +14,11 @@ import pytest
 import catap._capture_engine as capture_module
 import catap.recorder as recorder_module
 from catap._multitrack import MultitrackAudioRecorder
-from catap._native_coreaudio import NativeAudioChunk
+from catap._native_coreaudio import (
+    NativeAudioChunk,
+    NativeAudioRingStats,
+    NativeCoreAudioRecorderStats,
+)
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.drift import DriftCompensationQuality
 
@@ -333,6 +337,173 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
     assert all("Dropped 1 audio buffer" in str(error) for error in worker_errors)
     assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
     assert recorder._accepted_frames == [1, 1]
+
+
+def _last_group() -> list[NativeAudioChunk]:
+    return [
+        NativeAudioChunk(b"\x01\x00", 1, 10.0, 0),
+        NativeAudioChunk(b"\x02\x00", 1, 10.0, 1),
+    ]
+
+
+class _RingRecorder(_ChunkRecorder):
+    def __init__(self) -> None:
+        super().__init__([])
+        self.closed = False
+
+    @property
+    def queued(self) -> list[NativeAudioChunk]:
+        return self._chunks
+
+    def stats(self) -> NativeCoreAudioRecorderStats:
+        return NativeCoreAudioRecorderStats(
+            captured_chunks=0,
+            captured_frames=0,
+            callback_failures=0,
+            last_error_status=0,
+            last_error_name="OK",
+            ring=NativeAudioRingStats(
+                slot_count=0,
+                slot_capacity=0,
+                queued_chunks=0,
+                dropped_chunks=0,
+                dropped_frames=0,
+                oversized_chunks=0,
+            ),
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_drain_delivers_group_landing_after_empty_read() -> None:
+    seen: list[tuple[int, bytes]] = []
+    recorder = MultitrackAudioRecorder(
+        [11, 12],
+        [None, None],
+        on_track_buffer=lambda track_index, buffer: seen.append(
+            (track_index, cast(Any, buffer).data)
+        ),
+    )
+    _start_test_workers(recorder)
+    stop_event = threading.Event()
+
+    class _LateCallbackRecorder(_RingRecorder):
+        fired = False
+
+        def read(self) -> NativeAudioChunk | None:
+            chunk = super().read()
+            if chunk is None and not self.fired:
+                # The final callback and the stop signal both land between
+                # this empty read and the drain loop's stop check.
+                self.fired = True
+                self.queued.extend(_last_group())
+                stop_event.set()
+            return chunk
+
+        def stats(self) -> NativeCoreAudioRecorderStats:
+            raise AssertionError("no failure poll is due once stop is set")
+
+    native = _LateCallbackRecorder()
+    done_event = threading.Event()
+    try:
+        recorder._drain_loop(
+            cast(Any, native),
+            stop_event,
+            threading.Event(),
+            done_event,
+        )
+    finally:
+        worker_errors = [
+            error
+            for worker in recorder._workers
+            for error in worker.drain_and_collect()
+        ]
+        for worker in recorder._workers:
+            worker.finalize(publish=False)
+
+    assert done_event.is_set()
+    assert recorder._drain_failures == []
+    assert native.queued == []
+    assert worker_errors == []
+    assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
+
+
+def test_drain_abort_skips_final_drain_after_stop() -> None:
+    class _UnexpectedReadRecorder:
+        def read(self) -> NativeAudioChunk | None:
+            raise AssertionError("native ring should not be read after abort")
+
+    recorder = MultitrackAudioRecorder(
+        [11, 12],
+        [None, None],
+        on_track_buffer=lambda track_index, buffer: None,
+    )
+    stop_event = threading.Event()
+    abort_event = threading.Event()
+    done_event = threading.Event()
+    stop_event.set()
+    abort_event.set()
+
+    recorder._drain_loop(
+        cast(Any, _UnexpectedReadRecorder()),
+        stop_event,
+        abort_event,
+        done_event,
+    )
+
+    assert done_event.is_set()
+    assert recorder._drain_failures == []
+    assert recorder.capture_failed is False
+
+
+def test_stop_signals_drain_only_after_device_stop() -> None:
+    seen: list[tuple[int, bytes]] = []
+    recorder = MultitrackAudioRecorder(
+        [11, 12],
+        [None, None],
+        on_track_buffer=lambda track_index, buffer: seen.append(
+            (track_index, cast(Any, buffer).data)
+        ),
+    )
+    native = _RingRecorder()
+
+    class _DeviceStopEngine:
+        drain_signalled_before_device_stop: bool | None = None
+
+        def stop(self, session: capture_module._TapCaptureSession) -> None:
+            stop_event = recorder._drain_stop_event
+            self.drain_signalled_before_device_stop = (
+                stop_event is None or stop_event.is_set()
+            )
+            # AudioDeviceStop doesn't return until the in-flight IOProc
+            # callback has written its buffer group to the ring.
+            native.queued.extend(_last_group())
+            session.started = False
+
+        def close(self, session: capture_module._TapCaptureSession) -> None:
+            session.started = False
+            session.io_proc_destroyed = True
+            session.aggregate_device_destroyed = True
+
+    engine = _DeviceStopEngine()
+    recorder._capture_engine = cast(Any, engine)
+    _start_test_workers(recorder)
+    recorder._capture_session = capture_module._TapCaptureSession(
+        55,
+        ctypes.c_void_p(77),
+        started=True,
+    )
+    recorder._native_recorder = cast(Any, native)
+    recorder._start_drain(cast(Any, native))
+
+    recorder.stop()
+
+    assert engine.drain_signalled_before_device_stop is False
+    assert native.queued == []
+    assert native.closed is True
+    assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
+    assert recorder.needs_cleanup is False
 
 
 def test_failed_capture_remains_unpublishable_across_cleanup_retry(

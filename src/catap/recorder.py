@@ -6,7 +6,6 @@ import contextlib
 import ctypes
 import math
 import threading
-import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _add_secondary_failure,
     _combine_errors,
+    _run_native_drain_loop,
     _translate_exception,
     _validate_max_pending_buffers,
     _validate_recording_target,
@@ -50,8 +50,6 @@ from catap.events import (
     kAudioTapPropertyFormat,
 )
 
-_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
-_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
 _NATIVE_SLOT_FRAME_CAPACITY = 16_384
 
 # Core Audio retains the IOProc and its client-data pointer until a matching
@@ -547,34 +545,18 @@ class AudioRecorder:
         abort_event: threading.Event,
         done_event: threading.Event,
     ) -> None:
-        next_failure_poll = 0.0
-        try:
-            while True:
-                drained = self._drain_native_recorder(
-                    native_recorder,
-                    abort_event,
-                )
-                if abort_event.is_set():
-                    return
-                if stop_event.is_set():
-                    return
-                now = time.monotonic()
-                if now >= next_failure_poll:
-                    self._poll_native_capture_failure(native_recorder)
-                    next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
-                if not drained:
-                    stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
-        except BaseException as exc:
-            failure = _translate_exception(
-                RuntimeError,
-                f"Native recorder drain failed: {exc}",
-                exc,
-            )
-            assert isinstance(failure, RuntimeError)
+        def record_failure(failure: RuntimeError) -> None:
             self._native_drain_failures.append(failure)
             self._capture_failure_event.set()
-        finally:
-            done_event.set()
+
+        _run_native_drain_loop(
+            stop_event,
+            abort_event,
+            done_event,
+            drain=lambda: self._drain_native_recorder(native_recorder, abort_event),
+            poll_failure=lambda: self._poll_native_capture_failure(native_recorder),
+            record_failure=record_failure,
+        )
 
     def _drain_native_recorder(
         self,

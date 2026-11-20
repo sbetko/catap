@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,6 +15,52 @@ _RecordingFailure: TypeAlias = OSError | RuntimeError
 _ErrorT = TypeVar("_ErrorT", bound=BaseException)
 
 _DEFAULT_MAX_PENDING_BUFFERS = 256
+_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
+_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
+
+
+def _run_native_drain_loop(
+    stop_event: threading.Event,
+    abort_event: threading.Event,
+    done_event: threading.Event,
+    *,
+    drain: Callable[[], bool],
+    poll_failure: Callable[[], None],
+    record_failure: Callable[[RuntimeError], None],
+) -> None:
+    """Drain audio from the native ring to the workers until stopped or aborted.
+
+    ``drain`` reads until the ring is empty or ``abort_event`` is set and
+    returns whether it read anything. On a clean stop, callers set ``stop_event``
+    only after stopping the audio device, so one final ``drain()`` pass catches
+    any last buffer written before the IOProc stopped. ``abort_event`` skips that
+    final pass.
+    """
+    next_failure_poll = 0.0
+    try:
+        while True:
+            drained = drain()
+            if abort_event.is_set():
+                return
+            if stop_event.is_set():
+                drain()
+                return
+            now = time.monotonic()
+            if now >= next_failure_poll:
+                poll_failure()
+                next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
+            if not drained:
+                stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
+    except BaseException as exc:
+        failure = _translate_exception(
+            RuntimeError,
+            f"Native recorder drain failed: {exc}",
+            exc,
+        )
+        assert isinstance(failure, RuntimeError)
+        record_failure(failure)
+    finally:
+        done_event.set()
 
 
 def _validate_recording_target(
