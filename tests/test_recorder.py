@@ -1396,6 +1396,123 @@ def test_native_drain_abort_skips_remaining_native_reads() -> None:
     assert recorder._native_drain_failures == []
 
 
+def test_native_drain_abort_skips_final_drain_after_stop() -> None:
+    class _UnexpectedReadRecorder(_InspectableNativeRecorder):
+        def read(self) -> object | None:
+            raise AssertionError("native ring should not be read after abort")
+
+    recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
+    stop_event = threading.Event()
+    abort_event = threading.Event()
+    done_event = threading.Event()
+    stop_event.set()
+    abort_event.set()
+
+    recorder._native_drain_loop(
+        cast(Any, _UnexpectedReadRecorder()),
+        stop_event,
+        abort_event,
+        done_event,
+    )
+
+    assert done_event.is_set()
+    assert recorder._native_drain_failures == []
+
+
+class _RingNativeRecorder(_InspectableNativeRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.queued: list[_FakeNativeChunk] = []
+
+    def read(self) -> object | None:
+        return self.queued.pop(0) if self.queued else None
+
+
+def test_native_drain_delivers_callback_landing_after_empty_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop_event = threading.Event()
+    late_chunk = _FakeNativeChunk(b"\x01" * 8, 1)
+
+    class _LateCallbackRecorder(_RingNativeRecorder):
+        fired = False
+
+        def read(self) -> object | None:
+            chunk = super().read()
+            if chunk is None and not self.fired:
+                # The final callback and the stop signal both land between
+                # this empty read and the drain loop's stop check.
+                self.fired = True
+                self.queued.append(late_chunk)
+                stop_event.set()
+            return chunk
+
+        def stats(self) -> _FakeNativeRecorderStats:
+            raise AssertionError("no failure poll is due once stop is set")
+
+    delivered: list[bytes] = []
+
+    def enqueue_audio_bytes(
+        data: bytes,
+        num_frames: int,
+        input_sample_time: float | None = None,
+    ) -> bool:
+        del num_frames, input_sample_time
+        delivered.append(data)
+        return True
+
+    recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
+    monkeypatch.setattr(recorder._worker, "enqueue_audio_bytes", enqueue_audio_bytes)
+    native_recorder = _LateCallbackRecorder()
+    done_event = threading.Event()
+
+    recorder._native_drain_loop(
+        cast(Any, native_recorder),
+        stop_event,
+        threading.Event(),
+        done_event,
+    )
+
+    assert done_event.is_set()
+    assert recorder._native_drain_failures == []
+    assert native_recorder.queued == []
+    assert delivered == [late_chunk.data]
+
+
+def test_stop_signals_native_drain_only_after_device_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native_recorder = _RingNativeRecorder()
+    buffers: list[PublicAudioBuffer] = []
+    recorder = AudioRecorder(123, on_buffer=buffers.append)
+
+    class _DeviceStopCaptureEngine(_LifecycleCaptureEngine):
+        drain_signalled_before_device_stop: bool | None = None
+
+        def stop(self, session: capture_module._TapCaptureSession) -> None:
+            stop_event = recorder._native_drain_stop_event
+            self.drain_signalled_before_device_stop = (
+                stop_event is None or stop_event.is_set()
+            )
+            # AudioDeviceStop doesn't return until the in-flight IOProc
+            # callback has written its buffer to the ring.
+            native_recorder.queued.append(
+                _FakeNativeChunk(struct.pack("<2f", 0.5, -0.5), 1)
+            )
+            super().stop(session)
+
+    engine = _DeviceStopCaptureEngine()
+    recorder._capture_engine = cast(Any, engine)
+    monkeypatch.setattr(recorder, "_create_native_recorder", lambda: native_recorder)
+
+    recorder.start()
+    recorder.stop()
+
+    assert engine.drain_signalled_before_device_stop is False
+    assert native_recorder.queued == []
+    assert [buffer.frame_count for buffer in buffers] == [1]
+
+
 def test_failed_start_does_not_clobber_existing_output_file(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
