@@ -204,11 +204,15 @@ class TapDescription:
         return [str(bundle_id) for bundle_id in ns_array] if ns_array else []
 
     @bundle_ids.setter
-    def bundle_ids(self, value: Sequence[str]) -> None:
+    def bundle_ids(self, value: str | Sequence[str]) -> None:
         if not _supports_selector(self._desc, b"setBundleIDs:"):
             raise RuntimeError(
                 "Tapping processes by bundle ID requires macOS 26 or later"
             )
+        # Treat a single string as one bundle ID (not characters), while
+        # keeping "" as an empty list.
+        if isinstance(value, str):
+            value = (value,) if value else ()
         self._desc.setBundleIDs_(NSArray.arrayWithArray_([str(b) for b in value]))
 
     @property

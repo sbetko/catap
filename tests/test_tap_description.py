@@ -328,6 +328,27 @@ def test_bundle_ids_round_trip_when_supported() -> None:
     assert tap_description.bundle_ids == ["com.apple.Music", "us.zoom.xos"]
 
 
+def test_bundle_ids_treats_bare_string_as_one_id() -> None:
+    if not tap_description_module.bundle_id_taps_supported():
+        pytest.skip("bundle-ID taps require macOS 26 or later")
+    tap_description = tap_description_module.TapDescription()
+
+    tap_description.bundle_ids = "com.apple.Music"
+
+    assert tap_description.bundle_ids == ["com.apple.Music"]
+
+
+def test_bundle_ids_empty_string_still_clears_the_list() -> None:
+    if not tap_description_module.bundle_id_taps_supported():
+        pytest.skip("bundle-ID taps require macOS 26 or later")
+    tap_description = tap_description_module.TapDescription()
+    tap_description.bundle_ids = "com.apple.Music"
+
+    tap_description.bundle_ids = ""
+
+    assert tap_description.bundle_ids == []
+
+
 def test_process_restore_enabled_round_trips_when_supported() -> None:
     tap_description = tap_description_module.TapDescription()
 
