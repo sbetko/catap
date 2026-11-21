@@ -9,9 +9,11 @@ from typing import Any, cast
 
 import pytest
 
+import catap.bindings.process as process_module
 import catap.session as session_module
 from catap.audio_buffer import AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
+from catap.bindings.device import AudioDeviceStream
 from catap.bindings.process import AmbiguousAudioProcessError, AudioProcess
 from catap.bindings.tap import AudioTap, AudioTapNotFoundError
 from catap.bindings.tap_description import TapDescription, TapMuteBehavior
@@ -1375,9 +1377,160 @@ def test_record_processes_rejects_empty_list() -> None:
         session_module.record_processes([])
 
 
-def test_from_bundle_ids_rejects_empty_list() -> None:
+@pytest.mark.parametrize("bundle_ids", [[], ""], ids=["empty-list", "empty-string"])
+def test_from_bundle_ids_rejects_empty_list(bundle_ids: list[str] | str) -> None:
     with pytest.raises(ValueError, match="At least one bundle ID is required"):
-        session_module.RecordingSession.from_bundle_ids([])
+        session_module.RecordingSession.from_bundle_ids(bundle_ids)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: (
+                session_module.record_bundle_ids(
+                    "com.apple.Music", output_path="music.wav"
+                ).tap_description
+            ),
+            id="record_bundle_ids",
+        ),
+        pytest.param(
+            lambda: (
+                session_module.RecordingSession.from_bundle_ids(
+                    "com.apple.Music", output_path="music.wav"
+                ).tap_description
+            ),
+            id="from_bundle_ids",
+        ),
+        pytest.param(
+            lambda: session_module.build_bundle_tap_description("com.apple.Music"),
+            id="build_bundle_tap_description",
+        ),
+    ],
+)
+def test_bare_string_bundle_id_is_one_id(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[], TapDescription],
+) -> None:
+    _install_backend(monkeypatch, _FakeSessionBackend())
+
+    tap_description = build()
+
+    assert tap_description.bundle_ids == ["com.apple.Music"]
+    assert tap_description.name == "catap recording com.apple.Music"
+
+
+def _output_device_stream() -> AudioDeviceStream:
+    return AudioDeviceStream(
+        audio_object_id=71,
+        device_uid="BuiltInSpeakerDevice",
+        device_name="MacBook Pro Speakers",
+        stream_index=0,
+        direction="output",
+        name="Speaker Stream",
+        num_channels=2,
+        sample_rate=48_000.0,
+        bits_per_channel=32,
+        is_float=True,
+        format_id=0,
+    )
+
+
+def _install_partial_match_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+    processes: list[AudioProcess],
+) -> _FakeSessionBackend:
+    # The production resolver accepts unique partial name matches, so each
+    # character of a split name can silently resolve to the same app.
+    monkeypatch.setattr(process_module, "list_audio_processes", lambda: processes)
+    backend = _FakeSessionBackend()
+    backend.process_resolver = process_module.find_process_by_name
+    _install_backend(monkeypatch, backend)
+    return backend
+
+
+@pytest.mark.parametrize(
+    ("record", "attribute"),
+    [
+        pytest.param(
+            lambda tmp_path: session_module.record_processes(
+                "Music", output_path=tmp_path / "mix.wav"
+            ),
+            "source_processes",
+            id="record_processes",
+        ),
+        pytest.param(
+            lambda tmp_path: session_module.record_system_audio(
+                tmp_path / "system.wav", exclude="Music"
+            ),
+            "excluded_processes",
+            id="record_system_audio-exclude",
+        ),
+        pytest.param(
+            lambda tmp_path: session_module.record_device(
+                _output_device_stream(), tmp_path / "device.wav", include="Music"
+            ),
+            "source_processes",
+            id="record_device-include",
+        ),
+        pytest.param(
+            lambda tmp_path: session_module.record_device(
+                _output_device_stream(), tmp_path / "device.wav", exclude="Music"
+            ),
+            "excluded_processes",
+            id="record_device-exclude",
+        ),
+        pytest.param(
+            lambda tmp_path: session_module.record_multitrack(
+                "Music", output_dir=tmp_path
+            ),
+            "source_processes",
+            id="record_multitrack",
+        ),
+    ],
+)
+def test_bare_string_process_name_is_one_process(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    record: Callable[[Path], object],
+    attribute: str,
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    _install_partial_match_resolver(monkeypatch, [music])
+
+    session = record(tmp_path)
+
+    assert getattr(session, attribute) == (music,)
+
+
+def test_empty_string_exclude_still_means_no_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Keep "" behaving as an empty sequence so an empty value excludes nothing.
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    _install_partial_match_resolver(monkeypatch, [music])
+
+    session = session_module.record_system_audio(tmp_path / "mix.wav", exclude="")
+
+    assert session.excluded_processes == ()
+
+
+def test_set_processes_treats_bare_string_as_one_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    backend = _install_partial_match_resolver(monkeypatch, [music])
+    session = session_module.record_process(music, output_path="recording.wav")
+    session.start()
+
+    session.set_processes("Music")
+
+    _, description = backend.tap_descriptions_set[0]
+    assert description.processes == [11]
+    assert session.source_processes == (music,)
+
+    session.close()
 
 
 def test_set_processes_retargets_live_tap(
@@ -1557,6 +1710,28 @@ def test_multitrack_session_rejects_aliased_output_paths(
         session_module.MultitrackRecordingSession(
             descriptions,
             [tmp_path / first, tmp_path / second],
+        )
+
+
+def test_multitrack_session_treats_bare_string_track_label_as_one_label(
+    tmp_path: Path,
+) -> None:
+    session = session_module.MultitrackRecordingSession(
+        [cast(TapDescription, _FakeTapDescription([11]))],
+        [tmp_path / "music.wav"],
+        track_labels="Music",
+    )
+
+    assert session.track_labels == ("Music",)
+
+
+def test_multitrack_session_rejects_bare_string_output_paths(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="Expected 1 output paths"):
+        session_module.MultitrackRecordingSession(
+            [cast(TapDescription, _FakeTapDescription([11]))],
+            str(tmp_path / "music.wav"),
         )
 
 

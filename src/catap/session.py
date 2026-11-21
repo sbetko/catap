@@ -7,7 +7,7 @@ import math
 import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Self
+from typing import Self, TypeVar
 
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
@@ -37,6 +37,8 @@ from catap.drift import (
     _validate_drift_compensation_quality,
 )
 
+_ItemT = TypeVar("_ItemT")
+
 
 class AudioProcessNotFoundError(LookupError):
     """Raised when a named audio process cannot be found."""
@@ -44,6 +46,16 @@ class AudioProcessNotFoundError(LookupError):
 
 class AudioDeviceNotFoundError(LookupError):
     """Raised when a named audio device cannot be found."""
+
+
+def _as_sequence(values: str | Sequence[_ItemT]) -> Sequence[str | _ItemT]:
+    """Wrap a single string in a 1-tuple so callers don't iterate over characters.
+
+    An empty string still returns ``()`` to preserve existing behavior.
+    """
+    if isinstance(values, str):
+        return (values,) if values else ()
+    return values
 
 
 def _resolve_process(
@@ -62,11 +74,11 @@ def _resolve_process(
 
 
 def _resolve_processes(
-    processes: Sequence[str | AudioProcess],
+    processes: str | Sequence[str | AudioProcess],
     backend: _SessionBackend,
 ) -> list[AudioProcess]:
     """Resolve a list of process specifiers into AudioProcess objects."""
-    return [_resolve_process(process, backend) for process in processes]
+    return [_resolve_process(process, backend) for process in _as_sequence(processes)]
 
 
 def _resolve_device_stream(
@@ -187,7 +199,7 @@ def build_device_tap_description(
 
 
 def build_bundle_tap_description(
-    bundle_ids: Sequence[str],
+    bundle_ids: str | Sequence[str],
     *,
     restore: bool = True,
     mute: bool | TapMuteBehavior = False,
@@ -196,7 +208,7 @@ def build_bundle_tap_description(
 ) -> TapDescription:
     """Build a bundle-ID tap description (macOS 26 and later)."""
     return _DEFAULT_SESSION_BACKEND.build_bundle_tap_description(
-        bundle_ids,
+        _as_sequence(bundle_ids),
         restore=restore,
         mute=mute,
         mono=mono,
@@ -313,7 +325,7 @@ class RecordingSession:
     @classmethod
     def from_processes(
         cls,
-        processes: Sequence[str | AudioProcess],
+        processes: str | Sequence[str | AudioProcess],
         output_path: str | Path | None = None,
         *,
         mute: bool | TapMuteBehavior = False,
@@ -327,7 +339,8 @@ class RecordingSession:
         Create a session recording several applications through one tap.
 
         The tapped applications are mixed into a single stereo (or mono)
-        capture. See ``from_process`` for the option set.
+        capture. Pass a single string to record one application. See
+        ``from_process`` for the option set.
 
         Raises:
             AudioProcessNotFoundError: If a named app cannot be found
@@ -362,7 +375,7 @@ class RecordingSession:
         cls,
         output_path: str | Path | None = None,
         *,
-        exclude: Sequence[str | AudioProcess] = (),
+        exclude: str | Sequence[str | AudioProcess] = (),
         mute: bool | TapMuteBehavior = False,
         mono: bool = False,
         visible: bool = False,
@@ -375,7 +388,7 @@ class RecordingSession:
 
         Args:
             output_path: Path to write a WAV file, or None for streaming mode
-            exclude: Apps to exclude from the global tap
+            exclude: App or apps to exclude from the global tap
             mute: Mute behavior for the tapped audio. ``True`` silences every
                 tapped process while recording, so the system plays no audio
                 aloud until the tap is destroyed.
@@ -417,8 +430,8 @@ class RecordingSession:
         output_path: str | Path | None = None,
         *,
         stream: int | None = None,
-        include: Sequence[str | AudioProcess] = (),
-        exclude: Sequence[str | AudioProcess] = (),
+        include: str | Sequence[str | AudioProcess] = (),
+        exclude: str | Sequence[str | AudioProcess] = (),
         mute: bool | TapMuteBehavior = False,
         visible: bool = False,
         on_buffer: Callable[[AudioBuffer], None] | None = None,
@@ -435,9 +448,9 @@ class RecordingSession:
             output_path: Path to write a WAV file, or None for streaming mode
             stream: Output stream index on the device (default: first output
                 stream; ignored when ``device`` is already a stream)
-            include: Record only these apps' audio on the device
-            exclude: Record everything on the device except these apps
-                (mutually exclusive with ``include``)
+            include: App or apps to record on the device
+            exclude: App or apps to exclude on the device (mutually exclusive
+                with ``include``)
             mute: Mute behavior for the tapped audio
             visible: Make the tap visible to other audio clients
             on_buffer: Optional streaming callback. See ``RecordingSession``
@@ -478,7 +491,7 @@ class RecordingSession:
     @classmethod
     def from_bundle_ids(
         cls,
-        bundle_ids: Sequence[str],
+        bundle_ids: str | Sequence[str],
         output_path: str | Path | None = None,
         *,
         restore: bool = True,
@@ -498,7 +511,7 @@ class RecordingSession:
         during the capture.
 
         Args:
-            bundle_ids: Bundle identifiers to tap (for example
+            bundle_ids: One or more bundle identifiers to tap (for example,
                 ``"com.apple.Music"``)
             output_path: Path to write a WAV file, or None for streaming mode
             restore: Re-attach tapped applications when they restart
@@ -519,7 +532,7 @@ class RecordingSession:
 
         backend = _DEFAULT_SESSION_BACKEND
         tap_description = backend.build_bundle_tap_description(
-            bundle_ids,
+            _as_sequence(bundle_ids),
             restore=restore,
             mute=mute,
             mono=mono,
@@ -820,14 +833,15 @@ class RecordingSession:
             raise RuntimeError("Session has no live tap to modify; call start() first")
         return self._tap_id
 
-    def set_processes(self, processes: Sequence[str | AudioProcess]) -> None:
+    def set_processes(self, processes: str | Sequence[str | AudioProcess]) -> None:
         """Retarget the live tap at a different set of processes.
 
         The tap keeps flowing while it is retargeted, so the capture
-        continues seamlessly with the new process set. This operation is
-        limited to inclusive process-list taps: on an exclusive tap the
-        process list means exclusions, while bundle-ID taps use a separate
-        target list. Requires System Audio Recording permission.
+        continues seamlessly with the new process set. Accepts a single app
+        name or a sequence. This operation is limited to inclusive process-list
+        taps: on an exclusive tap the process list means exclusions, while
+        bundle-ID taps use a separate target list. Requires System Audio
+        Recording permission.
 
         Raises:
             RuntimeError: If the session has no live tap
@@ -1023,7 +1037,7 @@ class MultitrackRecordingSession:
         tap_descriptions: Sequence[TapDescription],
         output_paths: Sequence[str | Path | None],
         *,
-        track_labels: Sequence[str] | None = None,
+        track_labels: str | Sequence[str] | None = None,
         on_track_buffer: Callable[[int, AudioBuffer], None] | None = None,
         max_pending_buffers: int = _DEFAULT_MAX_PENDING_BUFFERS,
         input_device_uid: str | None = None,
@@ -1035,10 +1049,13 @@ class MultitrackRecordingSession:
 
         ``output_paths`` covers every track in track order: the input
         device's streams first (when ``input_device_uid`` is set), then one
-        entry per tap description.
+        entry per tap description. ``track_labels`` follows the same order (a
+        single string is treated as one label).
         """
         if not tap_descriptions:
             raise ValueError("At least one tap description is required")
+        if track_labels is not None:
+            track_labels = _as_sequence(track_labels)
 
         expected_tracks = input_stream_count + len(tap_descriptions)
         if len(output_paths) != expected_tracks:
@@ -1078,7 +1095,7 @@ class MultitrackRecordingSession:
     @classmethod
     def from_processes(
         cls,
-        processes: Sequence[str | AudioProcess],
+        processes: str | Sequence[str | AudioProcess],
         output_dir: str | Path | None = None,
         *,
         output_paths: Sequence[str | Path | None] | None = None,
@@ -1092,8 +1109,8 @@ class MultitrackRecordingSession:
         """Create a session recording one track per application.
 
         Args:
-            processes: Application names or AudioProcess objects; each
-                becomes its own tap and track
+            processes: One or more application names or AudioProcess objects;
+                each becomes its own tap and track
             output_dir: Directory to write one WAV per track, named after
                 each source (pass this or ``output_paths``)
             output_paths: Explicit per-track paths in track order
@@ -1468,7 +1485,7 @@ def record_process(
 
 
 def record_processes(
-    processes: Sequence[str | AudioProcess],
+    processes: str | Sequence[str | AudioProcess],
     output_path: str | Path | None = None,
     *,
     mute: bool | TapMuteBehavior = False,
@@ -1498,7 +1515,7 @@ def record_processes(
 def record_system_audio(
     output_path: str | Path | None = None,
     *,
-    exclude: Sequence[str | AudioProcess] = (),
+    exclude: str | Sequence[str | AudioProcess] = (),
     mute: bool | TapMuteBehavior = False,
     mono: bool = False,
     visible: bool = False,
@@ -1530,8 +1547,8 @@ def record_device(
     output_path: str | Path | None = None,
     *,
     stream: int | None = None,
-    include: Sequence[str | AudioProcess] = (),
-    exclude: Sequence[str | AudioProcess] = (),
+    include: str | Sequence[str | AudioProcess] = (),
+    exclude: str | Sequence[str | AudioProcess] = (),
     mute: bool | TapMuteBehavior = False,
     visible: bool = False,
     on_buffer: Callable[[AudioBuffer], None] | None = None,
@@ -1558,7 +1575,7 @@ def record_device(
 
 
 def record_multitrack(
-    processes: Sequence[str | AudioProcess],
+    processes: str | Sequence[str | AudioProcess],
     output_dir: str | Path | None = None,
     *,
     output_paths: Sequence[str | Path | None] | None = None,
@@ -1589,7 +1606,7 @@ def record_multitrack(
 
 
 def record_bundle_ids(
-    bundle_ids: Sequence[str],
+    bundle_ids: str | Sequence[str],
     output_path: str | Path | None = None,
     *,
     restore: bool = True,
