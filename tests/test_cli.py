@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import signal
+import sys
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -819,6 +823,217 @@ def test_record_multitrack_live_failure_wakes_indefinite_wait(
     assert exit_code == 1
     assert "Recording error: track worker failed" in captured.err
     assert "Traceback" not in captured.err
+
+
+class _FakeSignalModule:
+    """Stand-in for ``signal`` that captures handlers instead of installing them."""
+
+    SIGINT = signal.SIGINT
+
+    def __init__(self) -> None:
+        self.handlers: list[object] = []
+
+    def signal(self, signum: int, handler: object) -> object:
+        assert signum == signal.SIGINT
+        self.handlers.append(handler)
+        return signal.SIG_DFL
+
+    def interrupt(self) -> None:
+        handler = self.handlers[0]
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+
+
+class _NonReentrantStdout:
+    """Stdout stub that raises on reentrant writes, like BufferedWriter."""
+
+    def __init__(self, *, interrupt_on: str, interrupt: Callable[[], None]) -> None:
+        self.text = ""
+        self.reentrant_writes: list[str] = []
+        self._interrupt_on = interrupt_on
+        self._interrupt: Callable[[], None] | None = interrupt
+        self._writing = False
+
+    def write(self, text: str) -> int:
+        if self._writing:
+            self.reentrant_writes.append(text)
+            raise RuntimeError(
+                "reentrant call inside <_io.BufferedWriter name='<stdout>'>"
+            )
+        self._writing = True
+        try:
+            self.text += text
+            if self._interrupt is not None and text.startswith(self._interrupt_on):
+                # Deliver Ctrl+C while this write is still in progress.
+                interrupt, self._interrupt = self._interrupt, None
+                interrupt()
+        finally:
+            self._writing = False
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+
+class _InterruptibleSession(_SuccessfulSession):
+    track_labels = ("Music", "Zoom")
+    output_paths = ("Music.wav", "Zoom.wav")
+    track_captured_only_silence = (False, False)
+
+    def __init__(self, on_wait: Callable[[], None] | None = None) -> None:
+        super().__init__(object(), "output.wav")
+        self.on_wait = on_wait
+        self.wait_calls = 0
+
+    def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
+        del timeout
+        self.wait_calls += 1
+        if self.wait_calls > 1:
+            raise AssertionError("Ctrl+C did not set the stop event")
+        if self.on_wait is not None:
+            self.on_wait()
+        return False
+
+
+def _install_interruptible_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    session: _InterruptibleSession,
+    signals: _FakeSignalModule,
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    _set_cli_symbols(
+        monkeypatch,
+        signal=signals,
+        _resolve_record_processes=lambda names, pids, audio_ids: [music, zoom],
+        _build_processes_tap=lambda processes, **kwargs: object(),
+        RecordingSession=lambda tap_desc, output: session,
+        record_multitrack=lambda *args, **kwargs: session,
+    )
+
+
+_RECORDING_COMMANDS = [
+    pytest.param(["record", "Music", "Zoom"], id="record"),
+    pytest.param(["record-multitrack", "Music", "Zoom"], id="record-multitrack"),
+]
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+def test_recording_interrupt_handler_only_sets_stop_event(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    session = _InterruptibleSession()
+    signals = _FakeSignalModule()
+    _install_interruptible_recording(monkeypatch, session, signals)
+    stdout = _NonReentrantStdout(
+        interrupt_on="Recording... (Ctrl+C to stop)",
+        interrupt=signals.interrupt,
+    )
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    exit_code = main(argv)
+
+    assert exit_code == 0
+    assert stdout.reentrant_writes == []
+    assert session.wait_calls == 0
+    assert stdout.text.count("Stopping recording...") == 1
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+def test_recording_prints_stopping_message_once_after_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    signals = _FakeSignalModule()
+
+    def _press_ctrl_c_twice() -> None:
+        signals.interrupt()
+        signals.interrupt()
+
+    session = _InterruptibleSession(on_wait=_press_ctrl_c_twice)
+    _install_interruptible_recording(monkeypatch, session, signals)
+
+    exit_code = main(argv)
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.out.count("Stopping recording...") == 1
+    recording = captured.out.index("Recording... (Ctrl+C to stop)\n")
+    stopping = captured.out.index("\nStopping recording...\n")
+    recorded = captured.out.index("Recorded 0.01 seconds\n")
+    assert recording < stopping < recorded
+    assert "Traceback" not in captured.err
+
+
+class _SlowStdout:
+    """Stdout stub that sleeps during writes to expose unsynchronized prints."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def write(self, text: str) -> int:
+        self.text += text
+        time.sleep(0.01)
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+
+def test_watch_serialises_concurrent_event_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signals = _FakeSignalModule()
+    callbacks: list[Callable[[object], None]] = []
+
+    def _register(callback: Callable[[object], None]) -> SimpleNamespace:
+        callbacks.append(callback)
+        return SimpleNamespace(close=lambda: None)
+
+    def _register_last_and_fire_all(
+        callback: Callable[[object], None],
+    ) -> SimpleNamespace:
+        watch = _register(callback)
+        barrier = threading.Barrier(len(callbacks))
+
+        def _dispatch(fire: Callable[[object], None]) -> None:
+            barrier.wait()
+            fire(None)
+
+        dispatchers = [
+            threading.Thread(target=_dispatch, args=(fire,)) for fire in callbacks
+        ]
+        for dispatcher in dispatchers:
+            dispatcher.start()
+        for dispatcher in dispatchers:
+            dispatcher.join()
+        signals.interrupt()
+        return watch
+
+    _set_cli_symbols(
+        monkeypatch,
+        signal=signals,
+        catap_events=SimpleNamespace(
+            watch_audio_processes=_register,
+            watch_audio_taps=_register,
+            watch_audio_devices=_register,
+            watch_default_output_device=_register_last_and_fire_all,
+        ),
+        list_audio_processes=lambda: [],
+        list_audio_taps=lambda: [],
+        list_audio_devices=lambda: [],
+    )
+    stdout = _SlowStdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    exit_code = main(["watch"])
+
+    assert exit_code == 0
+    event_lines = [line for line in stdout.text.splitlines() if " changed" in line]
+    assert len(event_lines) == 4
+    assert all(line.count(" changed") == 1 for line in event_lines)
 
 
 def test_list_taps_reports_when_no_taps_are_visible(

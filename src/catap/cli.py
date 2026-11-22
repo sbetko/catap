@@ -71,6 +71,17 @@ class _CaptureFailureWaiter(Protocol):
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool: ...
 
 
+class _Capture(_CaptureFailureWaiter, Protocol):
+    @property
+    def duration_seconds(self) -> float: ...
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
 def _wait_for_stop_or_capture_failure(
     capture: _CaptureFailureWaiter,
     stop_event: threading.Event,
@@ -533,9 +544,15 @@ def _watch(
         watch_processes = watch_taps = watch_devices = watch_default_output = True
 
     stop_event = threading.Event()
+    print_lock = threading.Lock()
 
     def signal_handler(_sig: int, _frame: object) -> None:
         stop_event.set()
+
+    def _print_line(line: str) -> None:
+        # Each watch runs on its own thread, so serialize stdout writes.
+        with print_lock:
+            print(line, flush=True)
 
     def _emit(label: str, detail_provider: Callable[[], str]) -> Callable:
         def callback(event: catap_events.AudioPropertyEvent) -> None:
@@ -546,7 +563,7 @@ def _watch(
                 detail = ""
             timestamp = time.strftime("%H:%M:%S")
             suffix = f" — {detail}" if detail else ""
-            print(f"[{timestamp}] {label} changed{suffix}", flush=True)
+            _print_line(f"[{timestamp}] {label} changed{suffix}")
 
         return callback
 
@@ -594,9 +611,9 @@ def _watch(
             print(f"Error starting watch: {exc}", file=sys.stderr)
             return 1
 
-        print("Watching for Core Audio changes... (Ctrl+C to stop)", flush=True)
+        _print_line("Watching for Core Audio changes... (Ctrl+C to stop)")
         stop_event.wait()
-        print("\nStopping watch...", flush=True)
+        _print_line("\nStopping watch...")
         return 0
     finally:
         signal.signal(signal.SIGINT, original_handler)
@@ -1061,20 +1078,20 @@ def _print_recording_start_error(
             print(line, file=sys.stderr)
 
 
-def _run_recording_session(
-    session: RecordingSession,
-    output: str,
+def _run_capture(
+    session: _Capture,
     duration: float | None,
     *,
-    announce_tap: bool = True,
+    on_started: Callable[[], None] | None = None,
+    on_stopped: Callable[[], None],
 ) -> int:
-    print(f"Output: {output}", flush=True)
-
+    """Start a capture, wait for Ctrl+C, the duration, or a failure, then stop."""
     stop_event = threading.Event()
 
     def signal_handler(_sig: int, _frame: object) -> None:
+        # Don't print from a signal handler: the main thread may already be
+        # mid-write on stdout. Print the stop message after the wait returns.
         stop_event.set()
-        print("\nStopping recording...", flush=True)
 
     original_handler = signal.signal(signal.SIGINT, signal_handler)
 
@@ -1087,8 +1104,8 @@ def _run_recording_session(
             _print_recording_start_error(exc)
             return 1
 
-        if announce_tap and session.tap_id is not None:
-            print(f"Created tap (ID: {session.tap_id})", flush=True)
+        if on_started is not None:
+            on_started()
 
         try:
             if duration is not None:
@@ -1100,13 +1117,12 @@ def _run_recording_session(
                 print("Recording... (Ctrl+C to stop)", flush=True)
 
             _wait_for_stop_or_capture_failure(session, stop_event, duration)
+            if stop_event.is_set():
+                print("\nStopping recording...", flush=True)
 
             session.stop()
             print(f"Recorded {session.duration_seconds:.2f} seconds", flush=True)
-            if session.captured_only_silence:
-                for line in _SILENCE_HINT:
-                    print(line, file=sys.stderr)
-            print(f"Saved to: {output}", flush=True)
+            on_stopped()
             return 0
         except (OSError, RuntimeError) as exc:
             print(f"Recording error: {exc}", file=sys.stderr)
@@ -1116,6 +1132,33 @@ def _run_recording_session(
                 session.close()
     finally:
         signal.signal(signal.SIGINT, original_handler)
+
+
+def _run_recording_session(
+    session: RecordingSession,
+    output: str,
+    duration: float | None,
+    *,
+    announce_tap: bool = True,
+) -> int:
+    print(f"Output: {output}", flush=True)
+
+    def announce_started() -> None:
+        if announce_tap and session.tap_id is not None:
+            print(f"Created tap (ID: {session.tap_id})", flush=True)
+
+    def report_stopped() -> None:
+        if session.captured_only_silence:
+            for line in _SILENCE_HINT:
+                print(line, file=sys.stderr)
+        print(f"Saved to: {output}", flush=True)
+
+    return _run_capture(
+        session,
+        duration,
+        on_started=announce_started,
+        on_stopped=report_stopped,
+    )
 
 
 def _validate_record_args(
@@ -1323,71 +1366,28 @@ def _run_multitrack_command(args: argparse.Namespace) -> int:
     for label, path in zip(session.track_labels, session.output_paths, strict=True):
         print(f"Track: {label} -> {path}", flush=True)
 
-    stop_event = threading.Event()
-
-    def signal_handler(_sig: int, _frame: object) -> None:
-        stop_event.set()
-        print("\nStopping recording...", flush=True)
-
-    original_handler = signal.signal(signal.SIGINT, signal_handler)
-
-    try:
-        try:
-            session.start()
-        except (OSError, RuntimeError, UnsupportedTapFormatError) as exc:
-            with contextlib.suppress(OSError, RuntimeError):
-                session.close()
-            _print_recording_start_error(exc)
-            return 1
-
-        try:
-            if args.duration is not None:
-                print(
-                    f"Recording for {args.duration} seconds... (Ctrl+C to stop early)",
-                    flush=True,
-                )
-            else:
-                print("Recording... (Ctrl+C to stop)", flush=True)
-
-            _wait_for_stop_or_capture_failure(
-                session,
-                stop_event,
-                args.duration,
+    def report_stopped() -> None:
+        silent_tracks = [
+            label
+            for label, silent in zip(
+                session.track_labels,
+                session.track_captured_only_silence,
+                strict=True,
             )
-
-            session.stop()
+            if silent
+        ]
+        if silent_tracks:
             print(
-                f"Recorded {session.duration_seconds:.2f} seconds",
-                flush=True,
+                "Warning: these tracks contained only silence: "
+                f"{', '.join(silent_tracks)}",
+                file=sys.stderr,
             )
-            silent_tracks = [
-                label
-                for label, silent in zip(
-                    session.track_labels,
-                    session.track_captured_only_silence,
-                    strict=True,
-                )
-                if silent
-            ]
-            if silent_tracks:
-                print(
-                    "Warning: these tracks contained only silence: "
-                    f"{', '.join(silent_tracks)}",
-                    file=sys.stderr,
-                )
-                if session.captured_only_silence:
-                    for line in _SILENCE_HINT[1:]:
-                        print(line, file=sys.stderr)
-            print(f"Saved tracks to: {args.output_dir}", flush=True)
-            return 0
-        except (OSError, RuntimeError) as exc:
-            print(f"Recording error: {exc}", file=sys.stderr)
-            return 1
-        finally:
-            with contextlib.suppress(OSError, RuntimeError):
-                session.close()
-    finally:
-        signal.signal(signal.SIGINT, original_handler)
+            if session.captured_only_silence:
+                for line in _SILENCE_HINT[1:]:
+                    print(line, file=sys.stderr)
+        print(f"Saved tracks to: {args.output_dir}", flush=True)
+
+    return _run_capture(session, args.duration, on_stopped=report_stopped)
 
 
 def _exit_code_from_system_exit(exc: SystemExit) -> int:
