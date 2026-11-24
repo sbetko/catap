@@ -7,7 +7,6 @@ import os
 import queue
 import tempfile
 import threading
-import wave
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +17,7 @@ from catap._recording_support import (
     _combine_errors,
     _translate_exception,
 )
+from catap._wav_writer import _WavWriter
 from catap.audio_buffer import (
     AudioBuffer,
     AudioStreamFormat,
@@ -61,7 +61,7 @@ class _WorkerState:
     work_queue: queue.SimpleQueue[_WorkerItem]
     pending_slots: threading.BoundedSemaphore
     output_file: BinaryIO | None = None
-    wav_file: wave.Wave_write | None = None
+    wav_file: _WavWriter | None = None
     pcm_converter: PcmAudioConverter | None = None
     thread: threading.Thread | None = None
     final_output_path: Path | None = None
@@ -119,7 +119,7 @@ class _AudioWorker:
         return None if state is None else state.output_file
 
     @property
-    def wav_file(self) -> wave.Wave_write | None:
+    def wav_file(self) -> _WavWriter | None:
         state = self._state
         return None if state is None else state.wav_file
 
@@ -610,15 +610,17 @@ class _AudioWorker:
                         cleanup_failures,
                     )
 
-                    wav_file = wave.open(output_file, "wb")  # noqa: SIM115
+                    wav_file = _WavWriter(
+                        output_file,
+                        nchannels=stream_format.num_channels,
+                        sampwidth=config.output_bits_per_sample // 8,
+                        framerate=int(stream_format.sample_rate),
+                    )
                     stack.callback(
                         self._run_startup_cleanup,
                         wav_file.close,
                         cleanup_failures,
                     )
-                    wav_file.setnchannels(stream_format.num_channels)
-                    wav_file.setsampwidth(config.output_bits_per_sample // 8)
-                    wav_file.setframerate(int(stream_format.sample_rate))
 
                     pcm_converter: PcmAudioConverter | None = None
                     if config.convert_float_output:
