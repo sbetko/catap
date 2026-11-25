@@ -3193,6 +3193,31 @@ def test_stop_publishes_when_tap_format_is_unchanged(tmp_path) -> None:
     assert output_path.exists()
 
 
+def test_relative_output_path_is_anchored_when_recording_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory = tmp_path / "start"
+    later_directory = tmp_path / "later"
+    start_directory.mkdir()
+    later_directory.mkdir()
+    unrelated_path = later_directory / "recording.wav"
+    unrelated_path.write_bytes(b"unrelated file")
+    monkeypatch.chdir(start_directory)
+    recorder = AudioRecorder(123, "recording.wav")
+    recorder._capture_engine = cast(Any, _StopCheckCaptureEngine())
+
+    recorder.start()
+    monkeypatch.chdir(later_directory)
+    recorder.stop()
+
+    assert recorder.output_path == Path("recording.wav")
+    with wave.open(str(start_directory / "recording.wav"), "rb") as wav_file:
+        assert wav_file.getnchannels() == 2
+    assert unrelated_path.read_bytes() == b"unrelated file"
+    assert list(later_directory.iterdir()) == [unrelated_path]
+
+
 def test_stop_quiesces_capture_before_final_drift_check(tmp_path) -> None:
     class _StopBeforeCheckEngine(_StopCheckCaptureEngine):
         def __init__(self) -> None:

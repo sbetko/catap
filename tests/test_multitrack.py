@@ -12,8 +12,9 @@ from typing import Any, cast
 import pytest
 
 import catap._capture_engine as capture_module
+import catap._multitrack as multitrack_module
 import catap.recorder as recorder_module
-from catap._multitrack import MultitrackAudioRecorder
+from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
 from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeAudioRingStats,
@@ -40,11 +41,99 @@ def _stream_format() -> capture_module._TapStreamFormat:
 
 def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
     recorder._apply_stream_formats([_stream_format()] * recorder.track_count)
+    output_paths = _anchor_output_paths(recorder.output_paths)
     for index, worker in enumerate(recorder._workers):
-        worker.start(recorder._make_worker_config(index))
+        worker.start(recorder._make_worker_config(index, output_paths[index]))
     recorder._reached_recording = True
     recorder._is_recording = True
     recorder._lifecycle_state = "recording"
+
+
+class _UntouchedEngine:
+    """Capture engine for a start() that must fail before reaching Core Audio."""
+
+    failed_capture_session = None
+
+
+class _SimulatedEngine:
+    """Capture engine that lets start() and stop() complete without devices."""
+
+    failed_capture_session = None
+
+    def __init__(self, track_count: int) -> None:
+        self.track_count = track_count
+
+    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
+        del tap_id
+        return _stream_format()
+
+    def create_aggregate_for_taps(
+        self,
+        tap_ids: object,
+        *,
+        input_device_uids: object = (),
+        out: ctypes.c_uint32 | None = None,
+    ) -> int:
+        del tap_ids, input_device_uids
+        if out is not None:
+            out.value = 55
+        return 55
+
+    def describe_aggregate_input_streams(
+        self,
+        device_id: int,
+    ) -> list[capture_module._TapStreamFormat]:
+        del device_id
+        return [_stream_format()] * self.track_count
+
+    def attach_io_proc(
+        self,
+        aggregate_device_id: int,
+        callback: object,
+        client_data: object | None = None,
+    ) -> capture_module._TapCaptureSession:
+        return capture_module._TapCaptureSession(
+            aggregate_device_id,
+            ctypes.c_void_p(77),
+            io_proc_callback=callback,
+            client_data=client_data,
+        )
+
+    def acknowledge_capture_session(
+        self,
+        session: capture_module._TapCaptureSession,
+    ) -> None:
+        del session
+
+    def start(self, session: capture_module._TapCaptureSession) -> None:
+        session.started = True
+
+    def stop(self, session: capture_module._TapCaptureSession) -> None:
+        session.started = False
+
+    def close(self, session: capture_module._TapCaptureSession) -> None:
+        session.started = False
+        session.io_proc_destroyed = True
+        session.aggregate_device_destroyed = True
+
+
+def _no_drift_watch(*args: object) -> None:
+    del args
+    raise OSError("simulated capture registers no Core Audio listeners")
+
+
+def _simulated_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+    output_paths: list[Path],
+) -> MultitrackAudioRecorder:
+    """Return a recorder whose real start() and stop() run on a simulated engine."""
+    monkeypatch.setattr(multitrack_module, "_CompositeDriftWatch", _no_drift_watch)
+    recorder = MultitrackAudioRecorder(
+        list(range(11, 11 + len(output_paths))),
+        output_paths,
+    )
+    recorder._capture_engine = cast(Any, _SimulatedEngine(len(output_paths)))
+    return recorder
 
 
 class _ChunkRecorder:
@@ -253,8 +342,8 @@ def test_callback_failure_disables_future_callbacks_for_every_track() -> None:
         on_track_buffer=on_track_buffer,
     )
     recorder._apply_stream_formats([_stream_format(), _stream_format()])
-    first_callback = recorder._make_worker_config(0).on_buffer
-    second_callback = recorder._make_worker_config(1).on_buffer
+    first_callback = recorder._make_worker_config(0, None).on_buffer
+    second_callback = recorder._make_worker_config(1, None).on_buffer
     assert first_callback is not None
     assert second_callback is not None
 
@@ -650,6 +739,165 @@ def test_successful_publication_commits_every_track_and_removes_backups(
             captured_data.append(wav_file.readframes(1))
     assert captured_data == [b"\x01\x00", b"\x02\x00"]
     assert list(tmp_path.glob("*.catap-backup")) == []
+    assert recorder.needs_cleanup is False
+
+
+def _relative_track_directories(tmp_path: Path) -> tuple[Path, Path, list[Path]]:
+    start_directory = tmp_path / "start"
+    later_directory = tmp_path / "later"
+    start_directory.mkdir()
+    later_directory.mkdir()
+    relative_paths = [Path("track-0.wav"), Path("track-1.wav")]
+    for path in relative_paths:
+        (later_directory / path).write_bytes(b"unrelated " + path.name.encode())
+    return start_directory, later_directory, relative_paths
+
+
+def test_relative_output_paths_are_anchored_when_recording_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory, later_directory, relative_paths = _relative_track_directories(
+        tmp_path
+    )
+    later_contents = {path: path.read_bytes() for path in later_directory.iterdir()}
+    monkeypatch.chdir(start_directory)
+    recorder = MultitrackAudioRecorder([11, 12], relative_paths)
+    _start_test_workers(recorder)
+    for worker, data in zip(
+        recorder._workers,
+        (b"\x01\x00", b"\x02\x00"),
+        strict=True,
+    ):
+        assert worker.enqueue_audio_bytes(data, 1)
+
+    monkeypatch.chdir(later_directory)
+    recorder.stop()
+
+    assert recorder.output_paths == relative_paths
+    captured_data: list[bytes] = []
+    for path in relative_paths:
+        with wave.open(str(start_directory / path), "rb") as wav_file:
+            captured_data.append(wav_file.readframes(1))
+    assert captured_data == [b"\x01\x00", b"\x02\x00"]
+    assert {
+        path: path.read_bytes() for path in later_directory.iterdir()
+    } == later_contents
+
+
+def test_tracks_share_one_anchor_when_directory_changes_between_workers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory, later_directory, relative_paths = _relative_track_directories(
+        tmp_path
+    )
+    later_contents = {path: path.read_bytes() for path in later_directory.iterdir()}
+    monkeypatch.chdir(start_directory)
+    recorder = _simulated_recorder(monkeypatch, relative_paths)
+    first_worker_start = recorder._workers[0].start
+
+    def start_then_change_directory(config: Any) -> None:
+        first_worker_start(config)
+        monkeypatch.chdir(later_directory)
+
+    monkeypatch.setattr(recorder._workers[0], "start", start_then_change_directory)
+
+    recorder.start()
+    recorder.stop()
+
+    assert sorted(path.name for path in start_directory.iterdir()) == [
+        "track-0.wav",
+        "track-1.wav",
+    ]
+    assert {
+        path: path.read_bytes() for path in later_directory.iterdir()
+    } == later_contents
+
+
+def test_start_rejects_paths_that_coincide_from_the_start_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory, later_directory, _ = _relative_track_directories(tmp_path)
+    monkeypatch.chdir(start_directory)
+    recorder = MultitrackAudioRecorder(
+        [11, 12],
+        [Path("track-1.wav"), later_directory / "track-1.wav"],
+    )
+    recorder._capture_engine = cast(Any, _UntouchedEngine())
+    monkeypatch.chdir(later_directory)
+
+    with pytest.raises(ValueError, match="tracks 0 and 1 refer to the same"):
+        recorder.start()
+
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+    assert (later_directory / "track-1.wav").read_bytes() == b"unrelated track-1.wav"
+
+
+def test_absolute_paths_record_from_a_deleted_working_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    deleted_directory = tmp_path / "deleted"
+    deleted_directory.mkdir()
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    monkeypatch.chdir(deleted_directory)
+    deleted_directory.rmdir()
+
+    recorder.start()
+    recorder.stop()
+    monkeypatch.chdir(tmp_path)
+
+    assert all(path.exists() for path in output_paths)
+
+
+def test_rollback_restores_anchored_destinations_after_chdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory, later_directory, relative_paths = _relative_track_directories(
+        tmp_path
+    )
+    for path in relative_paths:
+        (start_directory / path).write_bytes(b"original " + path.name.encode())
+    start_contents = {path: path.read_bytes() for path in start_directory.iterdir()}
+    later_files = {
+        path: (path.read_bytes(), path.stat().st_ino)
+        for path in later_directory.iterdir()
+    }
+    monkeypatch.chdir(start_directory)
+    recorder = MultitrackAudioRecorder([11, 12], relative_paths)
+    _start_test_workers(recorder)
+    for worker, data in zip(
+        recorder._workers,
+        (b"\x01\x00", b"\x02\x00"),
+        strict=True,
+    ):
+        assert worker.enqueue_audio_bytes(data, 1)
+
+    def fail_second_publish() -> None:
+        raise OSError("second publish failed")
+
+    monkeypatch.setattr(
+        recorder._workers[1],
+        "publish_staged_output",
+        fail_second_publish,
+    )
+    monkeypatch.chdir(later_directory)
+
+    with pytest.raises(OSError, match="second publish failed"):
+        recorder.stop()
+
+    assert {
+        path: path.read_bytes() for path in start_directory.iterdir()
+    } == start_contents
+    assert {
+        path: (path.read_bytes(), path.stat().st_ino)
+        for path in later_directory.iterdir()
+    } == later_files
     assert recorder.needs_cleanup is False
 
 

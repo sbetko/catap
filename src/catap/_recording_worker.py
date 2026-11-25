@@ -140,6 +140,12 @@ class _AudioWorker:
         return self._state is not None
 
     @property
+    def final_output_path(self) -> Path | None:
+        """The output path resolved when the worker started, if any."""
+        state = self._state
+        return None if state is None else state.final_output_path
+
+    @property
     def output_was_published(self) -> bool:
         """True when the staged output reached its final path.
 
@@ -585,9 +591,12 @@ class _AudioWorker:
         try:
             with contextlib.ExitStack() as stack:
                 if config.output_path is not None:
+                    # Resolve relative paths now so a later chdir can't
+                    # redirect staging or publication.
+                    final_output_path = config.output_path.absolute()
                     fd, temporary_name = tempfile.mkstemp(
-                        dir=config.output_path.parent,
-                        prefix=f".{config.output_path.name}.",
+                        dir=final_output_path.parent,
+                        prefix=f".{final_output_path.name}.",
                         suffix=".tmp",
                     )
                     temporary_output_path = Path(temporary_name)
@@ -647,7 +656,7 @@ class _AudioWorker:
                     state.output_file = output_file
                     state.wav_file = wav_file
                     state.pcm_converter = pcm_converter
-                    state.final_output_path = config.output_path
+                    state.final_output_path = final_output_path
                     state.temporary_output_path = temporary_output_path
 
                 thread = threading.Thread(
