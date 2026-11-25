@@ -127,6 +127,24 @@ def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
         concrete_paths.append((index, path))
 
 
+def _anchor_output_paths(paths: Sequence[Path | None]) -> list[Path | None]:
+    """Resolve relative output paths against the current working directory.
+
+    Reads cwd once for all tracks so a concurrent chdir while workers start
+    can't split tracks across directories, then re-checks for collisions in
+    case cwd changed since construction. Skips ``Path.cwd()`` when every path
+    is already absolute, in case the working directory was removed.
+    """
+    anchored = list(paths)
+    if any(path is not None and not path.is_absolute() for path in paths):
+        working_directory = Path.cwd()
+        anchored = [
+            None if path is None else working_directory / path for path in paths
+        ]
+    _validate_distinct_output_paths(anchored)
+    return anchored
+
+
 class MultitrackAudioRecorder:
     """Record several Core Audio taps (plus one optional input device) as
     sample-synchronized tracks.
@@ -304,7 +322,11 @@ class MultitrackAudioRecorder:
         with self._stats_lock:
             return self._must_discard
 
-    def _make_worker_config(self, track_index: int) -> _WorkerConfig:
+    def _make_worker_config(
+        self,
+        track_index: int,
+        output_path: Path | None,
+    ) -> _WorkerConfig:
         stream_format = self._public_formats[track_index]
         convert_float_output = (
             stream_format.is_float and stream_format.bits_per_sample == 32
@@ -334,7 +356,7 @@ class MultitrackAudioRecorder:
                     raise
 
         return _WorkerConfig(
-            output_path=self.output_paths[track_index],
+            output_path=output_path,
             on_buffer=on_buffer,
             max_pending_buffers=self._max_pending_buffers,
             stream_format=stream_format,
@@ -738,6 +760,7 @@ class MultitrackAudioRecorder:
         Raises:
             OSError: If Core Audio objects cannot be created or started
             RuntimeError: If already recording or cleanup is pending
+            ValueError: If two output paths resolve to the same file
             UnsupportedTapFormatError: If any track's stream format is not
                 a supported PCM layout
         """
@@ -770,6 +793,7 @@ class MultitrackAudioRecorder:
         start_succeeded = False
         self._session_owns_aggregate = False
         try:
+            output_paths = _anchor_output_paths(self.output_paths)
             self._start_tap_formats = [
                 self._capture_engine.describe_tap_stream(tap_id)
                 for tap_id in self.tap_ids
@@ -818,7 +842,7 @@ class MultitrackAudioRecorder:
             # never-started worker is a no-op.
             cleanup.append(self._cleanup_workers_step)
             for index, worker in enumerate(self._workers):
-                worker.start(self._make_worker_config(index))
+                worker.start(self._make_worker_config(index, output_paths[index]))
 
             self._start_drain(native_recorder)
             cleanup.append(self._cleanup_drain_step)
@@ -1105,10 +1129,14 @@ class MultitrackAudioRecorder:
             return errors
 
         if transaction is None:
+            # Use each worker's resolved path from start() rather than
+            # output_paths, so a later chdir doesn't redirect publication.
             transaction = _OutputPublishTransaction(
                 entries=[
                     _OutputPublishEntry(index, path)
-                    for index, path in enumerate(self.output_paths)
+                    for index, path in enumerate(
+                        worker.final_output_path for worker in self._workers
+                    )
                     if path is not None
                 ]
             )
