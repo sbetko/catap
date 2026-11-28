@@ -40,6 +40,9 @@ from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _add_secondary_failure,
     _combine_errors,
+    _exit_stop_registered,
+    _LifecycleBusyError,
+    _NotRecordingError,
     _run_native_drain_loop,
     _translate_exception,
     _validate_max_pending_buffers,
@@ -668,7 +671,7 @@ class MultitrackAudioRecorder:
                 self._drain_done_event,
             ),
             name="catap-multitrack-drain",
-            daemon=False,
+            daemon=True,
         )
         self._drain_thread = thread
         thread.start()
@@ -772,8 +775,9 @@ class MultitrackAudioRecorder:
                     "Recorder has pending cleanup; call stop() before restarting"
                 )
             if self._lifecycle_state != "idle":
-                raise RuntimeError("Recorder is already starting or stopping")
-            self._lifecycle_state = "starting"
+                raise _LifecycleBusyError("Recorder is already starting or stopping")
+            with _exit_stop_registered(self):
+                self._lifecycle_state = "starting"
 
         # Keep the previous capture's failure query sticky until a new start
         # has successfully claimed the idle lifecycle.
@@ -1198,13 +1202,13 @@ class MultitrackAudioRecorder:
 
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
-                raise RuntimeError("Not recording")
+                raise _NotRecordingError("Not recording")
             if self._lifecycle_state not in {
                 "idle",
                 "recording",
                 "cleanup_failed",
             }:
-                raise RuntimeError("Recorder is already starting or stopping")
+                raise _LifecycleBusyError("Recorder is already starting or stopping")
             self._lifecycle_state = "stopping"
             self._is_recording = False
 

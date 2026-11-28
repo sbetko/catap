@@ -172,7 +172,7 @@ class _InspectableNativeRecorder:
 
 @pytest.fixture(autouse=True)
 def _stop_leaked_workers() -> Iterator[None]:
-    """Stop workers a failed test left running; they block interpreter exit."""
+    """Stop workers a failed test left running so they cannot outlive it."""
     yield
     while _tracked_workers:
         worker = _tracked_workers.pop()
@@ -454,13 +454,13 @@ def test_worker_exposes_input_sample_time_and_reuses_stream_format() -> None:
     assert received[0].input_sample_time == 200.5
 
 
-def test_worker_thread_is_non_daemon() -> None:
+def test_worker_thread_is_daemon() -> None:
     worker = _make_worker()
     config = _make_worker_config(on_buffer=lambda buffer: None)
     worker.start(config)
 
     assert worker.thread is not None
-    assert worker.thread.daemon is False
+    assert worker.thread.daemon is True
 
     worker.stop()
 

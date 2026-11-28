@@ -22,6 +22,9 @@ from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _add_secondary_failure,
     _combine_errors,
+    _exit_stop_registered,
+    _LifecycleBusyError,
+    _NotRecordingError,
     _run_native_drain_loop,
     _translate_exception,
     _validate_max_pending_buffers,
@@ -445,7 +448,7 @@ class AudioRecorder:
             target=self._native_drain_loop,
             args=(native_recorder, stop_event, abort_event, done_event),
             name="catap-native-audio-drain",
-            daemon=False,
+            daemon=True,
         )
         self._native_drain_thread = thread
         thread.start()
@@ -701,9 +704,12 @@ class AudioRecorder:
                         "Recorder has pending cleanup; call stop() before restarting"
                     )
                 if self._lifecycle_state != "idle":
-                    raise RuntimeError("Recorder is already starting or stopping")
-                lifecycle_claimed = True
-                self._lifecycle_state = "starting"
+                    raise _LifecycleBusyError(
+                        "Recorder is already starting or stopping"
+                    )
+                with _exit_stop_registered(self):
+                    lifecycle_claimed = True
+                    self._lifecycle_state = "starting"
 
             # The signal is sticky for the completed capture and resets only
             # after this start has successfully claimed the idle lifecycle.
@@ -938,13 +944,15 @@ class AudioRecorder:
         try:
             with self._lifecycle_lock:
                 if self._lifecycle_state == "idle" and not self.needs_cleanup:
-                    raise RuntimeError("Not recording")
+                    raise _NotRecordingError("Not recording")
                 if self._lifecycle_state not in {
                     "idle",
                     "recording",
                     "cleanup_failed",
                 }:
-                    raise RuntimeError("Recorder is already starting or stopping")
+                    raise _LifecycleBusyError(
+                        "Recorder is already starting or stopping"
+                    )
 
                 lifecycle_claimed = True
                 self._lifecycle_state = "stopping"

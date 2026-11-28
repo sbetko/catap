@@ -663,7 +663,7 @@ class _AudioWorker:
                     target=self._worker_loop,
                     args=(state, config.on_buffer, stream_format),
                     name="catap-audio-worker",
-                    daemon=False,
+                    daemon=True,
                 )
                 state.thread = thread
                 stack.callback(

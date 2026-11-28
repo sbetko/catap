@@ -1,0 +1,154 @@
+"""Tests for stopping live recorders at interpreter exit.
+
+Each test runs in a subprocess (see _exit_hook_child.py) and checks the
+child's exit status, output, and saved files.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+import pytest
+
+_CHILD_SCRIPT = Path(__file__).with_name("_exit_hook_child.py")
+_FRAME_COUNT = 2_000
+_CHILD_TIMEOUT_SECONDS = 15.0
+# Without exit-time threads, stops run on the main thread with no deadline.
+_needs_exit_threads = pytest.mark.skipif(
+    (3, 12, 0) <= sys.version_info[:3] <= (3, 12, 2),
+    reason="Python 3.12.0-3.12.2 cannot start threads during shutdown",
+)
+
+
+def _run_child(
+    kind: str,
+    scenario: str,
+    output_dir: Path,
+    *,
+    exit_threads: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run the child helper (blocks exit-time threads unless ``exit_threads``)."""
+    return subprocess.run(
+        [
+            sys.executable,
+            str(_CHILD_SCRIPT),
+            kind,
+            scenario,
+            str(output_dir),
+            str(_FRAME_COUNT),
+            *(["threads"] if exit_threads else []),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=_CHILD_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def _assert_saved(
+    result: subprocess.CompletedProcess[str],
+    output_dir: Path,
+    names: list[str],
+    frame_count: int = _FRAME_COUNT,
+    tracebacks: int = 0,
+) -> None:
+    assert result.stderr.count("Traceback") == tracebacks, result.stderr
+    assert sorted(path.name for path in output_dir.iterdir()) == names
+    for name in names:
+        with wave.open(str(output_dir / name), "rb") as wav_file:
+            assert wav_file.getnframes() == frame_count
+
+
+@pytest.mark.parametrize("exit_threads", [False, True])
+@pytest.mark.parametrize(
+    ("scenario", "returncode"),
+    [("end", 0), ("raise", 1)],
+)
+def test_exit_saves_recording_left_running(
+    tmp_path: Path,
+    scenario: str,
+    returncode: int,
+    exit_threads: bool,
+) -> None:
+    result = _run_child("single", scenario, tmp_path, exit_threads=exit_threads)
+
+    assert result.returncode == returncode, result.stderr
+    # The only traceback is the script's own.
+    _assert_saved(result, tmp_path, ["recording.wav"], tracebacks=returncode)
+
+
+def test_exit_saves_multitrack_recording_left_running(tmp_path: Path) -> None:
+    result = _run_child("multitrack", "end", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    _assert_saved(result, tmp_path, ["track-0.wav", "track-1.wav"])
+
+
+def test_exit_saves_recorders_that_are_equal_and_unhashable(tmp_path: Path) -> None:
+    result = _run_child("twins", "end", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    _assert_saved(result, tmp_path, ["twin-0.wav", "twin-1.wav"])
+
+
+@pytest.mark.parametrize("exit_threads", [False, True])
+def test_exit_reports_a_stop_that_fails(tmp_path: Path, exit_threads: bool) -> None:
+    result = _run_child("single", "fail", tmp_path, exit_threads=exit_threads)
+
+    assert result.returncode == 0, result.stderr
+    assert "Tap stream format changed during capture" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_exit_waits_for_stop_running_on_another_thread(tmp_path: Path) -> None:
+    result = _run_child("single", "stopping", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    _assert_saved(result, tmp_path, ["recording.wav"])
+
+
+@_needs_exit_threads
+def test_exit_waits_for_start_running_on_another_thread(tmp_path: Path) -> None:
+    result = _run_child("single", "starting", tmp_path, exit_threads=True)
+
+    assert result.returncode == 0, result.stderr
+    _assert_saved(result, tmp_path, ["recording.wav"], frame_count=0)
+
+
+def test_exit_refuses_a_recording_started_during_exit(tmp_path: Path) -> None:
+    result = _run_child("single", "late-start", tmp_path, exit_threads=True)
+
+    assert result.returncode == 0, result.stderr
+    assert "late start refused" in result.stderr
+    _assert_saved(result, tmp_path, ["recording.wav"])
+
+
+def test_forked_child_leaves_the_recording_to_its_parent(tmp_path: Path) -> None:
+    result = _run_child("single", "fork", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "still stopping at exit" not in result.stderr
+    _assert_saved(result, tmp_path, ["recording.wav"])
+
+
+@_needs_exit_threads
+def test_exit_gives_up_on_stop_blocked_by_callback(tmp_path: Path) -> None:
+    result = _run_child("single", "hang", tmp_path, exit_threads=True)
+
+    assert result.returncode >= 0, result.stderr
+    assert "1 recording was still stopping at exit" in result.stderr
+
+
+@_needs_exit_threads
+def test_exit_saves_other_recordings_when_one_callback_never_returns(
+    tmp_path: Path,
+) -> None:
+    result = _run_child("twins", "hang", tmp_path, exit_threads=True)
+
+    assert "1 recording was still stopping at exit" in result.stderr
+    assert not (tmp_path / "twin-0.wav").exists()
+    with wave.open(str(tmp_path / "twin-1.wav"), "rb") as wav_file:
+        assert wav_file.getnframes() == _FRAME_COUNT
