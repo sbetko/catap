@@ -854,6 +854,24 @@ def test_absolute_paths_record_from_a_deleted_working_directory(
     assert all(path.exists() for path in output_paths)
 
 
+def test_start_interrupted_right_after_its_claim_returns_to_idle(
+    tmp_path: Path,
+) -> None:
+    class _InterruptingEvent:
+        def clear(self) -> None:
+            raise KeyboardInterrupt
+
+    recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
+    recorder._capture_engine = cast(Any, _UntouchedEngine())
+    recorder._capture_failure_event = cast(Any, _InterruptingEvent())
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.start()
+
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+
+
 def test_rollback_restores_anchored_destinations_after_chdir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

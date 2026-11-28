@@ -767,36 +767,40 @@ class MultitrackAudioRecorder:
             UnsupportedTapFormatError: If any track's stream format is not
                 a supported PCM layout
         """
-        with self._lifecycle_lock:
-            if self._lifecycle_state == "recording":
-                raise RuntimeError("Already recording")
-            if self.needs_cleanup:
-                raise RuntimeError(
-                    "Recorder has pending cleanup; call stop() before restarting"
-                )
-            if self._lifecycle_state != "idle":
-                raise _LifecycleBusyError("Recorder is already starting or stopping")
-            with _exit_stop_registered(self):
-                self._lifecycle_state = "starting"
-
-        # Keep the previous capture's failure query sticky until a new start
-        # has successfully claimed the idle lifecycle.
-        self._capture_failure_event.clear()
-        with self._stats_lock:
-            track_count = self.track_count
-            self._accepted_frames = [0] * track_count
-            self._dropped_buffers = [0] * track_count
-            self._dropped_frames = [0] * track_count
-            self._track_has_audio = [False] * track_count
-            self._must_discard = False
-        with self._callback_state_lock:
-            self._callbacks_enabled = True
-
         cleanup: list[Callable[[], None]] = []
         aggregate_box = ctypes.c_uint32(0)
+        lifecycle_claimed = False
         start_succeeded = False
-        self._session_owns_aggregate = False
         try:
+            with self._lifecycle_lock:
+                if self._lifecycle_state == "recording":
+                    raise RuntimeError("Already recording")
+                if self.needs_cleanup:
+                    raise RuntimeError(
+                        "Recorder has pending cleanup; call stop() before restarting"
+                    )
+                if self._lifecycle_state != "idle":
+                    raise _LifecycleBusyError(
+                        "Recorder is already starting or stopping"
+                    )
+                with _exit_stop_registered(self):
+                    lifecycle_claimed = True
+                    self._lifecycle_state = "starting"
+
+            # Keep the previous capture's failure query sticky until a new
+            # start has successfully claimed the idle lifecycle.
+            self._capture_failure_event.clear()
+            with self._stats_lock:
+                track_count = self.track_count
+                self._accepted_frames = [0] * track_count
+                self._dropped_buffers = [0] * track_count
+                self._dropped_frames = [0] * track_count
+                self._track_has_audio = [False] * track_count
+                self._must_discard = False
+            with self._callback_state_lock:
+                self._callbacks_enabled = True
+            self._session_owns_aggregate = False
+
             output_paths = _anchor_output_paths(self.output_paths)
             self._start_tap_formats = [
                 self._capture_engine.describe_tap_stream(tap_id)
@@ -861,6 +865,8 @@ class MultitrackAudioRecorder:
             start_succeeded = True
             self._reached_recording = True
         except BaseException as exc:
+            if not lifecycle_claimed:
+                raise
             with self._lifecycle_lock:
                 self._is_recording = False
             # Recover a session lost to an interruption between attach_io_proc
@@ -897,13 +903,14 @@ class MultitrackAudioRecorder:
                 )
             raise
         finally:
-            with self._lifecycle_lock:
-                if start_succeeded:
-                    self._lifecycle_state = "recording"
-                elif self.needs_cleanup:
-                    self._lifecycle_state = "cleanup_failed"
-                else:
-                    self._lifecycle_state = "idle"
+            if lifecycle_claimed:
+                with self._lifecycle_lock:
+                    if start_succeeded:
+                        self._lifecycle_state = "recording"
+                    elif self.needs_cleanup:
+                        self._lifecycle_state = "cleanup_failed"
+                    else:
+                        self._lifecycle_state = "idle"
 
     def _cleanup_aggregate_step(self) -> None:
         """Destroy a bare aggregate the capture session does not own yet."""
