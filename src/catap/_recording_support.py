@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import os
+import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+import weakref
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
-from typing import TypeAlias, TypeVar
+from typing import Protocol, TypeAlias, TypeVar
 
 from catap.audio_buffer import AudioBuffer
 
@@ -61,6 +66,137 @@ def _run_native_drain_loop(
         record_failure(failure)
     finally:
         done_event.set()
+
+
+# Total time the interpreter-exit hook waits for live recorders to stop.
+_EXIT_STOP_TIMEOUT_SECONDS = 30.0
+_EXIT_STOP_RETRY_INTERVAL_SECONDS = 0.01
+
+
+class _LifecycleBusyError(RuntimeError):
+    """start() or stop() was called while another one is still running."""
+
+
+class _NotRecordingError(RuntimeError):
+    """stop() was called with nothing recording and nothing left to clean up."""
+
+
+class _ExitStoppable(Protocol):
+    _lifecycle_state: str
+
+    @property
+    def needs_cleanup(self) -> bool: ...
+
+    def stop(self) -> None: ...
+
+
+def _is_live(recorder: _ExitStoppable) -> bool:
+    """True from the moment start() claims ``recorder`` until it is idle again."""
+    return recorder._lifecycle_state != "idle" or recorder.needs_cleanup
+
+
+# Weakly track started recorders by id() so subclasses with custom __eq__
+# (or unhashable subclasses) still work.
+_EXIT_STOP_RECORDERS: weakref.WeakValueDictionary[int, _ExitStoppable] = (
+    weakref.WeakValueDictionary()
+)
+_EXIT_STOP_LOCK = threading.Lock()
+_exit_stop_begun = False
+
+
+@contextlib.contextmanager
+def _exit_stop_registered(recorder: _ExitStoppable) -> Generator[None]:
+    """Register ``recorder`` with the interpreter-exit hook.
+
+    Callers transition out of ``"idle"`` inside this context manager while
+    holding ``_EXIT_STOP_LOCK``. That serializes startup against the exit
+    hook's snapshot, so a starting recorder is either caught by the hook or
+    rejected because shutdown has already begun.
+    """
+    with _EXIT_STOP_LOCK:
+        if _exit_stop_begun:
+            raise RuntimeError(
+                "Cannot start recording while the interpreter is exiting"
+            )
+        _EXIT_STOP_RECORDERS[id(recorder)] = recorder
+        yield
+
+
+def _stop_recorder_at_exit(recorder: _ExitStoppable) -> None:
+    """Stop ``recorder`` and print any error rather than raising.
+
+    In the unthreaded fallback, an uncaught exception on the main thread
+    would skip stopping the remaining recorders.
+    """
+    while True:
+        try:
+            recorder.stop()
+        except _LifecycleBusyError:
+            # A start() or stop() is still running on another thread. Let it
+            # finish, then stop whatever it left live.
+            time.sleep(_EXIT_STOP_RETRY_INTERVAL_SECONDS)
+            continue
+        except _NotRecordingError:
+            pass  # It left nothing live.
+        except Exception:
+            traceback.print_exc()
+        return
+
+
+def _stop_live_recorders_at_exit() -> None:
+    """Stop and finalize any recordings still running at interpreter exit.
+
+    Each ``stop()`` runs in its own daemon thread under a shared deadline so
+    a stuck callback can't hang shutdown. Python 3.12.0-3.12.2 forbids
+    spawning threads during shutdown, so we fall back to stopping them
+    sequentially on the current thread (without a timeout).
+    """
+    global _exit_stop_begun
+    with _EXIT_STOP_LOCK:
+        _exit_stop_begun = True
+        recorders = [
+            recorder for recorder in _EXIT_STOP_RECORDERS.values() if _is_live(recorder)
+        ]
+
+    threads: list[threading.Thread] = []
+    unthreaded: list[_ExitStoppable] = []
+    for recorder in recorders:
+        thread = threading.Thread(
+            target=_stop_recorder_at_exit,
+            args=(recorder,),
+            name="catap-exit-stop",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            unthreaded.append(recorder)
+        else:
+            threads.append(thread)
+
+    deadline = time.monotonic() + _EXIT_STOP_TIMEOUT_SECONDS
+    for recorder in unthreaded:
+        _stop_recorder_at_exit(recorder)
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+    unfinished = sum(thread.is_alive() for thread in threads)
+    if unfinished:
+        noun = "recording was" if unfinished == 1 else "recordings were"
+        print(
+            f"catap: {unfinished} {noun} still stopping at exit and may not "
+            "have been saved",
+            file=sys.stderr,
+        )
+
+
+atexit.register(_stop_live_recorders_at_exit)
+# Core Audio doesn't survive fork(), so a forked child can't start new
+# recordings or stop inherited ones. Unregister the exit hook in the child
+# and leave inherited recorders to the parent.
+os.register_at_fork(
+    after_in_child=lambda: atexit.unregister(_stop_live_recorders_at_exit)
+)
 
 
 def _validate_recording_target(
