@@ -501,6 +501,19 @@ def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
     assert stat.S_IMODE(output_path.stat().st_mode) == 0o640
 
 
+def test_worker_start_rejects_directory_destination(tmp_path) -> None:
+    # The staging file cannot be renamed over a directory, so without this
+    # check the failure comes at stop() and discards the whole recording.
+    output_path = tmp_path / "recording.wav"
+    output_path.mkdir()
+    worker = _make_worker()
+
+    with pytest.raises(IsADirectoryError):
+        worker.start(_make_worker_config(output_path=output_path))
+
+    assert list(tmp_path.iterdir()) == [output_path]
+
+
 def test_worker_rejects_double_start(tmp_path) -> None:
     worker = _make_worker()
     config = _make_worker_config(output_path=tmp_path / "recording.wav")
