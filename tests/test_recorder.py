@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import stat
 import struct
 import threading
 import wave
@@ -463,6 +464,41 @@ def test_worker_thread_is_daemon() -> None:
     assert worker.thread.daemon is True
 
     worker.stop()
+
+
+@pytest.mark.parametrize(
+    ("umask", "expected_mode"),
+    [(0o022, 0o644), (0o077, 0o600)],
+    ids=["umask-022", "umask-077"],
+)
+def test_worker_publishes_new_file_with_umask_permissions(
+    tmp_path, umask: int, expected_mode: int
+) -> None:
+    # The staging file is renamed into place, so it should respect umask
+    # like open() instead of getting mkstemp's 0o600 mode.
+    output_path = tmp_path / "recording.wav"
+    worker = _make_worker()
+    previous_umask = os.umask(umask)
+    try:
+        worker.start(_make_worker_config(output_path=output_path))
+        worker.stop()
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(output_path.stat().st_mode) == expected_mode
+
+
+def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
+    # Overwriting an existing file should preserve its permissions.
+    output_path = tmp_path / "recording.wav"
+    output_path.touch()
+    output_path.chmod(0o640)
+    worker = _make_worker()
+
+    worker.start(_make_worker_config(output_path=output_path))
+    worker.stop()
+
+    assert stat.S_IMODE(output_path.stat().st_mode) == 0o640
 
 
 def test_worker_rejects_double_start(tmp_path) -> None:

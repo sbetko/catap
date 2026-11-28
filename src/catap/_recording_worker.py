@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import os
 import queue
-import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -594,12 +593,17 @@ class _AudioWorker:
                     # Resolve relative paths now so a later chdir can't
                     # redirect staging or publication.
                     final_output_path = config.output_path.absolute()
-                    fd, temporary_name = tempfile.mkstemp(
-                        dir=final_output_path.parent,
-                        prefix=f".{final_output_path.name}.",
-                        suffix=".tmp",
+                    temporary_output_path = final_output_path.parent / (
+                        f".{final_output_path.name}.{os.urandom(8).hex()}.tmp"
                     )
-                    temporary_output_path = Path(temporary_name)
+                    # This temp file is renamed to the final path on stop, so
+                    # open it with 0o666 (masked by umask) like a normal file
+                    # rather than tempfile.mkstemp's 0o600.
+                    fd = os.open(
+                        temporary_output_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o666,
+                    )
                     stack.callback(
                         self._run_startup_cleanup,
                         lambda: self._unlink_path(temporary_output_path),
@@ -618,6 +622,9 @@ class _AudioWorker:
                         output_file.close,
                         cleanup_failures,
                     )
+                    # Preserve the existing file's permissions when overwriting it.
+                    with contextlib.suppress(FileNotFoundError):
+                        os.fchmod(fd, final_output_path.stat().st_mode & 0o777)
 
                     wav_file = _WavWriter(
                         output_file,
