@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import queue
 import threading
@@ -593,6 +594,15 @@ class _AudioWorker:
                     # Resolve relative paths now so a later chdir can't
                     # redirect staging or publication.
                     final_output_path = config.output_path.absolute()
+                    if final_output_path.is_dir():
+                        # os.replace() can't overwrite a directory; fail at
+                        # start() instead of discarding the whole recording at
+                        # stop().
+                        raise IsADirectoryError(
+                            errno.EISDIR,
+                            os.strerror(errno.EISDIR),
+                            str(final_output_path),
+                        )
                     temporary_output_path = final_output_path.parent / (
                         f".{final_output_path.name}.{os.urandom(8).hex()}.tmp"
                     )
