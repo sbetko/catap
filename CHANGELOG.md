@@ -4,6 +4,41 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+Bug-fix release.
+
+- Fixed a hang at interpreter exit when a script exited or raised without
+  calling `stop()`. Capture threads are now daemon threads, and any recording
+  still running at exit is stopped and saved automatically. Calling `start()`
+  during interpreter shutdown raises `RuntimeError`.
+- Fixed recordings longer than the 4 GiB WAV limit (~6 h 13 m at 48 kHz
+  stereo 16-bit) failing at `stop()` and being discarded. Recordings at or
+  above 4 GiB are now written as RF64 (supported by FFmpeg, Core Audio, and
+  Python's `soundfile` package, though not the stdlib `wave` module); smaller
+  files stay standard WAV. Because the header reserves space for the RF64
+  `ds64` chunk, audio data now starts at byte 80 instead of 44, so code that
+  skips a hardcoded 44-byte header needs to parse WAV chunks instead.
+- Fixed relative output paths following a later `os.chdir()`. Output paths
+  are now resolved when recording starts instead of at `stop()`, so changing
+  the working directory mid-capture won't write into the new directory.
+- Fixed a clean `stop()` dropping an audio buffer delivered just before the
+  device stopped.
+- A bare string passed where a list of bundle IDs, process names, or track
+  labels is expected now means one item. `record_bundle_ids("com.apple.Music",
+  ...)` previously tapped fifteen one-character bundle IDs.
+- Fixed `catap record` and `catap record-multitrack` failing with "reentrant
+  call" when Ctrl+C arrived while output was being written. `catap watch` no
+  longer interleaves lines from concurrent events.
+- Fixed new recordings always being created with mode `0600` regardless of
+  umask. New files now respect the process umask, and overwriting an existing
+  file preserves its mode.
+- Fixed directories being accepted as output paths at `start()`, only to fail
+  and discard the recording at `stop()`. `start()` now raises
+  `IsADirectoryError` immediately.
+- Documented output file behavior in the README, including float32-to-16-bit
+  WAV conversion, RF64, atomic publication, path resolution, and exit cleanup.
+- CI now runs each Quality job on its own Python version (every job had been
+  running 3.14), checks formatting, and limits concurrency on the weekly run.
+
 ## [0.6.1] - 2026-11-04
 
 Maintenance release with no behavior changes.

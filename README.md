@@ -243,6 +243,28 @@ record_system_audio(
 The levels are `MINIMUM`, `LOW`, `MEDIUM`, `HIGH`, and `MAXIMUM`. Raw integers
 and booleans are rejected.
 
+### Output files
+
+- **Format:** Integer PCM WAV. Taps normally deliver float32 audio, which is
+  converted to 16-bit PCM on disk; integer formats keep their original bit
+  depth. Use `on_buffer=` to receive the raw samples.
+- **Long recordings:** Files that reach 4 GiB (~6 h 13 m at 48 kHz stereo
+  16-bit) are written as RF64, the 64-bit WAV extension. FFmpeg, Core Audio,
+  and Python's `soundfile` package read RF64 natively, while the stdlib `wave`
+  module does not. Smaller files stay standard WAV. Because every file
+  reserves header space for the RF64 `ds64` chunk, audio data starts at byte
+  80 rather than 44, so use a WAV parser instead of skipping a fixed 44-byte
+  header.
+- **Publication:** Audio is written to a hidden temporary file beside the
+  destination and moved into place when the recording stops cleanly. A failed
+  capture leaves any existing file at the destination untouched.
+- **Paths:** A relative `output_path` is resolved when recording starts, so a
+  later change of working directory does not move the destination.
+- **Forgotten `stop()`:** If the program exits while a recording is still
+  running, `catap` stops it and saves the file during interpreter shutdown.
+  Treat this as a safety net (it can't run if the process is killed); prefer
+  `record_for()`, a `with` block, or `try`/`finally`.
+
 ### Multitrack capture
 
 `record_multitrack` records each app as its own sample-synchronized track
@@ -274,11 +296,9 @@ multi-file commit is not journal-recovered.
 A running session's tap can be modified without interrupting the capture:
 
 ```python
-session = record_processes(["Safari"], "out.wav")
-session.start()
-session.set_processes(["Safari", "Music"])  # add Music mid-capture
-session.set_mute_behavior(True)  # mute the apps mid-capture
-session.stop()
+with record_processes(["Safari"], "out.wav") as session:
+    session.set_processes(["Safari", "Music"])  # add Music mid-capture
+    session.set_mute_behavior(True)  # mute the apps mid-capture
 ```
 
 `set_processes` is for inclusive process-list taps. Global/exclusive taps use
