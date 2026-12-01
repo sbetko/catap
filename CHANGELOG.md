@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-01
+
 Bug-fix release.
 
 - Fixed a hang at interpreter exit when a script exited or raised without
