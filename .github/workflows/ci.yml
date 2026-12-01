@@ -14,9 +14,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels macOS jobs that sit in the runner queue too long.
-      # Cap scheduled runs at 2 parallel jobs so the weekly matrix doesn't pile up.
-      max-parallel: ${{ github.event_name == 'schedule' && 2 || 10 }}
+      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
+      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
@@ -60,9 +60,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels macOS jobs that sit in the runner queue too long.
-      # Cap scheduled runs at 2 parallel jobs so the weekly matrix doesn't pile up.
-      max-parallel: ${{ github.event_name == 'schedule' && 2 || 10 }}
+      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
+      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
         python-version: ["3.13t", "3.14t", "3.15t"]
@@ -101,9 +101,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels macOS jobs that sit in the runner queue too long.
-      # Cap scheduled runs at 2 parallel jobs so the weekly matrix doesn't pile up.
-      max-parallel: ${{ github.event_name == 'schedule' && 2 || 10 }}
+      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
+      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
 
