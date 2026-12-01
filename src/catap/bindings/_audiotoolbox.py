@@ -6,7 +6,7 @@ import ctypes
 from pathlib import Path
 from typing import Any
 
-from Foundation import NSURL  # ty: ignore[unresolved-import]
+from Foundation import NSURL  # ty: ignore[missing-module-member]
 
 _AudioToolbox = ctypes.cdll.LoadLibrary(
     "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox"

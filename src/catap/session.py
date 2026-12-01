@@ -1164,9 +1164,9 @@ class MultitrackRecordingSession:
         input_stream_count = len(input_device.input_streams) if input_device else 0
         labels = [
             (
-                input_device.name  # ty: ignore[unresolved-attribute]
+                input_device.name  # ty: ignore[missing-union-attribute]
                 if input_stream_count == 1
-                else f"{input_device.name} {index}"  # ty: ignore[unresolved-attribute]
+                else f"{input_device.name} {index}"  # ty: ignore[missing-union-attribute]
             )
             for index in range(input_stream_count)
         ] + [process.name for process in resolved]

@@ -7,14 +7,14 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 import objc
-from Foundation import NSUUID, NSArray, NSNumber  # ty: ignore[unresolved-import]
+from Foundation import NSUUID, NSArray, NSNumber  # ty: ignore[missing-module-member]
 
 if TYPE_CHECKING:
     from catap.bindings.device import AudioDeviceStream
 
 try:
-    CATapDescription = objc.lookUpClass("CATapDescription")  # ty: ignore[unresolved-attribute]
-except objc.nosuchclass_error as e:  # ty: ignore[unresolved-attribute]
+    CATapDescription = objc.lookUpClass("CATapDescription")  # ty: ignore[missing-attribute]
+except objc.nosuchclass_error as e:  # ty: ignore[missing-attribute]
     raise ImportError(
         "CATapDescription class not found. "
         "Ensure you're running on macOS 14.2 or later with "

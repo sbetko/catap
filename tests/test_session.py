@@ -679,7 +679,7 @@ def test_close_accepts_bad_object_after_interrupted_tap_destroy(
         if destroy_calls == 1:
             raise KeyboardInterrupt("interrupted after native destroy")
         error = OSError("tap no longer exists")
-        error.status = kAudioHardwareBadObjectError  # ty: ignore[unresolved-attribute]
+        error.status = kAudioHardwareBadObjectError  # ty: ignore[missing-attribute]
         raise error
 
     monkeypatch.setattr(backend, "destroy_process_tap", _ambiguous_destroy)
@@ -1901,7 +1901,7 @@ def test_multitrack_destroy_taps_publishes_progress_before_interruption(
                 if self.interrupt_destroy:
                     raise KeyboardInterrupt
                 error = OSError("tap no longer exists")
-                error.status = (  # ty: ignore[unresolved-attribute]
+                error.status = (  # ty: ignore[missing-attribute]
                     kAudioHardwareBadObjectError
                 )
                 raise error
