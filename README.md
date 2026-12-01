@@ -28,7 +28,7 @@ CLI:
 
 ```bash
 catap record Safari -d 10 -o safari.wav    # record an app for 10 seconds
-catap record --system -d 10 -o mix.wav     # record a global process-output mix
+catap record --system -d 10 -o mix.wav     # record system audio
 catap record-multitrack Safari Music -o session/   # one synced WAV per app
 catap list-apps                            # see what's producing audio
 ```
@@ -46,12 +46,12 @@ print(f"Recorded {session.duration_seconds:.2f} seconds")
 
 ## What it does
 
-- Record one app, several apps mixed through one tap, a global
-  process-output mix, one output device's stream, or an existing visible tap.
+- Record a single app, several apps mixed together, system audio, a
+  specific output device stream, or an existing visible tap.
 - Record each app as its own sample-synchronized track (multitrack), with one
   optional input-device track per input stream.
 - Record apps by bundle ID on macOS 26+, surviving app restarts.
-- Exclude selected apps from a global or device recording.
+- Exclude selected apps from a system-audio or device recording.
 - Mute tapped apps always or only while the tap is read.
 - Mix captures down to stereo or mono, and create private or visible taps.
 - Retarget a live tap mid-capture: change its process set or mute behavior
@@ -59,33 +59,21 @@ print(f"Recorded {session.duration_seconds:.2f} seconds")
 - Watch Core Audio changes (process list, tap list, devices, default output)
   through a property-listener event layer.
 - Write WAV files, or stream PCM buffers to your own callback.
-- Use bounded queues. Overflow fails the capture and reports dropped buffers
-  and frames instead of growing memory without bound.
+- Bound memory usage with fixed-size queues; overflow fails the capture and
+  reports dropped buffers and frames.
 
 ## Scope
 
-`catap` is a process-output capture library built on the Core Audio tap API.
-It is not a general microphone recorder, an AudioServerPlugIn implementation,
-or a virtual audio driver. Its one input-device path is experimental
-synchronized microphone capture in multitrack sessions.
-
-The single-tap recorder path reads one tap through one private HAL aggregate
-device and accepts packed, interleaved linear PCM formats. The multitrack
-path reads several taps (and optionally one input device) through one
-aggregate, one stream per track. Non-interleaved, compressed, padded, and
-other unsupported stream formats fail at startup.
-
-A format change or destruction of an externally owned tap fails capture and
-discards file output. Equal-format output switches can continue without
-recorder intervention. Seamless recovery after sleep/wake, format-changing
-transitions, or loss of the aggregate or IOProc is not implemented. Known
-background failures set `capture_failed` and wake
-`wait_for_capture_failure()`. `stop()` performs final validation and cleanup.
-See [`docs/core-audio-notes.md`](docs/core-audio-notes.md).
+`catap` captures outgoing app and system audio through macOS's Core Audio tap
+API. It does not create a virtual audio device for other apps to record from,
+and it is not a general microphone recorder (the only input-device support is
+experimental synchronized mic capture in multitrack sessions). See
+[`docs/core-audio-notes.md`](docs/core-audio-notes.md) for supported formats
+and known limitations.
 
 ## Usage
 
-### Command Line
+### Command line
 
 Common commands:
 
@@ -112,20 +100,28 @@ option set.
 
 ### Python API
 
+The `record_*` functions are session builders. They configure a session, and
+nothing is captured until you call `start()` or `record_for()`, or enter a
+`with` block:
+
 ```python
+import time
+
 from catap import record_process
 
-# High-level API: catap manages tap creation, startup, shutdown, and cleanup.
-session = record_process("Safari", output_path="output.wav")
-session.record_for(5)
+with record_process("Safari", output_path="output.wav") as session:
+    time.sleep(5)
 
 print(f"Recorded {session.duration_seconds:.2f} seconds")
 ```
 
+When matching by app name, a query that matches multiple processes raises
+`AmbiguousAudioProcessError` with the candidate list rather than picking one.
+
 If you pass `on_buffer=...`, the callback runs on `catap`'s background worker
-thread so the Core Audio callback stays lightweight. The callback receives an
-`AudioBuffer` with bytes that are safe to keep, frame count, stream format
-metadata, and Core Audio timing metadata:
+thread so the Core Audio IOProc stays lightweight. It receives an `AudioBuffer`
+with copied audio bytes (safe to keep), frame count, stream format, and Core
+Audio timing metadata. Omit `output_path` for streaming-only mode:
 
 ```python
 from catap import AudioBuffer, record_process
@@ -140,8 +136,8 @@ session.record_for(5)
 ```
 
 Do not call `session.stop()` or `recorder.stop()` directly from `on_buffer`.
-The callback runs on the worker that `stop()` must join and finalize. Signal the
-owning thread instead, then let that thread stop the session:
+The callback runs on the worker thread that `stop()` must join and finalize.
+Signal the owning thread instead, then let that thread stop the session:
 
 ```python
 from threading import Event
@@ -167,55 +163,37 @@ finally:
     session.stop()
 ```
 
-Once recording has started, `session.stream_format` exposes the callback
-`AudioStreamFormat` without waiting for the next buffer.
-
-Stopping waits for the callback: queued buffers are still delivered to
-`on_buffer` during shutdown, and the in-flight callback is joined before
-`stop()` returns. A callback that never returns blocks shutdown indefinitely,
-so keep callbacks bounded and quick.
-
-To control the recording lifetime yourself, use the session as a context
-manager:
-
-```python
-import time
-from catap import record_process
-
-with record_process("Safari", output_path="output.wav", mute=False) as session:
-    time.sleep(5)
-
-print(f"Recorded {session.duration_seconds:.2f} seconds")
-```
-
-For streaming-only mode, pass `on_buffer=...` and omit `output_path`.
+During `stop()`, any already-queued buffers are still delivered to `on_buffer`,
+and `stop()` waits for any in-progress callback to finish before returning.
+Keep callbacks quick: a callback that blocks forever will hang `stop()`.
 
 By default, `catap` queues up to 256 pending audio buffers before treating a
 slow writer or callback as a capture failure. Tune this with
-`max_pending_buffers=...` on `record_process`, `record_system_audio`,
-`RecordingSession`, or `AudioRecorder`.
+`max_pending_buffers=...` on session builders, `RecordingSession`, or
+`AudioRecorder`.
 
-A name query that matches multiple processes raises with the candidates in
-the error rather than picking one arbitrarily.
+During a long capture, background failures (such as queue overflow or a
+vanished tap) set `session.capture_failed` and wake
+`session.wait_for_capture_failure()`, and `stop()` then raises the error.
 
 ### Capture variants
 
-Process, system-audio, and bundle-ID session builders accept `mute=` (a bool
-or `TapMuteBehavior`), `mono=True`, and `visible=True` (create a tap other
-audio clients can see). Device capture follows the device's native format, so
-it accepts `mute=` and `visible=` but not `mono=`. Multitrack capture accepts
-`mute=` and `mono=` and creates private taps; a session for an existing tap
-uses that tap's already-configured options. The CLI exposes the applicable
-creation options and intentionally limits `--mute` to app, bundle-ID, and
-device targets:
+Session builders accept `mute=` (a `bool` or `TapMuteBehavior`), `mono=True`,
+and `visible=True` (so other audio clients can see the tap) where they apply:
+device capture uses the device's native format (no `mono=`), multitrack taps
+are always private (no `visible=`), and `record_tap` uses the existing tap's
+settings. Like `record_process`, each call below returns a session ready to
+start:
 
 ```python
 from catap import (
     TapMuteBehavior,
+    list_audio_taps,
     record_bundle_ids,
     record_device,
     record_processes,
     record_system_audio,
+    record_tap,
 )
 
 record_processes(["Safari", "Music"], "both.wav")  # one mixed tap
@@ -225,23 +203,21 @@ record_processes(["Safari"], "s.wav", mute=TapMuteBehavior.MUTED_WHEN_TAPPED)
 
 # macOS 26+: tap by bundle ID; the tap re-attaches if the app restarts.
 record_bundle_ids(["com.apple.Music"], "music.wav", restore=True)
+
+# Attach to an existing non-private tap without taking ownership of it.
+tap = next(tap for tap in list_audio_taps() if tap.name == "Shared Mix")
+record_tap(tap, output_path="shared-mix.wav")
 ```
 
-Recorder and session paths accept `drift_compensation_quality=`. `None`
-preserves Core Audio's default. Other values must be a
-`DriftCompensationQuality` member:
+With `mute=True`, the app stays muted for the lifetime of the recording
+session; pass `mute=TapMuteBehavior.MUTED_WHEN_TAPPED` to mute only while the
+tap is actively being read. (In the CLI, `--mute` and `--mute-when-tapped` are
+disallowed with `--system`.) See [`docs/mute-behavior.md`](docs/mute-behavior.md)
+for how the mute modes behave when a tap outlives its recorder.
 
-```python
-from catap import DriftCompensationQuality, record_system_audio
-
-record_system_audio(
-    "mix.wav",
-    drift_compensation_quality=DriftCompensationQuality.HIGH,
-)
-```
-
-The levels are `MINIMUM`, `LOW`, `MEDIUM`, `HIGH`, and `MAXIMUM`. Raw integers
-and booleans are rejected.
+Recorders and session builders also accept `drift_compensation_quality=` with a
+`DriftCompensationQuality` member (`MINIMUM`, `LOW`, `MEDIUM`, `HIGH`, or
+`MAXIMUM`), or `None` to keep Core Audio's default.
 
 ### Output files
 
@@ -267,10 +243,9 @@ and booleans are rejected.
 
 ### Multitrack capture
 
-`record_multitrack` records each app as its own sample-synchronized track
-through one aggregate device. Each app gets one WAV and shares one clock.
-`microphone=True` adds one track per input-device stream (experimental;
-requires microphone permission):
+`record_multitrack` records each app to its own sample-synchronized WAV file
+using a shared aggregate device and clock. Pass `microphone=True` to add a
+track per input-device stream (experimental; requires microphone permission):
 
 ```python
 from catap import record_multitrack
@@ -280,16 +255,10 @@ session.record_for(30)
 print(session.track_labels, session.track_captured_only_silence)
 ```
 
-The output directory is created automatically, including missing parents.
-Explicit `output_paths=` entries must name distinct destinations; path aliases,
-including relative-component, case-only, and canonically equivalent Unicode
-spellings, are rejected before capture starts.
-
-A dropped buffer group, vanished tap, format change, or other track failure
-discards every track instead of publishing a desynchronized session.
-Publication is transactional across errors and interruptions handled by the
-running Python process. An abrupt process kill or power loss during the final
-multi-file commit is not journal-recovered.
+A missing `output_dir` is created automatically. Explicit `output_paths=`
+entries must point to distinct files in existing directories. If any track
+fails (dropped buffers, a vanished tap, a format change, etc.), all tracks are
+discarded rather than publishing a partial, desynchronized recording.
 
 ### Live tap retargeting
 
@@ -301,15 +270,15 @@ with record_processes(["Safari"], "out.wav") as session:
     session.set_mute_behavior(True)  # mute the apps mid-capture
 ```
 
-`set_processes` is for inclusive process-list taps. Global/exclusive taps use
-their process list as exclusions, and bundle-ID taps have a separate target
-list, so `set_processes` rejects both rather than silently reversing or mixing
-their semantics.
+`set_processes` only works on inclusive process-list taps. It raises
+`ValueError` on bundle-ID taps and exclusion-list taps (such as system-audio
+taps).
 
-Lower level, `get_tap_description(tap_id)` / `set_tap_description(tap_id,
-description)` expose the same Core Audio property directly. Changing fields
-that alter the tap's stream format (mono, mixdown, device) mid-capture makes
-the recorder fail the capture rather than publish mixed-format output.
+At a lower level, `get_tap_description(tap_id)` and
+`set_tap_description(tap_id, description)` expose the same Core Audio property
+directly. Changing fields that alter the stream format (such as `mono`, mixdown
+mode, or target device) mid-recording will fail the capture rather than writing
+mixed-format audio.
 
 ### Watching Core Audio changes
 
@@ -331,17 +300,11 @@ with events.watch_audio_processes(on_change):
 
 The CLI equivalent is `catap watch`.
 
-### Mute Behavior
-
-With `record_process(..., mute=True)`, the app stays muted for the lifetime
-of the recording session. Pass `mute=TapMuteBehavior.MUTED_WHEN_TAPPED` to
-mute only while the tap is actually being read. The lower-level mute modes
-behave differently if the tap outlives the recorder; see
-[`docs/mute-behavior.md`](docs/mute-behavior.md).
-
 ### Low-level API
 
 ```python
+import time
+
 from catap import (
     AudioRecorder,
     TapDescription,
@@ -349,8 +312,6 @@ from catap import (
     create_process_tap,
     destroy_process_tap,
     find_process_by_name,
-    list_audio_taps,
-    record_tap,
 )
 
 process = find_process_by_name("Safari")
@@ -359,8 +320,6 @@ print(f"Found: {process.name} (PID: {process.pid})")
 tap_desc = TapDescription.stereo_mixdown_of_processes([process.audio_object_id])
 tap_desc.name = "My Recording"
 tap_desc.mute_behavior = TapMuteBehavior.UNMUTED  # or MUTED
-
-import time
 
 tap_id = create_process_tap(tap_desc)
 recorder = AudioRecorder(tap_id, "output.wav")
@@ -378,40 +337,12 @@ finally:
 print(f"Recorded {recorder.duration_seconds:.2f} seconds")
 ```
 
-If `stop()` raises while `recorder.needs_cleanup` is still true, the recorder
-kept the Core Audio objects it could not safely release. Call `stop()` again
-to retry the teardown, and destroy the tap only once cleanup succeeds: a tap
-created with mute enabled keeps its process muted for as long as the tap
-exists. The high-level `RecordingSession` implements this retry contract for
-you and exposes the same state as `session.needs_cleanup`; if a
-`session.close()` fails, call it again to retry.
-
-If another app has already created a non-private tap, you can discover it and
-attach a recorder without taking ownership of the tap itself:
-
-```python
-from catap import list_audio_taps, record_tap
-
-tap = next(tap for tap in list_audio_taps() if tap.name == "Shared Mix")
-session = record_tap(tap, output_path="shared-mix.wav")
-session.record_for(5)
-```
-
-Device-targeted taps can be built directly from discovered output streams:
-
-```python
-from catap import TapDescription, find_process_by_name, list_audio_devices
-
-process = find_process_by_name("Safari")
-device = next(device for device in list_audio_devices() if device.is_default_output)
-stream = device.output_streams[0]
-
-tap_desc = TapDescription.of_processes_for_device_stream(
-    [process.audio_object_id],
-    stream,
-)
-tap_desc.name = "Safari on default speakers"
-```
+If `stop()` raises and `recorder.needs_cleanup` is still `True`, the recorder
+still holds Core Audio objects it couldn't safely release. Call `stop()` again
+to retry cleanup, and only destroy the tap once `needs_cleanup` is `False` (a
+muted tap keeps its process muted until the tap is destroyed).
+`RecordingSession` handles this for you and exposes the same `needs_cleanup`
+flag: if `session.close()` fails, call it again to retry.
 
 ## Permissions
 
@@ -423,12 +354,11 @@ When you run from a terminal (for example `uv run catap record Spotify`),
 macOS attributes capture to the terminal app, so grant permission to
 Terminal, iTerm, or whichever host is launching `catap`.
 
-If permission is missing, macOS still delivers audio buffers — zeroed. A
-capture that "succeeds" but contains only silence usually means the hosting
-app was never granted access (or needs a restart after being granted).
-Check `session.captured_only_silence` after recording; the CLI prints a
-warning automatically. Permission changes take effect after the host app
-restarts.
+Without permission, macOS still delivers audio buffers, but they're all zeros.
+If audio was playing and the capture is silent, the host app probably hasn't
+been granted access or hasn't been restarted since you enabled it. Check
+`session.captured_only_silence` after recording (the CLI prints a warning
+automatically).
 
 Modifying a live tap's description (`set_tap_description`,
 `session.set_processes`) requires the same permission and raises
@@ -459,9 +389,9 @@ system-audio-capture entitlement.
    Workers write WAV data and invoke optional `on_buffer` callbacks outside
    the Core Audio real-time path.
 
-The Core Audio notes live in [`docs/core-audio-notes.md`](docs/core-audio-notes.md).
-Recorder callback and queueing design is in
-[`docs/performance.md`](docs/performance.md).
+See [`docs/core-audio-notes.md`](docs/core-audio-notes.md) for Core Audio
+details and [`docs/performance.md`](docs/performance.md) for the callback and
+queueing design.
 
 ## Development
 
@@ -475,18 +405,20 @@ uv sync --group dev
 
 ```bash
 uv run --group dev ruff check .
+uv run --group dev ruff format --check .
 uv run --group dev ty check --error-on-warning src tests
 uv run --group dev pytest
 uv run --group dev python -m build
 uv run --group dev twine check dist/*
 ```
 
-Free-threaded checks:
+### Free-threaded checks
 
 ```bash
-uv python install 3.13t 3.14t
+uv python install 3.13t 3.14t 3.15t
 uv run --python 3.13t --group dev pytest
 uv run --python 3.14t --group dev pytest
+uv run --python 3.15t --group dev pytest
 CATAP_RUN_INTEGRATION=1 uv run --python 3.14t --group dev pytest \
   tests/test_integration.py::test_record_system_audio_smoke
 ```
@@ -497,10 +429,10 @@ CATAP_RUN_INTEGRATION=1 uv run --python 3.14t --group dev pytest \
 CATAP_RUN_INTEGRATION=1 uv run --group dev pytest -m integration
 ```
 
-`CATAP_RUN_INTEGRATION=1` runs the structural Core Audio cases. Also set
+`CATAP_RUN_INTEGRATION=1` runs the structural Core Audio cases. Add
 `CATAP_RUN_TONE_INTEGRATION=1` for permissioned tone, live mutation,
-microphone, and bundle-relaunch checks. See [`RELEASE.md`](RELEASE.md) for
-host requirements and the release gate.
+microphone, and bundle-relaunch tests. See [`RELEASE.md`](RELEASE.md) for host
+setup and the release gate.
 
 ## License
 

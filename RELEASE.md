@@ -5,16 +5,8 @@
 1. Update `project.version` in [`pyproject.toml`](./pyproject.toml), then run
    `uv lock`.
 2. Add release notes in [`CHANGELOG.md`](./CHANGELOG.md).
-3. Run quality gates locally:
-
-```bash
-uv sync --group dev
-uv run --group dev ruff check .
-uv run --group dev ty check --error-on-warning src tests
-uv run --group dev pytest
-uv run --group dev python -m build
-uv run --group dev twine check dist/*
-```
+3. Run `uv sync --group dev` and the
+   [quality checks in `README.md`](./README.md#quality-checks).
 
 Run the permissioned integration tests on the latest macOS release. Grant the
 test runner access to System Audio Recording, Microphone, and Automation.
@@ -25,8 +17,8 @@ CATAP_RUN_INTEGRATION=1 CATAP_RUN_TONE_INTEGRATION=1 \
   uv run --group dev pytest -m integration
 ```
 
-Require no skips. The suite plays audible tones, controls QuickTime Player,
-and records the default microphone. Hosted CI cannot run this gate.
+Every test must run with zero skips. The suite plays audible tones, controls
+QuickTime Player, and records the default microphone, so hosted CI can't run it.
 
 4. Commit and tag:
 
