@@ -213,7 +213,7 @@ def test_describe_tap_stream_raises_stale_tap_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stale_error = OSError("bad object")
-    stale_error.status = kAudioHardwareBadObjectError  # ty: ignore[unresolved-attribute]
+    stale_error.status = kAudioHardwareBadObjectError  # ty: ignore[missing-attribute]
     monkeypatch.setattr(
         capture_module,
         "_get_tap_format",

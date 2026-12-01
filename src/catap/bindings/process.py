@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from AppKit import NSRunningApplication, NSWorkspace  # ty: ignore[unresolved-import]
+from AppKit import NSRunningApplication, NSWorkspace  # ty: ignore[missing-module-member]
 
 from catap.bindings._coreaudio import (
     get_optional_property_cfstring as _get_optional_audio_object_cfstring_property,

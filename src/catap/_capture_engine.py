@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from Foundation import NSArray, NSDictionary, NSNumber  # ty: ignore[unresolved-import]
+from Foundation import NSArray, NSDictionary, NSNumber  # ty: ignore[missing-module-member]
 
 from catap._recording_support import _add_secondary_failure, _combine_errors
 from catap.bindings._audiotoolbox import (

@@ -111,7 +111,7 @@ def _property_address(
 def _status_error(message: str, status: int) -> OSError:
     """Return an ``OSError`` annotated with the Core Audio status code."""
     error = OSError(message)
-    error.status = status  # ty: ignore[unresolved-attribute]
+    error.status = status  # ty: ignore[missing-attribute]
     return error
 
 
@@ -222,7 +222,7 @@ def get_property_cfstring(
         return None
 
     try:
-        return str(objc.objc_object(c_void_p=cf_string_ref.value))  # ty: ignore[unresolved-attribute]
+        return str(objc.objc_object(c_void_p=cf_string_ref.value))  # ty: ignore[missing-attribute]
     finally:
         _CFRelease(cf_string_ref)
 
@@ -400,6 +400,6 @@ def get_property_objc_object(
         # ``AudioObjectGetPropertyData`` hands the caller an owned reference.
         # PyObjC retains the object again when it builds the Python proxy, so
         # balance Core Audio's reference after the proxy has taken ownership.
-        return objc.objc_object(c_void_p=objc_ref.value)  # ty: ignore[unresolved-attribute]
+        return objc.objc_object(c_void_p=objc_ref.value)  # ty: ignore[missing-attribute]
     finally:
         _CFRelease(objc_ref)

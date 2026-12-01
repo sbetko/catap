@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 
-from Foundation import NSString  # ty: ignore[unresolved-import]
+from Foundation import NSString  # ty: ignore[missing-module-member]
 
 from catap.audio_buffer import _format_id_to_fourcc
 from catap.bindings._audiotoolbox import (
