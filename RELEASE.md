@@ -39,7 +39,7 @@ gh run watch
 6. Smoke-test the TestPyPI upload:
 
 ```bash
-uv venv --seed --python 3.12 /tmp/catap-testpypi
+uv venv --clear --seed --python 3.12 /tmp/catap-testpypi
 source /tmp/catap-testpypi/bin/activate
 pip install \
   --index-url https://test.pypi.org/simple/ \
@@ -58,7 +58,7 @@ the `pyobjc-*` runtime dependencies.)
 ## Optional smoke checks after publish
 
 ```bash
-uv venv --seed --python 3.12 /tmp/catap-smoke
+uv venv --clear --seed --python 3.12 /tmp/catap-smoke
 source /tmp/catap-smoke/bin/activate
 pip install catap==X.Y.Z
 catap --help
