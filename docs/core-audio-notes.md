@@ -15,37 +15,39 @@
 - Watch property changes (process list, tap list, device list, default
   output device, tap format) through `AudioObjectAddPropertyListener`,
   delivered on a catap dispatcher thread.
-- Record one tap through one private aggregate device, or several taps
-  (plus optionally one input device) through one aggregate as
+- Record a single tap through a private aggregate device, or multiple taps
+  (plus an optional input device) through a shared aggregate as
   sample-synchronized tracks. The IOProc receives one buffer per aggregate
-  input stream and queues each callback as an atomic group.
+  input stream and enqueues each callback as an atomic group.
 - Record packed, interleaved linear PCM through the bundled native IOProc.
-- Optionally select Core Audio's minimum, low, medium, high, or maximum
-  drift-compensation quality for every tap in a capture aggregate; omitting
-  the option leaves the operating-system default unchanged.
+- Optionally set Core Audio's drift-compensation quality (`minimum` through
+  `maximum`) for every tap in a capture aggregate, leaving Core Audio's
+  default unchanged when omitted.
 - Detect mid-capture tap format changes and tap destruction through
   listeners, re-verified at stop; failures discard the output.
 - Drop and report audio when the native ring or Python worker falls behind;
   in multitrack, whole callback groups drop together so tracks never tear.
 - `capture_failed` and `wait_for_capture_failure()` expose a sticky failure
-  signal. `record_for()` and CLI waits wake early. Teardown stays on the owner
-  thread.
+  flag so `record_for()` and the CLI can wake early while keeping teardown on
+  the owning thread.
 
-Unsupported tap formats fail at startup. Core Audio returns tap ID 0 for an
-unsatisfiable description such as a global non-mixdown tap.
-`create_process_tap` turns that into an error.
+Unsupported tap formats fail at startup. Core Audio reports an unsatisfiable
+description (such as a global non-mixdown tap) by returning tap ID 0, which
+`create_process_tap` turns into an error.
 
 ## Unsupported
 
-- Automatic continuity across sleep/wake, a vanished aggregate or IOProc, or
-  format-changing device transitions. Equal-format default-output switches
-  continued transparently in qualification; detectable faults fail capture
-  and discard output, but catap does not reconnect them.
+- Automatic recovery after sleep/wake, a vanished aggregate or IOProc, or
+  device switches that change the stream format. Switching the default output
+  device without changing the stream format kept working in local testing;
+  detectable faults fail capture and discard output rather than reconnecting.
 - Non-interleaved, compressed, padded, or unusual stream formats.
 - Live mutation of a running aggregate's tap list
   (`kAudioAggregateDevicePropertyTapList`); sessions recreate instead.
 - Core Audio areas outside process taps and simple device metadata:
   controls, clocks, plug-ins, and AudioServerPlugIn drivers.
+- Crash recovery during the final multi-file save in multitrack sessions: an
+  abrupt process kill or power loss mid-save is not journal-recovered.
 
 ## Empirical behaviors (macOS 26.2)
 
@@ -57,11 +59,3 @@ unsatisfiable description such as a global non-mixdown tap.
 - `CATapDescription.processRestoreEnabled` defaults to true on macOS 26.
 - Setting `kAudioTapPropertyDescription` without System Audio Recording
   permission fails with `!hog` (kAudioDevicePermissionsError).
-
-## Checks
-
-```bash
-uv run --group dev pytest
-CATAP_RUN_INTEGRATION=1 CATAP_RUN_TONE_INTEGRATION=1 \
-  uv run --group dev pytest -m integration
-```

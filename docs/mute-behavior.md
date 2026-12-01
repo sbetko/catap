@@ -2,10 +2,10 @@
 
 `record_process(..., mute=True)` uses `TapMuteBehavior.MUTED`. The app is
 muted while the recording session is active because the session creates the tap
-on `start()` and destroys it on `stop()`. Every session builder also accepts a
-`TapMuteBehavior` directly (`mute=TapMuteBehavior.MUTED_WHEN_TAPPED`; CLI
-`--mute-when-tapped`), and `session.set_mute_behavior(...)` changes a live
-tap's mute mode mid-capture.
+on `start()` and destroys it on `stop()`. Every session builder that creates a
+tap also accepts a `TapMuteBehavior` directly
+(`mute=TapMuteBehavior.MUTED_WHEN_TAPPED`; CLI `--mute-when-tapped`), and
+`session.set_mute_behavior(...)` changes a live tap's mute mode mid-capture.
 
 If you use the lower-level tap API directly, the tap can outlive the recorder.
 The two mute modes behave differently in that case:
@@ -30,12 +30,13 @@ Local listening tests showed:
   tap itself is destroyed.
 
 Neither `kAudioHardwarePropertyProcessIsAudible` nor
-`kAudioDevicePropertyProcessMute` tracked these transitions during the
-tests, so the audible behavior is the useful signal.
+`kAudioDevicePropertyProcessMute` reflected these transitions during testing,
+so verify mute transitions by listening to actual playback rather than reading
+those properties.
 
 ## Cleanup retries
 
-`RecordingSession` destroys its tap only after recorder teardown succeeds. If
-a `stop()` or `close()` fails and `session.needs_cleanup` stays true, the tap
-continues to exist — and a `MUTED` tap keeps its process muted — until a
-retried `close()` succeeds or the recording process exits.
+`RecordingSession` only destroys its tap after recorder teardown succeeds. If
+`stop()` or `close()` fails and `session.needs_cleanup` stays `True`, the tap
+remains alive (and a `MUTED` tap keeps its process muted) until a retried
+`close()` succeeds or the process exits.
