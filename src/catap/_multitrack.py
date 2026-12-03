@@ -810,19 +810,12 @@ class MultitrackAudioRecorder:
             input_device_uids = (
                 (self.input_device_uid,) if self.input_device_uid else ()
             )
-            if self.drift_compensation_quality is None:
-                aggregate_id = self._capture_engine.create_aggregate_for_taps(
-                    self.tap_ids,
-                    input_device_uids=input_device_uids,
-                    out=aggregate_box,
-                )
-            else:
-                aggregate_id = self._capture_engine.create_aggregate_for_taps(
-                    self.tap_ids,
-                    input_device_uids=input_device_uids,
-                    drift_compensation_quality=self.drift_compensation_quality,
-                    out=aggregate_box,
-                )
+            aggregate_id = self._capture_engine.create_aggregate_for_taps(
+                self.tap_ids,
+                input_device_uids=input_device_uids,
+                drift_compensation_quality=self.drift_compensation_quality,
+                out=aggregate_box,
+            )
             self._aggregate_device_id = aggregate_id
             self._session_owns_aggregate = False
             cleanup.append(self._cleanup_aggregate_step)
@@ -872,9 +865,7 @@ class MultitrackAudioRecorder:
             # Recover a session lost to an interruption between attach_io_proc
             # returning and the assignment above.
             failed_session = self._capture_engine.failed_capture_session
-            if self._capture_session is None and isinstance(
-                failed_session, _TapCaptureSession
-            ):
+            if self._capture_session is None and failed_session is not None:
                 self._capture_session = failed_session
                 self._session_owns_aggregate = True
             for step in reversed(cleanup):
