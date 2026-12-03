@@ -230,12 +230,10 @@ def test_open_tap_capture_creates_aggregate_device_and_io_proc(
     callback = object()
     calls: list[tuple[str, object]] = []
 
-    def create_aggregate_device(
-        tap_uid: str,
-        name: str,
-        out: object = None,
-    ) -> int:
-        calls.append(("aggregate", (tap_uid, name)))
+    def create_aggregate_device(tap_uid: str, name: str, **kwargs: object) -> int:
+        calls.append(
+            ("aggregate", (tap_uid, name, kwargs["drift_compensation_quality"]))
+        )
         return 55
 
     def create_io_proc(
@@ -254,10 +252,17 @@ def test_open_tap_capture_creates_aggregate_device_and_io_proc(
     )
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
 
-    session = capture_module._TapCaptureEngine().open_tap_capture(123, callback)
+    session = capture_module._TapCaptureEngine().open_tap_capture(
+        123,
+        callback,
+        drift_compensation_quality=DriftCompensationQuality.HIGH,
+    )
 
     assert calls == [
-        ("aggregate", ("tap-uid", "catap Recording Device")),
+        (
+            "aggregate",
+            ("tap-uid", "catap Recording Device", DriftCompensationQuality.HIGH),
+        ),
         ("io-proc", (55, callback, None)),
     ]
     assert session.aggregate_device_id == 55
@@ -276,7 +281,7 @@ def test_open_tap_capture_passes_client_data(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
 
     def create_io_proc(
@@ -310,7 +315,7 @@ def test_open_tap_capture_destroys_aggregate_when_io_proc_creation_fails(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(
         capture_module,
@@ -339,8 +344,9 @@ def test_open_tap_capture_destroys_aggregate_recovered_after_interruption(
         name: str,
         *,
         out: ctypes.c_uint32,
+        **kwargs: object,
     ) -> int:
-        del tap_uid, name
+        del tap_uid, name, kwargs
         out.value = 55
         raise KeyboardInterrupt
 
@@ -374,7 +380,7 @@ def test_open_tap_capture_notes_cleanup_failure_when_unwind_fails(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(
         capture_module,
@@ -415,7 +421,7 @@ def test_open_tap_capture_unwinds_registered_io_proc_when_interrupted(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
     monkeypatch.setattr(
@@ -454,7 +460,7 @@ def test_open_tap_capture_preserves_session_when_io_proc_unwind_fails(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
     monkeypatch.setattr(
@@ -498,7 +504,7 @@ def test_open_tap_capture_publishes_ownership_until_caller_acknowledges(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
     engine = capture_module._TapCaptureEngine()

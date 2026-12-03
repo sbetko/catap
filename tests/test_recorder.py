@@ -18,6 +18,7 @@ import pytest
 import catap._capture_engine as capture_module
 import catap._recording_worker as worker_module
 import catap.recorder as recorder_module
+from _fakes import FakeCaptureEngine
 from catap.audio_buffer import (
     AudioBuffer as PublicAudioBuffer,
     AudioStreamFormat,
@@ -309,25 +310,8 @@ def test_recorder_rejects_non_integer_max_pending_buffers(value: object) -> None
 
 
 def test_recorder_threads_drift_quality_to_capture_engine() -> None:
-    class _QualityCaptureEngine:
-        failed_capture_session = None
-
-        def __init__(self) -> None:
-            self.quality: DriftCompensationQuality | None = None
-
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                is_signed_integer=False,
-            )
+    class _QualityCaptureEngine(FakeCaptureEngine):
+        quality: DriftCompensationQuality | None = None
 
         def open_tap_capture(
             self,
@@ -347,7 +331,7 @@ def test_recorder_threads_drift_quality_to_capture_engine() -> None:
         on_buffer=lambda buffer: None,
         drift_compensation_quality=DriftCompensationQuality.MEDIUM,
     )
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
 
     with pytest.raises(OSError, match="stop after observing quality"):
         recorder.start()
@@ -1047,14 +1031,9 @@ def test_stop_releases_native_recorder_after_io_proc_destruction(
 def test_stop_finishes_cleanup_after_capture_interrupt() -> None:
     interrupt = KeyboardInterrupt("capture cleanup interrupted")
 
-    class _InterruptingCaptureEngine:
-        def stop(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-
+    class _InterruptingCaptureEngine(FakeCaptureEngine):
         def close(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-            session.io_proc_destroyed = True
-            session.aggregate_device_destroyed = True
+            super().close(session)
             raise interrupt
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
@@ -1064,7 +1043,7 @@ def test_stop_finishes_cleanup_after_capture_interrupt() -> None:
         io_proc_id=ctypes.c_void_p(77),
         started=True,
     )
-    recorder._capture_engine = cast(Any, _InterruptingCaptureEngine())
+    recorder._capture_engine = _InterruptingCaptureEngine()
     recorder._is_recording = True
     recorder._lifecycle_state = "recording"
     recorder._native_recorder = cast(Any, native_recorder)
@@ -1218,13 +1197,8 @@ def test_stop_retries_interrupted_native_retention_publication(
     interrupt = KeyboardInterrupt("retention interrupted")
     append_calls = 0
 
-    class _InterruptingCaptureEngine:
-        @staticmethod
-        def stop(session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-
-        @staticmethod
-        def close(session: capture_module._TapCaptureSession) -> None:
+    class _InterruptingCaptureEngine(FakeCaptureEngine):
+        def close(self, session: capture_module._TapCaptureSession) -> None:
             session.started = False
 
     class _InterruptingList(list[tuple[object, object]]):
@@ -1243,7 +1217,7 @@ def test_stop_retries_interrupted_native_retention_publication(
         io_proc_id=ctypes.c_void_p(77),
         started=True,
     )
-    recorder._capture_engine = cast(Any, _InterruptingCaptureEngine())
+    recorder._capture_engine = _InterruptingCaptureEngine()
     recorder._is_recording = True
     recorder._lifecycle_state = "recording"
     recorder._native_recorder = cast(Any, native_recorder)
@@ -1275,17 +1249,6 @@ def test_stop_finishes_lifetime_boundary_after_drain_check_interrupt(
     drain_checks = 0
     drain_stop_calls = 0
 
-    class _ClosingCaptureEngine:
-        @staticmethod
-        def stop(session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-
-        @staticmethod
-        def close(session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-            session.io_proc_destroyed = True
-            session.aggregate_device_destroyed = True
-
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
     native_recorder = _InspectableNativeRecorder()
     capture_session = capture_module._TapCaptureSession(
@@ -1293,7 +1256,7 @@ def test_stop_finishes_lifetime_boundary_after_drain_check_interrupt(
         io_proc_id=ctypes.c_void_p(77),
         started=True,
     )
-    recorder._capture_engine = cast(Any, _ClosingCaptureEngine())
+    recorder._capture_engine = FakeCaptureEngine()
     recorder._is_recording = True
     recorder._lifecycle_state = "recording"
     recorder._native_recorder = cast(Any, native_recorder)
@@ -1535,7 +1498,7 @@ def test_stop_signals_native_drain_only_after_device_stop(
     buffers: list[PublicAudioBuffer] = []
     recorder = AudioRecorder(123, on_buffer=buffers.append)
 
-    class _DeviceStopCaptureEngine(_LifecycleCaptureEngine):
+    class _DeviceStopCaptureEngine(FakeCaptureEngine):
         drain_signalled_before_device_stop: bool | None = None
 
         def stop(self, session: capture_module._TapCaptureSession) -> None:
@@ -1551,7 +1514,7 @@ def test_stop_signals_native_drain_only_after_device_stop(
             super().stop(session)
 
     engine = _DeviceStopCaptureEngine()
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     monkeypatch.setattr(recorder, "_create_native_recorder", lambda: native_recorder)
 
     recorder.start()
@@ -1573,7 +1536,7 @@ def test_failed_start_does_not_clobber_existing_output_file(
     monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
     monkeypatch.setattr(capture_module, "_get_tap_format", _stub_tap_format)
 
-    def _fail_create_aggregate(tap_uid: str, name: str, out: object = None) -> int:
+    def _fail_create_aggregate(tap_uid: str, name: str, **kwargs: object) -> int:
         raise OSError("aggregate failed")
 
     monkeypatch.setattr(
@@ -1595,41 +1558,22 @@ def test_failed_device_start_does_not_clobber_existing_output_file(tmp_path) -> 
     original_bytes = b"keep-this-audio"
     output_path.write_bytes(original_bytes)
 
-    class _StartFailingCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                False,
-                bytes_per_frame=8,
-                is_interleaved=True,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> capture_module._TapCaptureSession:
-            del tap_id, callback, client_data
-            return capture_module._TapCaptureSession(55, ctypes.c_void_p(77))
-
+    class _StartFailingCaptureEngine(FakeCaptureEngine):
         def start(self, session: capture_module._TapCaptureSession) -> None:
             del session
             raise OSError("device start failed")
 
-        def close(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-            session.io_proc_destroyed = True
-            session.aggregate_device_destroyed = True
-
     recorder = AudioRecorder(123, output_path)
-    recorder._capture_engine = cast(Any, _StartFailingCaptureEngine())
+    recorder._capture_engine = _StartFailingCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            32,
+            False,
+            bytes_per_frame=8,
+            is_interleaved=True,
+        )
+    )
 
     with pytest.raises(OSError, match="device start failed"):
         recorder.start()
@@ -1646,27 +1590,16 @@ def test_failed_start_abandons_native_state_when_io_proc_cleanup_fails(
     native_recorder = _InspectableNativeRecorder()
     capture_session = capture_module._TapCaptureSession(55, ctypes.c_void_p(77))
 
-    class _CaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                16,
-                False,
-                bytes_per_frame=4,
-            )
-
+    class _CaptureEngine(FakeCaptureEngine):
         def open_tap_capture(
             self,
             tap_id: int,
             callback: object,
             client_data: object | None = None,
+            *,
+            drift_compensation_quality: DriftCompensationQuality | None = None,
         ) -> capture_module._TapCaptureSession:
-            del tap_id, callback, client_data
+            del tap_id, callback, client_data, drift_compensation_quality
             return capture_session
 
         def close(self, session: capture_module._TapCaptureSession) -> None:
@@ -1685,7 +1618,15 @@ def test_failed_start_abandons_native_state_when_io_proc_cleanup_fails(
     )
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _CaptureEngine())
+    recorder._capture_engine = _CaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            16,
+            False,
+            bytes_per_frame=4,
+        )
+    )
     monkeypatch.setattr(
         recorder._worker,
         "start",
@@ -1722,31 +1663,20 @@ def test_failed_start_retains_recovered_capture_until_native_retry(
 
     abandoned_captures = _TwiceFailingList()
 
-    class _CaptureEngine:
-        failed_capture_session = capture_session
-
-        @staticmethod
-        def describe_tap_stream(tap_id: int) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                16,
-                False,
-                bytes_per_frame=4,
-            )
-
-        @staticmethod
+    class _CaptureEngine(FakeCaptureEngine):
         def open_tap_capture(
+            self,
             tap_id: int,
             callback: object,
             client_data: object | None = None,
+            *,
+            drift_compensation_quality: DriftCompensationQuality | None = None,
         ) -> capture_module._TapCaptureSession:
-            del tap_id, callback, client_data
+            del tap_id, callback, client_data, drift_compensation_quality
+            self.failed_capture_session = capture_session
             raise OSError("capture ownership publication failed")
 
-        @staticmethod
-        def close(session: capture_module._TapCaptureSession) -> None:
+        def close(self, session: capture_module._TapCaptureSession) -> None:
             session.started = False
             session.aggregate_device_destroyed = True
 
@@ -1762,7 +1692,15 @@ def test_failed_start_retains_recovered_capture_until_native_retry(
     )
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _CaptureEngine())
+    recorder._capture_engine = _CaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            16,
+            False,
+            bytes_per_frame=4,
+        )
+    )
 
     with pytest.raises(OSError, match="capture ownership publication failed"):
         recorder.start()
@@ -1826,7 +1764,7 @@ def test_start_cleans_capture_after_return_handoff_interrupt(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 55,
+        lambda tap_uid, name, **kwargs: 55,
     )
     monkeypatch.setattr(
         capture_module,
@@ -1903,46 +1841,27 @@ def test_start_uses_native_io_proc_when_dylib_is_available(
         def close(self) -> None:
             self.closed = True
 
-    class _NativeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                is_signed_integer=False,
-            )
-
+    class _NativeCaptureEngine(FakeCaptureEngine):
         def open_tap_capture(
             self,
             tap_id: int,
             callback: object,
             client_data: object | None = None,
+            *,
+            drift_compensation_quality: DriftCompensationQuality | None = None,
         ) -> capture_module._TapCaptureSession:
-            del tap_id
             capture_calls.append((callback, client_data))
-            return capture_module._TapCaptureSession(55, ctypes.c_void_p(77))
-
-        def start(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = True
-
-        def stop(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-
-        def close(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-            session.io_proc_destroyed = True
-            session.aggregate_device_destroyed = True
+            return super().open_tap_capture(
+                tap_id,
+                callback,
+                client_data,
+                drift_compensation_quality=drift_compensation_quality,
+            )
 
     monkeypatch.setattr(recorder_module, "NativeCoreAudioRecorder", _FakeNativeRecorder)
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _NativeCaptureEngine())
+    recorder._capture_engine = _NativeCaptureEngine()
 
     recorder.start()
     recorder.stop()
@@ -1967,30 +1886,6 @@ def test_start_fails_when_native_recorder_is_unavailable(
             del kwargs
             raise RuntimeError("native dylib missing")
 
-    class _CaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                is_signed_integer=False,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open without native recorder")
-
     monkeypatch.setattr(
         recorder_module,
         "NativeCoreAudioRecorder",
@@ -1998,7 +1893,7 @@ def test_start_fails_when_native_recorder_is_unavailable(
     )
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _CaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine()
 
     with pytest.raises(RuntimeError, match="native dylib missing"):
         recorder.start()
@@ -2017,7 +1912,7 @@ def test_failed_start_unwinds_cleanup_for_non_oserror_exceptions(
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, out=None: 42,
+        lambda tap_uid, name, **kwargs: 42,
     )
     monkeypatch.setattr(
         capture_module,
@@ -2087,15 +1982,14 @@ def test_start_preserves_primary_when_lifecycle_publication_is_interrupted() -> 
         def __exit__(self, *args: object) -> None:
             del args
 
-    class _StartFailingCaptureEngine:
-        @staticmethod
-        def describe_tap_stream(tap_id: int) -> capture_module._TapStreamFormat:
+    class _StartFailingCaptureEngine(FakeCaptureEngine):
+        def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
             del tap_id
             raise primary
 
     lifecycle_lock = _InterruptingLock()
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _StartFailingCaptureEngine())
+    recorder._capture_engine = _StartFailingCaptureEngine()
     recorder._lifecycle_lock = cast(Any, lifecycle_lock)
 
     with pytest.raises(OSError, match="stream description failed") as exc_info:
@@ -2113,14 +2007,13 @@ def test_start_preserves_primary_when_lifecycle_publication_is_interrupted() -> 
 def test_start_restores_terminal_state_after_lifecycle_claim_interrupt() -> None:
     interrupt = KeyboardInterrupt("interrupted after start claim")
 
-    class _InterruptingCaptureEngine:
-        @staticmethod
-        def describe_tap_stream(tap_id: int) -> capture_module._TapStreamFormat:
+    class _InterruptingCaptureEngine(FakeCaptureEngine):
+        def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
             del tap_id
             raise interrupt
 
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _InterruptingCaptureEngine())
+    recorder._capture_engine = _InterruptingCaptureEngine()
 
     with pytest.raises(
         KeyboardInterrupt,
@@ -2741,33 +2634,18 @@ def test_stop_preserves_finalize_failure_cause(
 
 
 def test_start_rejects_non_interleaved_tap_format() -> None:
-    class _FakeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                True,
-                bytes_per_frame=4,
-                is_interleaved=False,
-                is_signed_integer=False,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open for unsupported formats")
-
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _FakeCaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            32,
+            True,
+            bytes_per_frame=4,
+            is_interleaved=False,
+            is_signed_integer=False,
+        )
+    )
 
     with pytest.raises(UnsupportedTapFormatError, match="non-interleaved"):
         recorder.start()
@@ -2776,33 +2654,18 @@ def test_start_rejects_non_interleaved_tap_format() -> None:
 
 
 def test_start_rejects_non_linear_pcm_tap_format() -> None:
-    class _FakeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                format_id=int.from_bytes(b"aac ", "big"),
-                is_signed_integer=False,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open for unsupported formats")
-
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _FakeCaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            32,
+            True,
+            bytes_per_frame=8,
+            format_id=int.from_bytes(b"aac ", "big"),
+            is_signed_integer=False,
+        )
+    )
 
     with pytest.raises(UnsupportedTapFormatError, match="only linear PCM"):
         recorder.start()
@@ -2811,33 +2674,18 @@ def test_start_rejects_non_linear_pcm_tap_format() -> None:
 
 
 def test_start_rejects_big_endian_tap_format() -> None:
-    class _FakeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                16,
-                False,
-                bytes_per_frame=4,
-                is_big_endian=True,
-                is_signed_integer=True,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open for unsupported formats")
-
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _FakeCaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            16,
+            False,
+            bytes_per_frame=4,
+            is_big_endian=True,
+            is_signed_integer=True,
+        )
+    )
 
     with pytest.raises(UnsupportedTapFormatError, match="big-endian"):
         recorder.start()
@@ -2846,32 +2694,17 @@ def test_start_rejects_big_endian_tap_format() -> None:
 
 
 def test_start_rejects_unsigned_integer_tap_format() -> None:
-    class _FakeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                16,
-                False,
-                bytes_per_frame=4,
-                is_signed_integer=False,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open for unsupported formats")
-
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _FakeCaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            16,
+            False,
+            bytes_per_frame=4,
+            is_signed_integer=False,
+        )
+    )
 
     with pytest.raises(UnsupportedTapFormatError, match="signed integer PCM"):
         recorder.start()
@@ -2880,32 +2713,17 @@ def test_start_rejects_unsigned_integer_tap_format() -> None:
 
 
 def test_start_rejects_padded_tap_frames() -> None:
-    class _FakeCaptureEngine:
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                24,
-                False,
-                bytes_per_frame=8,
-                is_interleaved=True,
-            )
-
-        def open_tap_capture(
-            self,
-            tap_id: int,
-            callback: object,
-            client_data: object | None = None,
-        ) -> object:
-            del tap_id, callback, client_data
-            raise AssertionError("capture should not open for unsupported formats")
-
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _FakeCaptureEngine())
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            24,
+            False,
+            bytes_per_frame=8,
+            is_interleaved=True,
+        )
+    )
 
     with pytest.raises(
         UnsupportedTapFormatError,
@@ -2916,41 +2734,33 @@ def test_start_rejects_padded_tap_frames() -> None:
     assert recorder._lifecycle_state == "idle"
 
 
-class _FormatOnlyCaptureEngine:
-    """Capture engine stub that reports one format and refuses to open."""
-
-    def __init__(self, stream_format: capture_module._TapStreamFormat) -> None:
-        self._stream_format = stream_format
-
-    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
-        del tap_id
-        return self._stream_format
+class _NeverOpenedCaptureEngine(FakeCaptureEngine):
+    """Capture engine for a start() that must fail before it opens capture."""
 
     def open_tap_capture(
         self,
         tap_id: int,
         callback: object,
         client_data: object | None = None,
-    ) -> object:
-        del tap_id, callback, client_data
-        raise AssertionError("capture should not open for unsupported formats")
+        *,
+        drift_compensation_quality: DriftCompensationQuality | None = None,
+    ) -> capture_module._TapCaptureSession:
+        del tap_id, callback, client_data, drift_compensation_quality
+        raise AssertionError("start() opened capture")
 
 
 @pytest.mark.parametrize("sample_rate", [float("nan"), float("inf"), float("-inf")])
 def test_start_rejects_non_finite_tap_sample_rate(sample_rate: float) -> None:
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(
-        Any,
-        _FormatOnlyCaptureEngine(
-            capture_module._TapStreamFormat(
-                sample_rate,
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                is_signed_integer=False,
-            )
-        ),
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            sample_rate,
+            2,
+            32,
+            True,
+            bytes_per_frame=8,
+            is_signed_integer=False,
+        )
     )
 
     with pytest.raises(UnsupportedTapFormatError, match="Unsupported tap sample rate"):
@@ -2961,18 +2771,15 @@ def test_start_rejects_non_finite_tap_sample_rate(sample_rate: float) -> None:
 
 def test_streaming_start_rejects_non_finite_tap_sample_rate() -> None:
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(
-        Any,
-        _FormatOnlyCaptureEngine(
-            capture_module._TapStreamFormat(
-                float("nan"),
-                2,
-                32,
-                True,
-                bytes_per_frame=8,
-                is_signed_integer=False,
-            )
-        ),
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            float("nan"),
+            2,
+            32,
+            True,
+            bytes_per_frame=8,
+            is_signed_integer=False,
+        )
     )
 
     with pytest.raises(UnsupportedTapFormatError, match="Unsupported tap sample rate"):
@@ -2984,18 +2791,15 @@ def test_streaming_start_rejects_non_finite_tap_sample_rate() -> None:
 @pytest.mark.parametrize("bits_per_sample", [8, 40, 48, 64])
 def test_start_rejects_unwritable_integer_bit_depths(bits_per_sample: int) -> None:
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(
-        Any,
-        _FormatOnlyCaptureEngine(
-            capture_module._TapStreamFormat(
-                48_000.0,
-                2,
-                bits_per_sample,
-                False,
-                bytes_per_frame=2 * (bits_per_sample // 8),
-                is_signed_integer=True,
-            )
-        ),
+    recorder._capture_engine = _NeverOpenedCaptureEngine(
+        capture_module._TapStreamFormat(
+            48_000.0,
+            2,
+            bits_per_sample,
+            False,
+            bytes_per_frame=2 * (bits_per_sample // 8),
+            is_signed_integer=True,
+        )
     )
 
     with pytest.raises(
@@ -3030,57 +2834,16 @@ def test_captured_only_silence_latches_on_nonzero_audio() -> None:
     assert recorder.captured_only_silence is True
 
 
-class _LifecycleCaptureEngine:
-    """Minimal working capture engine for full start/stop flows."""
-
-    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
-        del tap_id
-        return capture_module._TapStreamFormat(
-            48_000.0,
-            2,
-            32,
-            True,
-            bytes_per_frame=8,
-            is_signed_integer=False,
-        )
-
-    def open_tap_capture(
-        self,
-        tap_id: int,
-        callback: object,
-        client_data: object | None = None,
-    ) -> capture_module._TapCaptureSession:
-        del tap_id, callback, client_data
-        return capture_module._TapCaptureSession(55, ctypes.c_void_p(77))
-
-    def start(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = True
-
-    def stop(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = False
-
-    def close(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = False
-        session.io_proc_destroyed = True
-        session.aggregate_device_destroyed = True
-
-
-class _StopCheckCaptureEngine(_LifecycleCaptureEngine):
-    """Lifecycle engine that counts describe calls for stop-time re-checks."""
+class _StopCheckCaptureEngine(FakeCaptureEngine):
+    """Capture engine that counts describe calls for stop-time re-checks."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.describe_calls = 0
 
     def _stream_format(self, call_number: int) -> capture_module._TapStreamFormat:
         del call_number
-        return capture_module._TapStreamFormat(
-            48_000.0,
-            2,
-            32,
-            True,
-            bytes_per_frame=8,
-            is_signed_integer=False,
-        )
+        return self.stream_format
 
     def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
         del tap_id
@@ -3089,14 +2852,10 @@ class _StopCheckCaptureEngine(_LifecycleCaptureEngine):
 
 
 def test_live_tap_disappearance_wakes_owner_without_tearing_down() -> None:
-    class _VanishingCaptureEngine(_LifecycleCaptureEngine):
-        def __init__(self) -> None:
-            self.vanished = False
+    class _VanishingCaptureEngine(FakeCaptureEngine):
+        vanished = False
 
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
+        def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
             if self.vanished:
                 raise AudioTapNotFoundError(
                     f"Audio tap {tap_id} is no longer available."
@@ -3105,7 +2864,7 @@ def test_live_tap_disappearance_wakes_owner_without_tearing_down() -> None:
 
     engine = _VanishingCaptureEngine()
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     recorder.start()
 
     engine.vanished = True
@@ -3123,7 +2882,7 @@ def test_live_tap_disappearance_wakes_owner_without_tearing_down() -> None:
 
 def test_capture_failure_signal_resets_only_after_new_start_claim() -> None:
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _LifecycleCaptureEngine())
+    recorder._capture_engine = FakeCaptureEngine()
     recorder._capture_failure_event.set()
     recorder._lifecycle_state = "starting"
 
@@ -3192,7 +2951,7 @@ def test_stop_fails_when_tap_format_drifts(tmp_path) -> None:
 
     output_path = tmp_path / "recording.wav"
     recorder = AudioRecorder(123, output_path)
-    recorder._capture_engine = cast(Any, _DriftingCaptureEngine())
+    recorder._capture_engine = _DriftingCaptureEngine()
 
     recorder.start()
     with pytest.raises(
@@ -3218,7 +2977,7 @@ def test_stop_fails_when_tap_disappears_mid_capture(tmp_path) -> None:
 
     output_path = tmp_path / "recording.wav"
     recorder = AudioRecorder(123, output_path)
-    recorder._capture_engine = cast(Any, _VanishingTapEngine())
+    recorder._capture_engine = _VanishingTapEngine()
 
     recorder.start()
     with pytest.raises(OSError, match="disappeared during capture"):
@@ -3233,7 +2992,7 @@ def test_stop_publishes_when_tap_format_is_unchanged(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     recorder = AudioRecorder(123, output_path)
     engine = _StopCheckCaptureEngine()
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
 
     recorder.start()
     recorder.stop()
@@ -3254,7 +3013,7 @@ def test_relative_output_path_is_anchored_when_recording_starts(
     unrelated_path.write_bytes(b"unrelated file")
     monkeypatch.chdir(start_directory)
     recorder = AudioRecorder(123, "recording.wav")
-    recorder._capture_engine = cast(Any, _StopCheckCaptureEngine())
+    recorder._capture_engine = _StopCheckCaptureEngine()
 
     recorder.start()
     monkeypatch.chdir(later_directory)
@@ -3278,8 +3037,15 @@ def test_stop_quiesces_capture_before_final_drift_check(tmp_path) -> None:
             tap_id: int,
             callback: object,
             client_data: object | None = None,
+            *,
+            drift_compensation_quality: DriftCompensationQuality | None = None,
         ) -> capture_module._TapCaptureSession:
-            session = super().open_tap_capture(tap_id, callback, client_data)
+            session = super().open_tap_capture(
+                tap_id,
+                callback,
+                client_data,
+                drift_compensation_quality=drift_compensation_quality,
+            )
             self.capture_session = session
             return session
 
@@ -3295,7 +3061,7 @@ def test_stop_quiesces_capture_before_final_drift_check(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     recorder = AudioRecorder(123, output_path)
     engine = _StopBeforeCheckEngine()
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
 
     recorder.start()
     recorder.stop()
@@ -3325,7 +3091,7 @@ def test_stop_retries_transient_drift_watch_close_failure(
     )
     output_path = tmp_path / "recording.wav"
     recorder = AudioRecorder(123, output_path)
-    recorder._capture_engine = cast(Any, _LifecycleCaptureEngine())
+    recorder._capture_engine = FakeCaptureEngine()
     recorder.start()
 
     with pytest.raises(OSError, match="listener removal failed"):
@@ -3346,7 +3112,7 @@ def test_stop_retries_transient_drift_watch_close_failure(
 
 def test_needs_cleanup_is_false_while_recording() -> None:
     recorder = AudioRecorder(123, on_buffer=lambda buffer: None)
-    recorder._capture_engine = cast(Any, _LifecycleCaptureEngine())
+    recorder._capture_engine = FakeCaptureEngine()
 
     recorder.start()
     assert recorder.is_recording is True
