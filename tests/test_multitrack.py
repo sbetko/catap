@@ -6,6 +6,7 @@ import ctypes
 import threading
 import time
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +15,7 @@ import pytest
 import catap._capture_engine as capture_module
 import catap._multitrack as multitrack_module
 import catap.recorder as recorder_module
+from _fakes import FakeCaptureEngine
 from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
 from catap._native_coreaudio import (
     NativeAudioChunk,
@@ -55,68 +57,6 @@ class _UntouchedEngine:
     failed_capture_session = None
 
 
-class _SimulatedEngine:
-    """Capture engine that lets start() and stop() complete without devices."""
-
-    failed_capture_session = None
-
-    def __init__(self, track_count: int) -> None:
-        self.track_count = track_count
-
-    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
-        del tap_id
-        return _stream_format()
-
-    def create_aggregate_for_taps(
-        self,
-        tap_ids: object,
-        *,
-        input_device_uids: object = (),
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
-        del tap_ids, input_device_uids
-        if out is not None:
-            out.value = 55
-        return 55
-
-    def describe_aggregate_input_streams(
-        self,
-        device_id: int,
-    ) -> list[capture_module._TapStreamFormat]:
-        del device_id
-        return [_stream_format()] * self.track_count
-
-    def attach_io_proc(
-        self,
-        aggregate_device_id: int,
-        callback: object,
-        client_data: object | None = None,
-    ) -> capture_module._TapCaptureSession:
-        return capture_module._TapCaptureSession(
-            aggregate_device_id,
-            ctypes.c_void_p(77),
-            io_proc_callback=callback,
-            client_data=client_data,
-        )
-
-    def acknowledge_capture_session(
-        self,
-        session: capture_module._TapCaptureSession,
-    ) -> None:
-        del session
-
-    def start(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = True
-
-    def stop(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = False
-
-    def close(self, session: capture_module._TapCaptureSession) -> None:
-        session.started = False
-        session.io_proc_destroyed = True
-        session.aggregate_device_destroyed = True
-
-
 def _no_drift_watch(*args: object) -> None:
     del args
     raise OSError("simulated capture registers no Core Audio listeners")
@@ -132,7 +72,10 @@ def _simulated_recorder(
         list(range(11, 11 + len(output_paths))),
         output_paths,
     )
-    recorder._capture_engine = cast(Any, _SimulatedEngine(len(output_paths)))
+    recorder._capture_engine = FakeCaptureEngine(
+        _stream_format(),
+        track_count=len(output_paths),
+    )
     return recorder
 
 
@@ -237,24 +180,14 @@ def test_pre_start_properties_report_idle_state(tmp_path: Path) -> None:
 
 
 def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None:
-    class _QualityCaptureEngine:
-        failed_capture_session = None
-
-        def __init__(self) -> None:
-            self.quality: DriftCompensationQuality | None = None
-
-        def describe_tap_stream(
-            self,
-            tap_id: int,
-        ) -> capture_module._TapStreamFormat:
-            del tap_id
-            return _stream_format()
+    class _QualityCaptureEngine(FakeCaptureEngine):
+        quality: DriftCompensationQuality | None = None
 
         def create_aggregate_for_taps(
             self,
-            tap_ids: list[int],
+            tap_ids: Sequence[int],
             *,
-            input_device_uids: tuple[str, ...] = (),
+            input_device_uids: Sequence[str] = (),
             drift_compensation_quality: DriftCompensationQuality | None = None,
             out: ctypes.c_uint32 | None = None,
         ) -> int:
@@ -268,7 +201,7 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
         _paths(tmp_path, 2),
         drift_compensation_quality=DriftCompensationQuality.MAXIMUM,
     )
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     recorder._capture_failure_event.set()
 
     with pytest.raises(OSError, match="stop after observing quality"):
@@ -557,7 +490,7 @@ def test_stop_signals_drain_only_after_device_stop() -> None:
     )
     native = _RingRecorder()
 
-    class _DeviceStopEngine:
+    class _DeviceStopEngine(FakeCaptureEngine):
         drain_signalled_before_device_stop: bool | None = None
 
         def stop(self, session: capture_module._TapCaptureSession) -> None:
@@ -568,15 +501,10 @@ def test_stop_signals_drain_only_after_device_stop() -> None:
             # AudioDeviceStop doesn't return until the in-flight IOProc
             # callback has written its buffer group to the ring.
             native.queued.extend(_last_group())
-            session.started = False
-
-        def close(self, session: capture_module._TapCaptureSession) -> None:
-            session.started = False
-            session.io_proc_destroyed = True
-            session.aggregate_device_destroyed = True
+            super().stop(session)
 
     engine = _DeviceStopEngine()
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     _start_test_workers(recorder)
     recorder._capture_session = capture_module._TapCaptureSession(
         55,
@@ -1023,8 +951,9 @@ def test_commit_retries_backup_unlink_without_rolling_back_published_wavs(
 
 
 def test_stop_retries_bare_aggregate_cleanup_without_losing_id() -> None:
-    class _RetryingAggregateEngine:
+    class _RetryingAggregateEngine(FakeCaptureEngine):
         def __init__(self) -> None:
+            super().__init__()
             self.destroy_calls: list[int] = []
 
         def destroy_aggregate_device(self, device_id: int) -> None:
@@ -1038,7 +967,7 @@ def test_stop_retries_bare_aggregate_cleanup_without_losing_id() -> None:
         [None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     recorder._aggregate_device_id = 55
     recorder._lifecycle_state = "cleanup_failed"
 
@@ -1056,8 +985,9 @@ def test_stop_retries_bare_aggregate_cleanup_without_losing_id() -> None:
 
 
 def test_stop_accepts_bad_object_after_interrupted_aggregate_destroy() -> None:
-    class _AmbiguousAggregateEngine:
+    class _AmbiguousAggregateEngine(FakeCaptureEngine):
         def __init__(self) -> None:
+            super().__init__()
             self.destroy_calls: list[int] = []
 
         def destroy_aggregate_device(self, device_id: int) -> None:
@@ -1074,7 +1004,7 @@ def test_stop_accepts_bad_object_after_interrupted_aggregate_destroy() -> None:
         [None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._capture_engine = cast(Any, engine)
+    recorder._capture_engine = engine
     recorder._aggregate_device_id = 55
     recorder._lifecycle_state = "cleanup_failed"
 

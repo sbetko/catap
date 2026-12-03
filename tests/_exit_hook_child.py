@@ -36,6 +36,7 @@ from typing import Any, cast
 import catap._multitrack as multitrack_module
 import catap._recording_support as support_module
 import catap.recorder as recorder_module
+from _fakes import FakeCaptureEngine
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._multitrack import MultitrackAudioRecorder
 from catap._native_coreaudio import load_native_coreaudio
@@ -60,51 +61,19 @@ _STREAM_FORMAT = _TapStreamFormat(
 _start_entered = threading.Event()
 
 
-class _SimulatedCaptureEngine:
+class _SimulatedCaptureEngine(FakeCaptureEngine):
     """Capture engine that hands the native IOProc to this script."""
 
-    failed_capture_session = None
-
     def __init__(self, track_count: int, *, slow_start: bool = False) -> None:
-        self.track_count = track_count
+        super().__init__(_STREAM_FORMAT, track_count=track_count)
         self.slow_start = slow_start
-        self.tap_stream_format = _STREAM_FORMAT
         self.client_data: object | None = None
 
     def describe_tap_stream(self, tap_id: int) -> _TapStreamFormat:
-        del tap_id
         if self.slow_start:
             _start_entered.set()
             time.sleep(1.0)
-        return self.tap_stream_format
-
-    def open_tap_capture(
-        self,
-        tap_id: int,
-        callback: object,
-        client_data: object | None = None,
-    ) -> _TapCaptureSession:
-        del tap_id
-        return self.attach_io_proc(55, callback, client_data)
-
-    def create_aggregate_for_taps(
-        self,
-        tap_ids: object,
-        *,
-        input_device_uids: object = (),
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
-        del tap_ids, input_device_uids
-        if out is not None:
-            out.value = 55
-        return 55
-
-    def describe_aggregate_input_streams(
-        self,
-        device_id: int,
-    ) -> list[_TapStreamFormat]:
-        del device_id
-        return [_STREAM_FORMAT] * self.track_count
+        return super().describe_tap_stream(tap_id)
 
     def attach_io_proc(
         self,
@@ -113,29 +82,7 @@ class _SimulatedCaptureEngine:
         client_data: object | None = None,
     ) -> _TapCaptureSession:
         self.client_data = client_data
-        return _TapCaptureSession(
-            aggregate_device_id,
-            ctypes.c_void_p(77),
-            io_proc_callback=callback,
-            client_data=client_data,
-        )
-
-    def acknowledge_capture_session(self, session: _TapCaptureSession) -> None:
-        del session
-
-    def start(self, session: _TapCaptureSession) -> None:
-        session.started = True
-
-    def stop(self, session: _TapCaptureSession) -> None:
-        session.started = False
-
-    def close(self, session: _TapCaptureSession) -> None:
-        session.started = False
-        session.io_proc_destroyed = True
-        session.aggregate_device_destroyed = True
-
-    def destroy_aggregate_device(self, device_id: int) -> None:
-        del device_id
+        return super().attach_io_proc(aggregate_device_id, callback, client_data)
 
 
 def _no_drift_watch(*args: object) -> None:
@@ -236,7 +183,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     if scenario == "starting":
         # Another thread is still inside start() when the script ends.
         slow_engine = _SimulatedCaptureEngine(1, slow_start=True)
-        recorders[0]._capture_engine = cast(Any, slow_engine)
+        recorders[0]._capture_engine = slow_engine
         threading.Thread(target=recorders[0].start, daemon=True).start()
         if not _start_entered.wait(10.0):
             raise RuntimeError("start() never reached the capture engine")
@@ -248,7 +195,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
             recorder.track_count if isinstance(recorder, MultitrackAudioRecorder) else 1
         )
         engines.append(engine)
-        recorder._capture_engine = cast(Any, engine)
+        recorder._capture_engine = engine
         recorder.start()
         _feed(engine, frame_count)
 
@@ -267,7 +214,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     if scenario == "raise":
         raise RuntimeError("script failed before calling stop()")
     if scenario == "fail":
-        engines[0].tap_stream_format = _TapStreamFormat(
+        engines[0].stream_format = _TapStreamFormat(
             44_100.0,
             _CHANNELS,
             16,
@@ -277,7 +224,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
         )
     if scenario == "late-start":
         late = AudioRecorder(124, output_dir / "late.wav")
-        late._capture_engine = cast(Any, _SimulatedCaptureEngine(1))
+        late._capture_engine = _SimulatedCaptureEngine(1)
 
         def start_during_exit() -> None:
             while recorders[0]._lifecycle_state != "stopping":
