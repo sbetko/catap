@@ -437,19 +437,12 @@ class _TapCaptureEngine:
         session: _TapCaptureSession | None = None
 
         try:
-            if drift_compensation_quality is None:
-                aggregate_device_id = _create_aggregate_device_for_tap(
-                    tap_uid,
-                    "catap Recording Device",
-                    out=aggregate_device_box,
-                )
-            else:
-                aggregate_device_id = _create_aggregate_device_for_tap(
-                    tap_uid,
-                    "catap Recording Device",
-                    drift_compensation_quality=drift_compensation_quality,
-                    out=aggregate_device_box,
-                )
+            aggregate_device_id = _create_aggregate_device_for_tap(
+                tap_uid,
+                "catap Recording Device",
+                drift_compensation_quality=drift_compensation_quality,
+                out=aggregate_device_box,
+            )
             # Allocate every Python owner before handing Core Audio the client-data
             # pointer. After successful registration, returning this already-built
             # session cannot lose the IOProc ID to a Python allocation failure.

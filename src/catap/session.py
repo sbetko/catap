@@ -689,21 +689,13 @@ class RecordingSession:
                     out=created_tap_id,
                 )
             self._tap_id = tap_id
-            if self.drift_compensation_quality is None:
-                recorder = self._backend.create_recorder(
-                    tap_id,
-                    self.output_path,
-                    on_buffer=self._on_buffer,
-                    max_pending_buffers=self._max_pending_buffers,
-                )
-            else:
-                recorder = self._backend.create_recorder(
-                    tap_id,
-                    self.output_path,
-                    on_buffer=self._on_buffer,
-                    max_pending_buffers=self._max_pending_buffers,
-                    drift_compensation_quality=self.drift_compensation_quality,
-                )
+            recorder = self._backend.create_recorder(
+                tap_id,
+                self.output_path,
+                on_buffer=self._on_buffer,
+                max_pending_buffers=self._max_pending_buffers,
+                drift_compensation_quality=self.drift_compensation_quality,
+            )
             self._recorder = recorder
             recorder.start()
         except BaseException as exc:
@@ -1308,25 +1300,15 @@ class MultitrackRecordingSession:
                 self._backend.create_process_tap(tap_description, out=box)
             self._tap_ids = [box.value for box in boxes]
 
-            if self.drift_compensation_quality is None:
-                recorder = self._backend.create_multitrack_recorder(
-                    self._tap_ids,
-                    self.output_paths,
-                    on_track_buffer=self._on_track_buffer,
-                    max_pending_buffers=self._max_pending_buffers,
-                    input_device_uid=self._input_device_uid,
-                    input_stream_count=self._input_stream_count,
-                )
-            else:
-                recorder = self._backend.create_multitrack_recorder(
-                    self._tap_ids,
-                    self.output_paths,
-                    on_track_buffer=self._on_track_buffer,
-                    max_pending_buffers=self._max_pending_buffers,
-                    input_device_uid=self._input_device_uid,
-                    input_stream_count=self._input_stream_count,
-                    drift_compensation_quality=self.drift_compensation_quality,
-                )
+            recorder = self._backend.create_multitrack_recorder(
+                self._tap_ids,
+                self.output_paths,
+                on_track_buffer=self._on_track_buffer,
+                max_pending_buffers=self._max_pending_buffers,
+                input_device_uid=self._input_device_uid,
+                input_stream_count=self._input_stream_count,
+                drift_compensation_quality=self.drift_compensation_quality,
+            )
             self._recorder = recorder
             recorder.start()
         except BaseException as exc:

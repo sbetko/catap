@@ -733,27 +733,14 @@ class AudioRecorder:
             try:
                 native_recorder = self._create_native_recorder()
                 self._native_recorder = native_recorder
-                if self.drift_compensation_quality is None:
-                    capture_session = self._capture_engine.open_tap_capture(
-                        self.tap_id,
-                        native_recorder.io_proc_pointer,
-                        native_recorder.handle,
-                    )
-                else:
-                    capture_session = self._capture_engine.open_tap_capture(
-                        self.tap_id,
-                        native_recorder.io_proc_pointer,
-                        native_recorder.handle,
-                        drift_compensation_quality=self.drift_compensation_quality,
-                    )
-                self._capture_session = capture_session
-                acknowledge_capture_session = getattr(
-                    self._capture_engine,
-                    "acknowledge_capture_session",
-                    None,
+                capture_session = self._capture_engine.open_tap_capture(
+                    self.tap_id,
+                    native_recorder.io_proc_pointer,
+                    native_recorder.handle,
+                    drift_compensation_quality=self.drift_compensation_quality,
                 )
-                if acknowledge_capture_session is not None:
-                    acknowledge_capture_session(capture_session)
+                self._capture_session = capture_session
+                self._capture_engine.acknowledge_capture_session(capture_session)
                 cleanup.append(lambda: self._capture_engine.close(capture_session))
                 capture_cleanup_registered = True
 
@@ -774,14 +761,12 @@ class AudioRecorder:
                 native_handled = native_recorder is None
                 try:
                     try:
-                        failed_capture_session = getattr(
-                            self._capture_engine,
-                            "failed_capture_session",
-                            None,
+                        failed_capture_session = (
+                            self._capture_engine.failed_capture_session
                         )
-                        if capture_session is None and isinstance(
-                            failed_capture_session,
-                            _TapCaptureSession,
+                        if (
+                            capture_session is None
+                            and failed_capture_session is not None
                         ):
                             capture_session = failed_capture_session
                             self._capture_session = capture_session
