@@ -6,13 +6,12 @@ import ctypes
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import Any
 
 from Foundation import NSArray, NSDictionary, NSNumber  # ty: ignore[missing-module-member]
 
 from catap._recording_support import _add_secondary_failure, _combine_errors
 from catap.bindings._audiotoolbox import (
-    AudioBufferList,
     AudioStreamBasicDescription,
     kAudioFormatFlagIsBigEndian,
     kAudioFormatFlagIsFloat,
@@ -38,50 +37,10 @@ from catap.drift import (
     _validate_drift_compensation_quality,
 )
 
-
-class AudioTimeStamp(ctypes.Structure):
-    """Core Audio AudioTimeStamp structure."""
-
-    _fields_ = [
-        ("mSampleTime", ctypes.c_double),
-        ("mHostTime", ctypes.c_uint64),
-        ("mRateScalar", ctypes.c_double),
-        ("mWordClockTime", ctypes.c_uint64),
-        ("mSMPTETime", ctypes.c_uint8 * 24),
-        ("mFlags", ctypes.c_uint32),
-        ("mReserved", ctypes.c_uint32),
-    ]
-
-
-if TYPE_CHECKING:
-    AudioTimeStampPtr: TypeAlias = ctypes._Pointer[AudioTimeStamp]
-    AudioBufferListPtr: TypeAlias = ctypes._Pointer[AudioBufferList]
-else:
-    AudioTimeStampPtr = ctypes.c_void_p
-    AudioBufferListPtr = ctypes.c_void_p
-
-
 kAudioTapPropertyUID = int.from_bytes(b"tuid", "big")
 kAudioTapPropertyFormat = int.from_bytes(b"tfmt", "big")
 kAudioDevicePropertyStreams = int.from_bytes(b"stm#", "big")
 kAudioStreamPropertyVirtualFormat = int.from_bytes(b"sfmt", "big")
-kAudioTimeStampSampleTimeValid = 1 << 0
-kAudioTimeStampHostTimeValid = 1 << 1
-kAudioTimeStampRateScalarValid = 1 << 2
-kAudioTimeStampWordClockTimeValid = 1 << 3
-
-
-AudioDeviceIOProcType = ctypes.CFUNCTYPE(
-    ctypes.c_int32,  # OSStatus return
-    ctypes.c_uint32,  # AudioObjectID inDevice
-    ctypes.POINTER(AudioTimeStamp),  # const AudioTimeStamp* inNow
-    ctypes.POINTER(AudioBufferList),  # const AudioBufferList* inInputData
-    ctypes.POINTER(AudioTimeStamp),  # const AudioTimeStamp* inInputTime
-    ctypes.POINTER(AudioBufferList),  # AudioBufferList* outOutputData
-    ctypes.POINTER(AudioTimeStamp),  # const AudioTimeStamp* inOutputTime
-    ctypes.c_void_p,  # void* inClientData
-)
-
 
 _AudioHardwareCreateAggregateDevice = _CoreAudio.AudioHardwareCreateAggregateDevice
 _AudioHardwareCreateAggregateDevice.argtypes = [
