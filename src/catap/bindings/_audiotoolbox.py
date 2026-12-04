@@ -1,12 +1,9 @@
-"""Minimal AudioToolbox bindings for PCM conversion and WAV experiments."""
+"""AudioToolbox bindings for PCM conversion."""
 
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 from typing import Any
-
-from Foundation import NSURL  # ty: ignore[missing-module-member]
 
 _AudioToolbox = ctypes.cdll.LoadLibrary(
     "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox"
@@ -54,13 +51,11 @@ class AudioBufferList(ctypes.Structure):
 
 
 kAudioFormatLinearPCM = int.from_bytes(b"lpcm", "big")
-kAudioFileWAVEType = int.from_bytes(b"WAVE", "big")
 kAudioFormatFlagIsFloat = 1 << 0
 kAudioFormatFlagIsBigEndian = 1 << 1
 kAudioFormatFlagIsSignedInteger = 1 << 2
 kAudioFormatFlagIsPacked = 1 << 3
 kAudioFormatFlagIsNonInterleaved = 1 << 5
-kExtAudioFileProperty_ClientDataFormat = int.from_bytes(b"cfmt", "big")
 
 _EMPTY_VIEW = memoryview(b"")
 
@@ -85,38 +80,6 @@ _AudioConverterConvertBuffer.restype = ctypes.c_int32
 _AudioConverterDispose = _AudioToolbox.AudioConverterDispose
 _AudioConverterDispose.argtypes = [ctypes.c_void_p]
 _AudioConverterDispose.restype = ctypes.c_int32
-
-_ExtAudioFileCreateWithURL = _AudioToolbox.ExtAudioFileCreateWithURL
-_ExtAudioFileCreateWithURL.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    ctypes.POINTER(AudioStreamBasicDescription),
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    ctypes.POINTER(ctypes.c_void_p),
-]
-_ExtAudioFileCreateWithURL.restype = ctypes.c_int32
-
-_ExtAudioFileSetProperty = _AudioToolbox.ExtAudioFileSetProperty
-_ExtAudioFileSetProperty.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    ctypes.c_uint32,
-    ctypes.c_void_p,
-]
-_ExtAudioFileSetProperty.restype = ctypes.c_int32
-
-_ExtAudioFileWrite = _AudioToolbox.ExtAudioFileWrite
-_ExtAudioFileWrite.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    ctypes.POINTER(AudioBufferList),
-]
-_ExtAudioFileWrite.restype = ctypes.c_int32
-
-_ExtAudioFileDispose = _AudioToolbox.ExtAudioFileDispose
-_ExtAudioFileDispose.argtypes = [ctypes.c_void_p]
-_ExtAudioFileDispose.restype = ctypes.c_int32
 
 
 def _check_status(status: int, action: str) -> None:
@@ -152,7 +115,7 @@ def make_linear_pcm_asbd(
 
 
 def _coerce_input_buffer(data: Any, byte_count: int) -> Any:
-    """Return a ctypes-friendly buffer for ``AudioConverter`` / ``ExtAudioFile``.
+    """Return a ctypes-friendly buffer for ``AudioConverter``.
 
     ctypes arrays pass through untouched; bytes/bytearray/memoryview are copied
     into a fresh ``c_char`` array the caller's local holds alive for the C call.
@@ -241,98 +204,6 @@ class PcmAudioConverter:
             _check_status(status, "Failed to dispose AudioConverter")
 
     def __enter__(self) -> PcmAudioConverter:
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        del exc_type, exc, tb
-        self.close()
-
-
-class ExtAudioFileWavWriter:
-    """Write interleaved PCM buffers to a WAV file via ExtAudioFile."""
-
-    def __init__(
-        self,
-        output_path: str | Path,
-        *,
-        sample_rate: float,
-        num_channels: int,
-        client_bits_per_sample: int,
-        client_is_float: bool,
-        file_bits_per_sample: int = 16,
-    ) -> None:
-        self.output_path = Path(output_path)
-        self._ext_audio_file = ctypes.c_void_p()
-        self._client_format = make_linear_pcm_asbd(
-            sample_rate,
-            num_channels,
-            client_bits_per_sample,
-            is_float=client_is_float,
-        )
-        self._file_format = make_linear_pcm_asbd(
-            sample_rate,
-            num_channels,
-            file_bits_per_sample,
-            is_float=False,
-        )
-        self._buffer_list = AudioBufferList()
-        self._buffer_list.mNumberBuffers = 1
-        self._buffer_list.mBuffers[0].mNumberChannels = num_channels
-
-        url = NSURL.fileURLWithPath_(str(self.output_path.resolve()))
-        _check_status(
-            _ExtAudioFileCreateWithURL(
-                url.__c_void_p__(),
-                kAudioFileWAVEType,
-                ctypes.byref(self._file_format),
-                None,
-                0,
-                ctypes.byref(self._ext_audio_file),
-            ),
-            "Failed to create ExtAudioFile",
-        )
-        try:
-            _check_status(
-                _ExtAudioFileSetProperty(
-                    self._ext_audio_file,
-                    kExtAudioFileProperty_ClientDataFormat,
-                    ctypes.sizeof(AudioStreamBasicDescription),
-                    ctypes.byref(self._client_format),
-                ),
-                "Failed to set ExtAudioFile client format",
-            )
-        except Exception:
-            self.close()
-            raise
-
-    def write(self, data: Any, num_frames: int, size: int | None = None) -> None:
-        """Write one client-format PCM buffer to the WAV file."""
-        byte_count = len(data) if size is None else size
-        if byte_count <= 0 or num_frames <= 0:
-            return
-
-        input_buffer = _coerce_input_buffer(data, byte_count)
-        buffer = self._buffer_list.mBuffers[0]
-        buffer.mDataByteSize = byte_count
-        buffer.mData = ctypes.cast(input_buffer, ctypes.c_void_p)
-
-        _check_status(
-            _ExtAudioFileWrite(
-                self._ext_audio_file,
-                num_frames,
-                ctypes.byref(self._buffer_list),
-            ),
-            "Failed to write ExtAudioFile buffer",
-        )
-
-    def close(self) -> None:
-        """Finalize and close the WAV file."""
-        if self._ext_audio_file is not None:
-            status = _ExtAudioFileDispose(self._ext_audio_file)
-            self._ext_audio_file = None
-            _check_status(status, "Failed to dispose ExtAudioFile")
-
-    def __enter__(self) -> ExtAudioFileWavWriter:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
