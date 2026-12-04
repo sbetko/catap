@@ -31,15 +31,17 @@ from catap.bindings._coreaudio import (
     kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput,
 )
-from catap.bindings.tap import _raise_if_missing_tap
+from catap.bindings.device import kAudioDevicePropertyStreams
+from catap.bindings.tap import (
+    _raise_if_missing_tap,
+    kAudioTapPropertyFormat,
+    kAudioTapPropertyUID,
+)
 from catap.drift import (
     DriftCompensationQuality,
     _validate_drift_compensation_quality,
 )
 
-kAudioTapPropertyUID = int.from_bytes(b"tuid", "big")
-kAudioTapPropertyFormat = int.from_bytes(b"tfmt", "big")
-kAudioDevicePropertyStreams = int.from_bytes(b"stm#", "big")
 kAudioStreamPropertyVirtualFormat = int.from_bytes(b"sfmt", "big")
 
 _AudioHardwareCreateAggregateDevice = _CoreAudio.AudioHardwareCreateAggregateDevice

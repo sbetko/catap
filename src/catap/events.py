@@ -25,13 +25,17 @@ from catap.bindings._coreaudio import (
     kAudioObjectSystemObject,
     remove_property_listener as _remove_property_listener,
 )
+from catap.bindings.device import (
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyDevices,
+)
+from catap.bindings.process import kAudioHardwarePropertyProcessObjectList
+from catap.bindings.tap import (
+    kAudioHardwarePropertyTapList,
+    kAudioTapPropertyDescription,
+    kAudioTapPropertyFormat,
+)
 
-kAudioHardwarePropertyDevices = int.from_bytes(b"dev#", "big")
-kAudioHardwarePropertyDefaultOutputDevice = int.from_bytes(b"dOut", "big")
-kAudioHardwarePropertyProcessObjectList = int.from_bytes(b"prs#", "big")
-kAudioHardwarePropertyTapList = int.from_bytes(b"tps#", "big")
-kAudioTapPropertyDescription = int.from_bytes(b"tdsc", "big")
-kAudioTapPropertyFormat = int.from_bytes(b"tfmt", "big")
 kAudioObjectPropertySelectorWildcard = int.from_bytes(b"****", "big")
 kAudioObjectPropertyScopeWildcard = int.from_bytes(b"****", "big")
 kAudioObjectPropertyElementWildcard = 0xFFFFFFFF
