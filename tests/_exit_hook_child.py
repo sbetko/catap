@@ -36,12 +36,12 @@ from typing import Any, cast
 import catap._multitrack as multitrack_module
 import catap._recording_support as support_module
 import catap.recorder as recorder_module
+from _coreaudio_structs import AudioBuffer as CoreAudioBuffer
 from _fakes import FakeCaptureEngine
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._multitrack import MultitrackAudioRecorder
 from catap._native_coreaudio import load_native_coreaudio
 from catap.audio_buffer import AudioBuffer
-from catap.bindings._audiotoolbox import AudioBuffer as CoreAudioBuffer
 from catap.recorder import AudioRecorder
 
 _MULTITRACK_TRACK_COUNT = 2

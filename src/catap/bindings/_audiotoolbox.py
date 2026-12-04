@@ -26,30 +26,6 @@ class AudioStreamBasicDescription(ctypes.Structure):
     ]
 
 
-class AudioBuffer(ctypes.Structure):
-    """Single audio buffer within an AudioBufferList."""
-
-    _fields_ = [
-        ("mNumberChannels", ctypes.c_uint32),
-        ("mDataByteSize", ctypes.c_uint32),
-        ("mData", ctypes.c_void_p),
-    ]
-
-
-class AudioBufferList(ctypes.Structure):
-    """Core Audio AudioBufferList.
-
-    The trailing ``mBuffers`` array is variable-length; this struct carries
-    one slot so its base size is correct, and callers reach extra buffers via
-    pointer arithmetic from ``mBuffers``.
-    """
-
-    _fields_ = [
-        ("mNumberBuffers", ctypes.c_uint32),
-        ("mBuffers", AudioBuffer * 1),
-    ]
-
-
 kAudioFormatLinearPCM = int.from_bytes(b"lpcm", "big")
 kAudioFormatFlagIsFloat = 1 << 0
 kAudioFormatFlagIsBigEndian = 1 << 1

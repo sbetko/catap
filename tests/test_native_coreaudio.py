@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from catap._capture_engine import (
+from _coreaudio_structs import (
+    AudioBuffer as CoreAudioBuffer,
     AudioTimeStamp,
     kAudioTimeStampSampleTimeValid,
 )
@@ -27,9 +28,6 @@ from catap._native_coreaudio import (
     NativeCoreAudioLibrary,
     NativeCoreAudioRecorder,
     load_native_coreaudio,
-)
-from catap.bindings._audiotoolbox import (
-    AudioBuffer as CoreAudioBuffer,
 )
 
 
