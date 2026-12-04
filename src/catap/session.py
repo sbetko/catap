@@ -729,31 +729,9 @@ class RecordingSession:
             RuntimeError: If not recording
             OSError: If stopping or cleanup fails
         """
-        recorder = self._recorder
-        recorder_requires_cleanup = _recorder_requires_cleanup(recorder)
-        if not recorder_requires_cleanup and self._tap_id is None:
+        if not _recorder_requires_cleanup(self._recorder) and self._tap_id is None:
             raise RuntimeError("Not recording")
-
-        stop_error: BaseException | None = None
-        if recorder_requires_cleanup:
-            assert recorder is not None
-            try:
-                recorder.stop()
-            except BaseException as exc:
-                stop_error = exc
-            if _recorder_requires_cleanup(recorder) and stop_error is None:
-                stop_error = RuntimeError("Recorder cleanup remained pending")
-
-        destroy_error: BaseException | None = None
-        if not _recorder_requires_cleanup(recorder):
-            try:
-                destroy_error = self._destroy_tap()
-            except BaseException as exc:
-                destroy_error = exc
-
-        errors = [error for error in (stop_error, destroy_error) if error is not None]
-        if errors:
-            raise _combine_errors("Failed to stop recording session", errors)
+        self._shutdown("stop")
 
     def close(self) -> None:
         """
@@ -761,27 +739,31 @@ class RecordingSession:
 
         This method is idempotent.
         """
+        self._shutdown("close")
+
+    def _shutdown(self, action: str) -> None:
         recorder = self._recorder
-        stop_error: BaseException | None = None
+        errors: list[BaseException] = []
+
         if _recorder_requires_cleanup(recorder):
             assert recorder is not None
             try:
                 recorder.stop()
             except BaseException as exc:
-                stop_error = exc
-            if _recorder_requires_cleanup(recorder) and stop_error is None:
-                stop_error = RuntimeError("Recorder cleanup remained pending")
+                errors.append(exc)
+            if _recorder_requires_cleanup(recorder) and not errors:
+                errors.append(RuntimeError("Recorder cleanup remained pending"))
 
-        destroy_error: BaseException | None = None
         if not _recorder_requires_cleanup(recorder):
             try:
                 destroy_error = self._destroy_tap()
             except BaseException as exc:
                 destroy_error = exc
+            if destroy_error is not None:
+                errors.append(destroy_error)
 
-        errors = [error for error in (stop_error, destroy_error) if error is not None]
         if errors:
-            raise _combine_errors("Failed to close recording session", errors)
+            raise _combine_errors(f"Failed to {action} recording session", errors)
 
     def record_for(self, duration: float) -> Self:
         """
