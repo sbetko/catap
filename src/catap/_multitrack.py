@@ -20,7 +20,6 @@ import shutil
 import stat
 import tempfile
 import threading
-import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +42,7 @@ from catap._recording_support import (
     _exit_stop_registered,
     _LifecycleBusyError,
     _NotRecordingError,
+    _output_path_key,
     _run_native_drain_loop,
     _translate_exception,
     _validate_max_pending_buffers,
@@ -86,12 +86,6 @@ class _OutputPublishTransaction:
     phase: str = "preparing"
     attempted_tracks: set[int] = field(default_factory=set)
     published_tracks: set[int] = field(default_factory=set)
-
-
-def _output_path_key(path: Path) -> str:
-    """Return a conservative key for aliases on common macOS filesystems."""
-    resolved = path.expanduser().resolve(strict=False)
-    return unicodedata.normalize("NFC", str(resolved)).casefold()
 
 
 def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:

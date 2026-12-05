@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Self, TypeVar
@@ -12,7 +11,9 @@ from typing import Self, TypeVar
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _add_secondary_failure,
+    _caseless_key,
     _combine_errors,
+    _output_path_key,
     _validate_max_pending_buffers,
     _validate_recording_target,
 )
@@ -913,20 +914,6 @@ def _sanitize_track_filename(name: str) -> str:
     return cleaned or "track"
 
 
-def _output_path_alias_key(path: Path) -> str:
-    """Return a conservative destination key for macOS output paths.
-
-    ``resolve(strict=False)`` collapses relative components and existing
-    symlinked parents. APFS commonly compares names case-insensitively and,
-    like HFS+, treats canonically equivalent Unicode spellings as the same
-    name, so normalize and case-fold as well. Rejecting a case-only pair on a
-    case-sensitive volume is deliberately conservative: catap targets macOS
-    and must never publish two tracks to one destination on the usual volume.
-    """
-    resolved = path.resolve(strict=False)
-    return unicodedata.normalize("NFC", str(resolved).casefold())
-
-
 def _normalize_track_output_paths(
     output_paths: Sequence[str | Path | None],
     *,
@@ -946,7 +933,7 @@ def _normalize_track_output_paths(
             raise ValueError(f"output_paths[{index}] must not be empty")
 
         path = Path(raw_path)
-        key = _output_path_alias_key(path)
+        key = _output_path_key(path)
         prior = destinations.get(key)
         if prior is not None:
             prior_index, prior_path = prior
@@ -982,12 +969,10 @@ def _derive_track_paths(
         # (for example "Music", "Music", "Music-2").
         candidate = stem
         counter = 2
-        candidate_key = unicodedata.normalize("NFC", candidate.casefold())
-        while candidate_key in used_stems:
+        while _caseless_key(candidate) in used_stems:
             candidate = f"{stem}-{counter}"
-            candidate_key = unicodedata.normalize("NFC", candidate.casefold())
             counter += 1
-        used_stems.add(candidate_key)
+        used_stems.add(_caseless_key(candidate))
         paths.append(directory / f"{candidate}.wav")
     return paths
 

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Fixed `MultitrackAudioRecorder` rejecting an output path that starts with
+  `~` as a duplicate of the same path under the home directory. catap does not
+  expand `~`, so the two paths name different files.
+- Fixed `MultitrackAudioRecorder` accepting two output paths that macOS
+  treats as the same filename when they differ in both case and Unicode
+  normalization.
+
 ## [0.6.2] - 2026-12-01
 
 Bug-fix release.
