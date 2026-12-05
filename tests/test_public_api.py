@@ -14,30 +14,52 @@ def _purge_catap_modules() -> None:
             sys.modules.pop(module_name, None)
 
 
-def test_module_has_expected_exports() -> None:
+def test_all_lists_exactly_the_public_names() -> None:
     module = importlib.import_module("catap")
 
-    assert "AmbiguousAudioProcessError" in module.__all__
-    assert "AmbiguousAudioDeviceError" in module.__all__
-    assert "TapDescription" in module.__all__
-    assert "AudioDevice" in module.__all__
-    assert "AudioDeviceStream" in module.__all__
-    assert "AudioBuffer" in module.__all__
-    assert "AudioStreamFormat" in module.__all__
-    assert "AudioTap" in module.__all__
-    assert "AudioTapNotFoundError" in module.__all__
-    assert "AudioRecorder" in module.__all__
-    assert "DriftCompensationQuality" in module.__all__
-    assert "UnsupportedTapFormatError" in module.__all__
-    assert "RecordingSession" in module.__all__
-    assert "list_audio_devices" in module.__all__
-    assert "find_audio_device_by_uid" in module.__all__
-    assert "find_audio_device_by_name" in module.__all__
-    assert "list_audio_taps" in module.__all__
-    assert "find_tap_by_uid" in module.__all__
-    assert "record_tap" in module.__all__
-    assert "record_process" in module.__all__
-    assert "record_system_audio" in module.__all__
+    assert module.__all__ == [
+        "AmbiguousAudioDeviceError",
+        "AmbiguousAudioProcessError",
+        "AudioBuffer",
+        "AudioDevice",
+        "AudioDeviceNotFoundError",
+        "AudioDeviceStream",
+        "AudioProcess",
+        "AudioProcessNotFoundError",
+        "AudioRecorder",
+        "AudioStreamFormat",
+        "AudioTap",
+        "AudioTapNotFoundError",
+        "DriftCompensationQuality",
+        "MultitrackAudioRecorder",
+        "MultitrackRecordingSession",
+        "RecordingSession",
+        "TapDescription",
+        "TapMuteBehavior",
+        "TapStreamFormat",
+        "UnsupportedTapFormatError",
+        "bundle_id_taps_supported",
+        "create_process_tap",
+        "destroy_process_tap",
+        "find_audio_device_by_name",
+        "find_audio_device_by_uid",
+        "find_process_by_name",
+        "find_process_by_pid",
+        "find_tap_by_uid",
+        "get_tap_description",
+        "get_tap_format",
+        "list_audio_devices",
+        "list_audio_processes",
+        "list_audio_taps",
+        "record_bundle_ids",
+        "record_device",
+        "record_multitrack",
+        "record_process",
+        "record_processes",
+        "record_system_audio",
+        "record_tap",
+        "set_tap_description",
+    ]
     assert isinstance(module.__version__, str)
 
 
