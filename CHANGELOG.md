@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 - Fixed `MultitrackAudioRecorder` accepting two output paths that macOS
   treats as the same filename when they differ in both case and Unicode
   normalization.
+- Passing a single `str` or `Path` for `output_paths` in
+  `MultitrackAudioRecorder`, `MultitrackRecordingSession`, or
+  `record_multitrack` now treats it as a single-track path. Previously, a
+  string was iterated by character and a `Path` raised `TypeError`.
 
 ## [0.6.2] - 2026-12-01
 

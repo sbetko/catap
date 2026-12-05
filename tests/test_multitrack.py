@@ -6,7 +6,7 @@ import ctypes
 import threading
 import time
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -95,6 +95,26 @@ def test_rejects_empty_tap_ids() -> None:
 def test_rejects_output_path_count_mismatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Expected 2 output paths"):
         MultitrackAudioRecorder([11, 12], _paths(tmp_path, 1))
+
+
+@pytest.mark.parametrize("as_type", [str, Path])
+def test_single_output_path_is_one_path(
+    tmp_path: Path,
+    as_type: Callable[[Path], str | Path],
+) -> None:
+    recorder = MultitrackAudioRecorder([11], as_type(tmp_path / "track.wav"))
+
+    assert recorder.output_paths == [tmp_path / "track.wav"]
+
+
+def test_single_output_path_counts_as_one_track(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"Expected 2 output paths .* got 1$"):
+        MultitrackAudioRecorder([11, 12], str(tmp_path / "track.wav"))
+
+
+def test_empty_string_as_output_paths_is_no_paths() -> None:
+    with pytest.raises(ValueError, match=r"Expected 1 output paths .* got 0$"):
+        MultitrackAudioRecorder([11], "", on_track_buffer=lambda index, buffer: None)
 
 
 def test_rejects_input_device_without_stream_count(tmp_path: Path) -> None:

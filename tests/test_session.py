@@ -1725,13 +1725,40 @@ def test_multitrack_session_treats_bare_string_track_label_as_one_label(
     assert session.track_labels == ("Music",)
 
 
-def test_multitrack_session_rejects_bare_string_output_paths(
+@pytest.mark.parametrize("as_type", [str, Path])
+def test_multitrack_session_treats_single_output_path_as_one_path(
+    tmp_path: Path,
+    as_type: Callable[[Path], str | Path],
+) -> None:
+    session = session_module.MultitrackRecordingSession(
+        [cast(TapDescription, _FakeTapDescription([11]))],
+        as_type(tmp_path / "music.wav"),
+    )
+
+    assert session.output_paths == [tmp_path / "music.wav"]
+
+
+def test_multitrack_session_counts_single_output_path_as_one_track(
     tmp_path: Path,
 ) -> None:
-    with pytest.raises(ValueError, match="Expected 1 output paths"):
+    descriptions = [
+        cast(TapDescription, _FakeTapDescription([11])),
+        cast(TapDescription, _FakeTapDescription([12])),
+    ]
+
+    with pytest.raises(ValueError, match=r"Expected 2 output paths .* got 1$"):
+        session_module.MultitrackRecordingSession(
+            descriptions,
+            str(tmp_path / "music.wav"),
+        )
+
+
+def test_multitrack_session_treats_empty_string_as_no_output_paths() -> None:
+    with pytest.raises(ValueError, match=r"Expected 1 output paths .* got 0$"):
         session_module.MultitrackRecordingSession(
             [cast(TapDescription, _FakeTapDescription([11]))],
-            str(tmp_path / "music.wav"),
+            "",
+            on_track_buffer=lambda index, buffer: None,
         )
 
 
