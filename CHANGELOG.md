@@ -14,6 +14,11 @@ All notable changes to this project will be documented in this file.
   `MultitrackAudioRecorder`, `MultitrackRecordingSession`, or
   `record_multitrack` now treats it as a single-track path. Previously, a
   string was iterated by character and a `Path` raised `TypeError`.
+- Property watches in `catap.events` now reject integers outside the unsigned
+  32-bit range (`ValueError`) and non-`int`/`str` selectors including `bool`
+  (`TypeError`). Previously, out-of-range integers were truncated to a
+  different selector, `True` watched selector 1, and other types raised
+  `AttributeError`.
 
 ## [0.6.2] - 2026-12-01
 

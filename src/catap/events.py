@@ -54,13 +54,26 @@ _ACTIVE_WATCHES_LOCK = threading.Lock()
 
 
 def _selector_to_int(selector: int | str) -> int:
-    """Accept a fourcc string or raw integer property selector."""
-    if isinstance(selector, int):
-        return selector
-    encoded = selector.encode("latin-1")
-    if len(encoded) != 4:
-        raise ValueError(f"Property selectors must be 4 characters, got {selector!r}")
-    return int.from_bytes(encoded, "big")
+    """Return a property selector given as a fourcc string or an integer."""
+    if isinstance(selector, str):
+        encoded = selector.encode("latin-1")
+        if len(encoded) != 4:
+            raise ValueError(
+                f"Property selectors must be 4 characters, got {selector!r}"
+            )
+        return int.from_bytes(encoded, "big")
+    # bool is a subclass of int, so True would otherwise be selector 1.
+    if isinstance(selector, bool) or not isinstance(selector, int):
+        raise TypeError(
+            f"Property selectors must be int or str, got {type(selector).__name__}"
+        )
+    # AudioObjectPropertyAddress stores the selector as a UInt32, and ctypes
+    # truncates a value outside that range to a different selector.
+    if not 0 <= selector <= 0xFFFFFFFF:
+        raise ValueError(
+            f"Property selectors must fit an unsigned 32-bit integer, got {selector}"
+        )
+    return selector
 
 
 def _selector_to_fourcc(selector: int) -> str:

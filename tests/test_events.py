@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 import pytest
 
@@ -85,6 +86,23 @@ def test_selector_to_int_accepts_fourcc_strings_and_ints() -> None:
 def test_selector_to_int_rejects_wrong_length_strings(selector: str) -> None:
     with pytest.raises(ValueError, match="must be 4 characters"):
         _selector_to_int(selector)
+
+
+@pytest.mark.parametrize("selector", [-1, 2**32], ids=["negative", "too large"])
+def test_selector_to_int_rejects_ints_outside_uint32(selector: int) -> None:
+    with pytest.raises(ValueError, match="unsigned 32-bit"):
+        _selector_to_int(selector)
+
+
+@pytest.mark.parametrize("selector", [True, 1.0, b"tfmt"])
+def test_selector_to_int_rejects_other_types(selector: Any) -> None:
+    with pytest.raises(TypeError, match="must be int or str"):
+        _selector_to_int(selector)
+
+
+def test_selector_to_int_accepts_the_uint32_bounds() -> None:
+    assert _selector_to_int(0) == 0
+    assert _selector_to_int(0xFFFFFFFF) == 0xFFFFFFFF
 
 
 def test_watch_dispatches_events_to_callback_off_hal_thread(
