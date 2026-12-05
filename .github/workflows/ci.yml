@@ -52,7 +52,7 @@ jobs:
         run: uv run --group dev ty check --error-on-warning src tests
 
       - name: Test
-        run: uv run --group dev pytest
+        run: uv run --group dev pytest --cov=catap --cov-fail-under=80
 
   free-threaded:
     name: Free-threaded (${{ matrix.os }}, py${{ matrix.python-version }})
