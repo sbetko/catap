@@ -23,6 +23,7 @@ if _macos_version_tuple < (14, 2):
         f"catap requires macOS 14.2 or later. Detected macOS {_macos_version}."
     )
 
+from catap import events
 from catap._multitrack import MultitrackAudioRecorder
 from catap.audio_buffer import (
     AudioBuffer,
@@ -104,6 +105,7 @@ __all__ = [
     "bundle_id_taps_supported",
     "create_process_tap",
     "destroy_process_tap",
+    "events",
     "find_audio_device_by_name",
     "find_audio_device_by_uid",
     "find_process_by_name",
