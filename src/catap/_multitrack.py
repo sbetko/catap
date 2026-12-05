@@ -1404,7 +1404,8 @@ class MultitrackAudioRecorder:
     @property
     def captured_only_silence(self) -> bool:
         """True while no track has produced a nonzero audio sample."""
-        return not any(self._track_has_audio)
+        with self._stats_lock:
+            return not any(self._track_has_audio)
 
     @property
     def track_captured_only_silence(self) -> tuple[bool, ...]:
@@ -1414,7 +1415,8 @@ class MultitrackAudioRecorder:
         System Audio Recording permission is missing while microphone
         permission is granted.
         """
-        return tuple(not has_audio for has_audio in self._track_has_audio)
+        with self._stats_lock:
+            return tuple(not has_audio for has_audio in self._track_has_audio)
 
     @property
     def max_pending_buffers(self) -> int:
