@@ -51,6 +51,7 @@ from catap._recording_worker import _AudioWorker, _WorkerConfig
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.tap import AudioTapNotFoundError
+from catap.bindings.tap_description import _as_sequence
 from catap.drift import (
     DriftCompensationQuality,
     _validate_drift_compensation_quality,
@@ -156,7 +157,7 @@ class MultitrackAudioRecorder:
     def __init__(
         self,
         tap_ids: Sequence[int],
-        output_paths: Sequence[str | Path | None],
+        output_paths: str | Path | Sequence[str | Path | None],
         *,
         on_track_buffer: Callable[[int, AudioBuffer], None] | None = None,
         max_pending_buffers: int = _DEFAULT_MAX_PENDING_BUFFERS,
@@ -169,7 +170,8 @@ class MultitrackAudioRecorder:
         Args:
             tap_ids: AudioObjectIDs of the taps to record
             output_paths: One WAV path (or None) per track, in track order:
-                the input device's streams first when present, then taps
+                the input device's streams first when present, then taps. A
+                single string or path sets the output for a one-track capture
             on_track_buffer: Optional callback receiving
                 ``(track_index, AudioBuffer)`` for every captured buffer.
                 Each track has its own worker thread, so callbacks for
@@ -203,6 +205,10 @@ class MultitrackAudioRecorder:
                 f"Multitrack capture supports up to {CATAP_MAX_BUFFERS} "
                 f"tracks, got {track_count}"
             )
+        if isinstance(output_paths, Path):
+            output_paths = [output_paths]
+        else:
+            output_paths = _as_sequence(output_paths)
         if len(output_paths) != track_count:
             raise ValueError(
                 f"Expected {track_count} output paths (input streams first, "

@@ -986,7 +986,7 @@ class MultitrackRecordingSession:
     def __init__(
         self,
         tap_descriptions: Sequence[TapDescription],
-        output_paths: Sequence[str | Path | None],
+        output_paths: str | Path | Sequence[str | Path | None],
         *,
         track_labels: str | Sequence[str] | None = None,
         on_track_buffer: Callable[[int, AudioBuffer], None] | None = None,
@@ -1000,13 +1000,18 @@ class MultitrackRecordingSession:
 
         ``output_paths`` covers every track in track order: the input
         device's streams first (when ``input_device_uid`` is set), then one
-        entry per tap description. ``track_labels`` follows the same order (a
-        single string is treated as one label).
+        entry per tap description. ``track_labels`` follows the same order. A
+        single string is one label, and a single string or path is one output
+        path.
         """
         if not tap_descriptions:
             raise ValueError("At least one tap description is required")
         if track_labels is not None:
             track_labels = _as_sequence(track_labels)
+        if isinstance(output_paths, Path):
+            output_paths = [output_paths]
+        else:
+            output_paths = _as_sequence(output_paths)
 
         expected_tracks = input_stream_count + len(tap_descriptions)
         if len(output_paths) != expected_tracks:
@@ -1049,7 +1054,7 @@ class MultitrackRecordingSession:
         processes: str | Sequence[str | AudioProcess],
         output_dir: str | Path | None = None,
         *,
-        output_paths: Sequence[str | Path | None] | None = None,
+        output_paths: str | Path | Sequence[str | Path | None] | None = None,
         microphone: bool | str | AudioDevice = False,
         mute: bool | TapMuteBehavior = False,
         mono: bool = False,
@@ -1065,7 +1070,8 @@ class MultitrackRecordingSession:
             output_dir: Directory to write one WAV per track, named after
                 each source (pass this or ``output_paths``)
             output_paths: Explicit per-track paths in track order
-                (microphone streams first when enabled, then apps)
+                (microphone streams first when enabled, then apps). A single
+                string or path sets the output for a one-track capture
             microphone: Also record an input device as extra track(s):
                 ``True`` for the default input device, or a device name,
                 UID, or ``AudioDevice``. Requires microphone permission.
@@ -1125,7 +1131,7 @@ class MultitrackRecordingSession:
         track_count = input_stream_count + len(resolved)
         output_directory: Path | None = None
         if output_paths is not None:
-            resolved_paths: Sequence[str | Path | None] = output_paths
+            resolved_paths: str | Path | Sequence[str | Path | None] = output_paths
         elif output_dir is not None:
             output_directory = Path(output_dir)
             resolved_paths = _derive_track_paths(output_directory, labels)
@@ -1519,7 +1525,7 @@ def record_multitrack(
     processes: str | Sequence[str | AudioProcess],
     output_dir: str | Path | None = None,
     *,
-    output_paths: Sequence[str | Path | None] | None = None,
+    output_paths: str | Path | Sequence[str | Path | None] | None = None,
     microphone: bool | str | AudioDevice = False,
     mute: bool | TapMuteBehavior = False,
     mono: bool = False,
