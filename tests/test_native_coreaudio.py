@@ -413,6 +413,10 @@ def test_native_recorder_io_proc_publishes_equal_frame_multibuffer_group(
 
         assert _call_io_proc(native_library, recorder, input_data) == 0
         chunks = [recorder.read(), recorder.read()]
+        assert [chunk.data for chunk in chunks if chunk is not None] == [
+            b"abcdefgh",
+            b"ijkl",
+        ]
         assert [chunk.buffer_index for chunk in chunks if chunk is not None] == [
             0,
             1,
