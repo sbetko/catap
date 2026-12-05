@@ -399,7 +399,7 @@ class NativeCoreAudioRecorder:
 
         self._library = load_native_coreaudio() if library is None else library
         self._handle = ctypes.c_void_p()
-        self._slot_capacity = slot_capacity
+        self._read_buffer = (ctypes.c_ubyte * slot_capacity)()
         config = _RecorderConfig(
             slot_count=slot_count,
             slot_capacity=slot_capacity,
@@ -457,15 +457,19 @@ class NativeCoreAudioRecorder:
     def reset(self) -> None:
         self._library.cdll.catap_recorder_reset(self._handle)
 
-    def read(self, *, max_bytes: int | None = None) -> NativeAudioChunk | None:
-        capacity = self._slot_capacity if max_bytes is None else max_bytes
-        destination = (ctypes.c_ubyte * capacity)()
+    def read(self) -> NativeAudioChunk | None:
+        """Return the oldest captured chunk, or None when there is none.
+
+        Call this from one thread at a time: the native ring supports one
+        reader, and every call reads into the same buffer before copying the
+        chunk out of it.
+        """
         info = _AudioChunkInfo()
         status = int(
             self._library.cdll.catap_recorder_read(
                 self._handle,
-                destination,
-                capacity,
+                self._read_buffer,
+                len(self._read_buffer),
                 ctypes.byref(info),
             )
         )
@@ -479,7 +483,7 @@ class NativeCoreAudioRecorder:
             else None
         )
         return NativeAudioChunk(
-            data=bytes(memoryview(destination)[: info.byte_count]),
+            data=bytes(memoryview(self._read_buffer)[: info.byte_count]),
             frame_count=info.frame_count,
             input_sample_time=sample_time,
             buffer_index=info.buffer_index,
