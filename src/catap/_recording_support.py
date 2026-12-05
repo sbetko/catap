@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import weakref
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
@@ -197,6 +198,27 @@ atexit.register(_stop_live_recorders_at_exit)
 os.register_at_fork(
     after_in_child=lambda: atexit.unregister(_stop_live_recorders_at_exit)
 )
+
+
+def _caseless_key(text: str) -> str:
+    """Return a key that matches for names APFS treats as the same filename.
+
+    APFS ignores the Unicode normalization form of a name and, on the default
+    case-insensitive volume, its case. The key is Unicode canonical caseless
+    matching: NFD, case fold, NFD.
+    """
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", text).casefold())
+
+
+def _output_path_key(path: Path) -> str:
+    """Return a key that matches for output paths pointing to the same destination.
+
+    ``resolve(strict=False)`` collapses relative components and existing
+    symlinked parents. Paths differing only in case always produce the same
+    key, even on case-sensitive volumes, because catap does not check volume
+    case sensitivity.
+    """
+    return _caseless_key(str(path.resolve(strict=False)))
 
 
 def _validate_recording_target(

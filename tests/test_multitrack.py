@@ -216,6 +216,11 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
     [
         ("same.wav", "same.wav"),
         ("Track.wav", "track.wav"),
+        ("caf\u00e9.wav", "cafe\u0301.wav"),
+        # Equal only when the names are decomposed before case folding.
+        ("\u0391\u0345\u0301.wav", "\u0391\u0301\u0345.wav"),
+        # Equal only when the names are case folded before they are compared.
+        ("\u015b.wav", "\u017f\u0301.wav"),
     ],
 )
 def test_rejects_aliased_output_paths(
@@ -227,6 +232,19 @@ def test_rejects_aliased_output_paths(
             [11, 12],
             [tmp_path / paths[0], tmp_path / paths[1]],
         )
+
+
+def test_tilde_in_an_output_path_is_not_expanded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = [Path("~/track.wav"), tmp_path / "track.wav"]
+
+    recorder = MultitrackAudioRecorder([11, 12], paths)
+
+    assert recorder.output_paths == paths
 
 
 def test_rejects_existing_hardlinked_output_paths(tmp_path: Path) -> None:
