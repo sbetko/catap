@@ -6,7 +6,7 @@ import ctypes
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import Self
 
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
@@ -32,13 +32,15 @@ from catap.bindings.process import (
     AudioProcess,
 )
 from catap.bindings.tap import AudioTap
-from catap.bindings.tap_description import TapDescription, TapMuteBehavior
+from catap.bindings.tap_description import (
+    TapDescription,
+    TapMuteBehavior,
+    _as_sequence,
+)
 from catap.drift import (
     DriftCompensationQuality,
     _validate_drift_compensation_quality,
 )
-
-_ItemT = TypeVar("_ItemT")
 
 
 class AudioProcessNotFoundError(LookupError):
@@ -47,16 +49,6 @@ class AudioProcessNotFoundError(LookupError):
 
 class AudioDeviceNotFoundError(LookupError):
     """Raised when a named audio device cannot be found."""
-
-
-def _as_sequence(values: str | Sequence[_ItemT]) -> Sequence[str | _ItemT]:
-    """Wrap a single string in a 1-tuple so callers don't iterate over characters.
-
-    An empty string still returns ``()`` to preserve existing behavior.
-    """
-    if isinstance(values, str):
-        return (values,) if values else ()
-    return values
 
 
 def _resolve_process(

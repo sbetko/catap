@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import objc
 from Foundation import NSUUID, NSArray, NSNumber  # ty: ignore[missing-module-member]
@@ -20,6 +20,20 @@ except objc.nosuchclass_error as e:  # ty: ignore[missing-attribute]
         "Ensure you're running on macOS 14.2 or later with "
         "pyobjc-framework-CoreAudio installed."
     ) from e
+
+
+_ItemT = TypeVar("_ItemT")
+
+
+def _as_sequence(values: str | Sequence[_ItemT]) -> Sequence[str | _ItemT]:
+    """Return ``values`` as a sequence, treating a bare string as a single item.
+
+    Iterating a bare string would yield its characters. An empty string gives
+    an empty sequence.
+    """
+    if isinstance(values, str):
+        return (values,) if values else ()
+    return values
 
 
 def _process_id_array(processes: Sequence[int]) -> Any:
@@ -209,11 +223,9 @@ class TapDescription:
             raise RuntimeError(
                 "Tapping processes by bundle ID requires macOS 26 or later"
             )
-        # Treat a single string as one bundle ID (not characters), while
-        # keeping "" as an empty list.
-        if isinstance(value, str):
-            value = (value,) if value else ()
-        self._desc.setBundleIDs_(NSArray.arrayWithArray_([str(b) for b in value]))
+        self._desc.setBundleIDs_(
+            NSArray.arrayWithArray_([str(b) for b in _as_sequence(value)])
+        )
 
     @property
     def process_restore_enabled(self) -> bool:
