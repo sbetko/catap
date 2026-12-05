@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- `import catap` now imports `catap.events` explicitly and lists `events` in
+  `catap.__all__`, so type checkers accept `catap.events`.
 - Fixed `MultitrackAudioRecorder` rejecting an output path that starts with
   `~` as a duplicate of the same path under the home directory. catap does not
   expand `~`, so the two paths name different files.

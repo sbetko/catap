@@ -41,6 +41,7 @@ def test_all_lists_exactly_the_public_names() -> None:
         "bundle_id_taps_supported",
         "create_process_tap",
         "destroy_process_tap",
+        "events",
         "find_audio_device_by_name",
         "find_audio_device_by_uid",
         "find_process_by_name",
@@ -61,6 +62,15 @@ def test_all_lists_exactly_the_public_names() -> None:
         "set_tap_description",
     ]
     assert isinstance(module.__version__, str)
+
+
+def test_type_checkers_accept_catap_events() -> None:
+    import catap
+
+    # This already works at runtime because other catap modules import
+    # catap.events, but ty rejects the attribute access unless
+    # catap/__init__.py imports the submodule explicitly.
+    assert catap.events is importlib.import_module("catap.events")
 
 
 def test_public_exports_reference_expected_symbols() -> None:
