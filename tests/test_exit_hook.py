@@ -1,17 +1,21 @@
 """Tests for stopping live recorders at interpreter exit.
 
-Each test runs in a subprocess (see _exit_hook_child.py) and checks the
-child's exit status, output, and saved files.
+Most tests run a subprocess (see _exit_hook_child.py) and check the child's
+exit status, output, and saved files.
 """
 
 from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 import wave
+import weakref
 from pathlib import Path
 
 import pytest
+
+import catap._recording_support as support_module
 
 _CHILD_SCRIPT = Path(__file__).with_name("_exit_hook_child.py")
 _FRAME_COUNT = 2_000
@@ -152,3 +156,40 @@ def test_exit_saves_other_recordings_when_one_callback_never_returns(
     assert not (tmp_path / "twin-0.wav").exists()
     with wave.open(str(tmp_path / "twin-1.wav"), "rb") as wav_file:
         assert wav_file.getnframes() == _FRAME_COUNT
+
+
+class _IdleRecorder:
+    """Stand-in for a recorder that start() has not claimed yet."""
+
+    def __init__(self) -> None:
+        self._lifecycle_state = "idle"
+        self.needs_cleanup = False
+        self.stop_calls = 0
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self._lifecycle_state = "idle"
+
+
+def test_exit_hook_waits_for_a_start_that_is_claiming_its_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(support_module, "_exit_stop_begun", False)
+    monkeypatch.setattr(
+        support_module,
+        "_EXIT_STOP_RECORDERS",
+        weakref.WeakValueDictionary(),
+    )
+    recorder = _IdleRecorder()
+    hook = threading.Thread(target=support_module._stop_live_recorders_at_exit)
+
+    with support_module._exit_stop_registered(recorder):
+        hook.start()
+        # If the exit hook doesn't wait for this block, it checks live
+        # recorders during this pause, sees this one as idle, and skips it.
+        hook.join(0.1)
+        recorder._lifecycle_state = "starting"
+    hook.join(10.0)
+
+    assert not hook.is_alive()
+    assert recorder.stop_calls == 1
