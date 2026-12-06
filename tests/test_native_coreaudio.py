@@ -17,14 +17,7 @@ from _coreaudio_structs import (
     kAudioTimeStampSampleTimeValid,
 )
 from catap._native_coreaudio import (
-    CATAP_STATUS_BUFFER_TOO_LARGE,
-    CATAP_STATUS_BUFFER_TOO_SMALL,
-    CATAP_STATUS_INVALID_AUDIO_BUFFER,
     CATAP_STATUS_OK,
-    CATAP_STATUS_RING_FULL,
-    CATAP_STATUS_UNSUPPORTED_AUDIO_LAYOUT,
-    NativeAudioRing,
-    NativeCoreAudioError,
     NativeCoreAudioLibrary,
     NativeCoreAudioRecorder,
     load_native_coreaudio,
@@ -236,32 +229,6 @@ def test_env_path_can_select_native_library(
     assert library.path == native_library_path
 
 
-def test_audio_ring_round_trips_bytes(native_library: NativeCoreAudioLibrary) -> None:
-    with NativeAudioRing(2, 16, library=native_library) as ring:
-        status = ring.write(b"abcd", frame_count=1, input_sample_time=123.5)
-
-        assert status == CATAP_STATUS_OK
-        chunk = ring.read()
-        assert chunk is not None
-        assert chunk.data == b"abcd"
-        assert chunk.frame_count == 1
-        assert chunk.input_sample_time == 123.5
-        assert ring.read() is None
-
-
-def test_audio_ring_round_trips_buffer_index(
-    native_library: NativeCoreAudioLibrary,
-) -> None:
-    with NativeAudioRing(2, 16, library=native_library) as ring:
-        status = ring.write(b"abcd", frame_count=1, buffer_index=3)
-
-        assert status == CATAP_STATUS_OK
-        chunk = ring.read()
-        assert chunk is not None
-        assert chunk.data == b"abcd"
-        assert chunk.buffer_index == 3
-
-
 def test_native_recorder_accepts_per_buffer_layout_sequences(
     native_library: NativeCoreAudioLibrary,
 ) -> None:
@@ -300,50 +267,6 @@ def test_native_recorder_rejects_too_many_buffers(
             bytes_per_frame=[8] * 17,
             library=native_library,
         )
-
-
-def test_audio_ring_reports_full_without_consuming(
-    native_library: NativeCoreAudioLibrary,
-) -> None:
-    with NativeAudioRing(1, 8, library=native_library) as ring:
-        assert ring.write(b"aaaa", frame_count=4) == CATAP_STATUS_OK
-        assert ring.write(b"bbbb", frame_count=4) == CATAP_STATUS_RING_FULL
-
-        stats = ring.stats()
-        assert stats.queued_chunks == 1
-        assert stats.dropped_chunks == 1
-        assert stats.dropped_frames == 4
-        chunk = ring.read()
-        assert chunk is not None
-        assert chunk.data == b"aaaa"
-
-
-def test_audio_ring_preserves_chunk_when_read_buffer_is_small(
-    native_library: NativeCoreAudioLibrary,
-) -> None:
-    with NativeAudioRing(1, 8, library=native_library) as ring:
-        assert ring.write(b"abcdef", frame_count=3) == CATAP_STATUS_OK
-
-        with pytest.raises(NativeCoreAudioError) as exc_info:
-            ring.read(max_bytes=4)
-
-        assert exc_info.value.status == CATAP_STATUS_BUFFER_TOO_SMALL
-        chunk = ring.read()
-        assert chunk is not None
-        assert chunk.data == b"abcdef"
-
-
-def test_audio_ring_rejects_oversized_chunks(
-    native_library: NativeCoreAudioLibrary,
-) -> None:
-    with NativeAudioRing(1, 4, library=native_library) as ring:
-        assert ring.write(b"abcde", frame_count=5) == CATAP_STATUS_BUFFER_TOO_LARGE
-
-        stats = ring.stats()
-        assert stats.queued_chunks == 0
-        assert stats.dropped_chunks == 1
-        assert stats.dropped_frames == 5
-        assert stats.oversized_chunks == 1
 
 
 def test_native_recorder_io_proc_copies_core_audio_buffer(
@@ -391,8 +314,10 @@ def test_native_recorder_io_proc_records_layout_failures(
         assert recorder.read() is None
         stats = recorder.stats()
         assert stats.callback_failures == 1
-        assert stats.last_error_status == CATAP_STATUS_UNSUPPORTED_AUDIO_LAYOUT
         assert stats.last_error_name == "UNSUPPORTED_AUDIO_LAYOUT"
+        # Native error statuses are negative, so this fails if the field is
+        # read as unsigned.
+        assert stats.last_error_status == -3
         assert keepalive
 
 
@@ -464,7 +389,6 @@ def test_native_recorder_io_proc_rejects_unequal_frame_multibuffer_group(
         assert stats.captured_chunks == 0
         assert stats.captured_frames == 0
         assert stats.callback_failures == 1
-        assert stats.last_error_status == CATAP_STATUS_INVALID_AUDIO_BUFFER
         assert stats.last_error_name == "INVALID_AUDIO_BUFFER"
         assert keepalive
 
@@ -489,6 +413,28 @@ def test_native_recorder_io_proc_ignores_entirely_empty_multibuffer_group(
         stats = recorder.stats()
         assert stats.captured_chunks == 0
         assert stats.callback_failures == 0
+        assert keepalive
+
+
+def test_native_recorder_io_proc_counts_a_buffer_larger_than_a_slot(
+    native_library: NativeCoreAudioLibrary,
+) -> None:
+    with NativeCoreAudioRecorder(
+        slot_count=2,
+        slot_capacity=4,
+        expected_channel_count=2,
+        bytes_per_frame=4,
+        library=native_library,
+    ) as recorder:
+        input_data, keepalive = _audio_buffer_list_pointer((b"abcdefgh", 2))
+
+        assert _call_io_proc(native_library, recorder, input_data) == 0
+        assert recorder.read() is None
+        stats = recorder.stats()
+        assert stats.callback_failures == 0
+        assert stats.ring.oversized_chunks == 1
+        assert stats.ring.dropped_chunks == 1
+        assert stats.ring.dropped_frames == 2
         assert keepalive
 
 

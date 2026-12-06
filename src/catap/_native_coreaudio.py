@@ -7,7 +7,7 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 
 _LIBRARY_NAME: Final = "libcatap_coreaudio.dylib"
 _ENV_LIBRARY_PATH: Final = "CATAP_NATIVE_COREAUDIO_PATH"
@@ -16,14 +16,7 @@ _ABI_VERSION: Final = 2
 CATAP_MAX_BUFFERS: Final = 16
 
 CATAP_STATUS_OK: Final = 0
-CATAP_STATUS_RING_FULL: Final = 1
 CATAP_STATUS_RING_EMPTY: Final = 2
-CATAP_STATUS_BUFFER_TOO_SMALL: Final = 3
-CATAP_STATUS_BUFFER_TOO_LARGE: Final = 4
-CATAP_STATUS_INVALID_ARGUMENT: Final = -1
-CATAP_STATUS_OUT_OF_MEMORY: Final = -2
-CATAP_STATUS_UNSUPPORTED_AUDIO_LAYOUT: Final = -3
-CATAP_STATUS_INVALID_AUDIO_BUFFER: Final = -4
 CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME: Final = 1
 
 
@@ -143,44 +136,6 @@ class NativeCoreAudioLibrary:
         lib.catap_status_name.argtypes = [ctypes.c_int32]
         lib.catap_status_name.restype = ctypes.c_char_p
 
-        lib.catap_audio_ring_create.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.catap_audio_ring_create.restype = ctypes.c_int32
-
-        lib.catap_audio_ring_destroy.argtypes = [ctypes.c_void_p]
-        lib.catap_audio_ring_destroy.restype = None
-
-        lib.catap_audio_ring_reset.argtypes = [ctypes.c_void_p]
-        lib.catap_audio_ring_reset.restype = None
-
-        lib.catap_audio_ring_try_write.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_double,
-            ctypes.c_uint32,
-        ]
-        lib.catap_audio_ring_try_write.restype = ctypes.c_int32
-
-        lib.catap_audio_ring_try_read.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(_AudioChunkInfo),
-        ]
-        lib.catap_audio_ring_try_read.restype = ctypes.c_int32
-
-        lib.catap_audio_ring_stats.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_AudioRingStats),
-        ]
-        lib.catap_audio_ring_stats.restype = ctypes.c_int32
-
         lib.catap_recorder_create.argtypes = [
             ctypes.POINTER(_RecorderConfig),
             ctypes.POINTER(ctypes.c_void_p),
@@ -234,116 +189,6 @@ class NativeCoreAudioLibrary:
     def raise_for_status(self, status: int) -> None:
         if status != CATAP_STATUS_OK:
             raise NativeCoreAudioError(status, self.status_name(status))
-
-
-class NativeAudioRing:
-    """Small Python owner for the native SPSC audio ring."""
-
-    def __init__(
-        self,
-        slot_count: int,
-        slot_capacity: int,
-        *,
-        library: NativeCoreAudioLibrary | None = None,
-    ) -> None:
-        self._library = load_native_coreaudio() if library is None else library
-        self._handle = ctypes.c_void_p()
-        status = self._library.cdll.catap_audio_ring_create(
-            slot_count,
-            slot_capacity,
-            ctypes.byref(self._handle),
-        )
-        self._library.raise_for_status(status)
-        self._slot_capacity = slot_capacity
-
-    def close(self) -> None:
-        handle = self._handle
-        if handle.value is None:
-            return
-        self._handle = ctypes.c_void_p()
-        self._library.cdll.catap_audio_ring_destroy(handle)
-
-    def __enter__(self) -> NativeAudioRing:
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        del exc_type, exc, tb
-        self.close()
-
-    def __del__(self) -> None:
-        if hasattr(self, "_handle") and hasattr(self, "_library"):
-            self.close()
-
-    def reset(self) -> None:
-        self._library.cdll.catap_audio_ring_reset(self._handle)
-
-    def write(
-        self,
-        data: Any,
-        *,
-        frame_count: int,
-        buffer_index: int = 0,
-        input_sample_time: float | None = None,
-    ) -> int:
-        raw_data = bytes(data)
-        byte_count = len(raw_data)
-        source_buffer: ctypes.Array[ctypes.c_ubyte] | None = None
-        if byte_count == 0:
-            source = ctypes.c_void_p()
-        else:
-            source_buffer = (ctypes.c_ubyte * byte_count).from_buffer_copy(raw_data)
-            source = ctypes.cast(source_buffer, ctypes.c_void_p)
-        flags = (
-            CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME if input_sample_time is not None else 0
-        )
-        return int(
-            self._library.cdll.catap_audio_ring_try_write(
-                self._handle,
-                source,
-                byte_count,
-                frame_count,
-                buffer_index,
-                0.0 if input_sample_time is None else input_sample_time,
-                flags,
-            )
-        )
-
-    def read(self, *, max_bytes: int | None = None) -> NativeAudioChunk | None:
-        capacity = self._slot_capacity if max_bytes is None else max_bytes
-        destination = (ctypes.c_ubyte * capacity)()
-        info = _AudioChunkInfo()
-        status = int(
-            self._library.cdll.catap_audio_ring_try_read(
-                self._handle,
-                destination,
-                capacity,
-                ctypes.byref(info),
-            )
-        )
-        if status == CATAP_STATUS_RING_EMPTY:
-            return None
-        self._library.raise_for_status(status)
-
-        sample_time = (
-            info.input_sample_time
-            if info.flags & CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME
-            else None
-        )
-        return NativeAudioChunk(
-            data=bytes(memoryview(destination)[: info.byte_count]),
-            frame_count=info.frame_count,
-            input_sample_time=sample_time,
-            buffer_index=info.buffer_index,
-        )
-
-    def stats(self) -> NativeAudioRingStats:
-        stats = _AudioRingStats()
-        status = self._library.cdll.catap_audio_ring_stats(
-            self._handle,
-            ctypes.byref(stats),
-        )
-        self._library.raise_for_status(status)
-        return _ring_stats_from_native(stats)
 
 
 class NativeCoreAudioRecorder:
