@@ -369,8 +369,18 @@ class MultitrackAudioRecorder:
             convert_float_output=convert_float_output,
         )
 
-    def _apply_stream_formats(self, formats: list[_TapStreamFormat]) -> None:
-        """Validate and store the aggregate's per-track stream formats."""
+    def _apply_stream_formats(
+        self,
+        formats: list[_TapStreamFormat],
+        sample_rate: float,
+    ) -> None:
+        """Validate and store the aggregate's per-track stream formats.
+
+        ``sample_rate`` is the aggregate's nominal rate. Every track is
+        published at that rate: a tap stream's own format can report the
+        tap's rate even when the aggregate's clock (an input device) runs at
+        another rate and the tap's frames arrive resampled onto it.
+        """
         expected = self.track_count
         if len(formats) != expected:
             raise OSError(
@@ -384,7 +394,7 @@ class MultitrackAudioRecorder:
         self._stream_formats = formats
         self._public_formats = [
             AudioStreamFormat(
-                sample_rate=stream_format.sample_rate,
+                sample_rate=sample_rate,
                 num_channels=stream_format.num_channels,
                 bits_per_sample=stream_format.bits_per_sample,
                 sample_type="float" if stream_format.is_float else "signed_integer",
@@ -821,7 +831,8 @@ class MultitrackAudioRecorder:
             cleanup.append(self._cleanup_aggregate_step)
 
             self._apply_stream_formats(
-                self._capture_engine.describe_aggregate_input_streams(aggregate_id)
+                self._capture_engine.describe_aggregate_input_streams(aggregate_id),
+                self._capture_engine.describe_aggregate_sample_rate(aggregate_id),
             )
 
             native_recorder = self._create_native_recorder()

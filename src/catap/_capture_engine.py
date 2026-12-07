@@ -23,6 +23,7 @@ from catap.bindings._audiotoolbox import (
 from catap.bindings._coreaudio import (
     _CoreAudio,
     _status_error,
+    get_property_bytes,
     get_property_cfstring,
     get_property_object_ids,
     get_property_struct,
@@ -31,7 +32,10 @@ from catap.bindings._coreaudio import (
     kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput,
 )
-from catap.bindings.device import kAudioDevicePropertyStreams
+from catap.bindings.device import (
+    kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyStreams,
+)
 from catap.bindings.tap import (
     _raise_if_missing_tap,
     kAudioTapPropertyFormat,
@@ -342,6 +346,22 @@ class _TapCaptureEngine:
             assert isinstance(asbd, AudioStreamBasicDescription)
             formats.append(_stream_format_from_asbd(asbd))
         return formats
+
+    def describe_aggregate_sample_rate(self, device_id: int) -> float:
+        """Return the rate at which an aggregate delivers frames to its IOProc.
+
+        Every input stream of an aggregate runs on the aggregate's clock, and
+        drift-compensated taps are resampled onto it. A tap stream's virtual
+        format can still report the tap's own rate: with a 44.1 kHz
+        microphone as the clock, a 48 kHz tap's stream reports 48 kHz while
+        its frames arrive at 44.1 kHz. Use this rate, not each stream's, to
+        timestamp every track.
+        """
+        data = get_property_bytes(device_id, kAudioDevicePropertyNominalSampleRate)
+        rate = ctypes.c_double.from_buffer_copy(data).value
+        if rate <= 0:
+            raise OSError(f"Aggregate device reported sample rate {rate}")
+        return rate
 
     def attach_io_proc(
         self,
