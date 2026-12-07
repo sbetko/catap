@@ -64,6 +64,10 @@ class FakeCaptureEngine(_TapCaptureEngine):
         del device_id
         return [self.stream_format] * self.track_count
 
+    def describe_aggregate_sample_rate(self, device_id: int) -> float:
+        del device_id
+        return self.stream_format.sample_rate
+
     def attach_io_proc(
         self,
         aggregate_device_id: int,

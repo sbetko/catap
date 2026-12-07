@@ -29,6 +29,7 @@ kAudioObjectPropertyName = int.from_bytes(b"lnam", "big")
 kAudioObjectPropertyManufacturer = int.from_bytes(b"lmak", "big")
 kAudioDevicePropertyDeviceUID = int.from_bytes(b"uid ", "big")
 kAudioDevicePropertyStreams = int.from_bytes(b"stm#", "big")
+kAudioDevicePropertyNominalSampleRate = int.from_bytes(b"nsrt", "big")
 kAudioStreamPropertyDirection = int.from_bytes(b"sdir", "big")
 kAudioStreamPropertyPhysicalFormat = int.from_bytes(b"pft ", "big")
 
