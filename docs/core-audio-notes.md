@@ -54,6 +54,12 @@ description (such as a global non-mixdown tap) by returning tap ID 0, which
 - A multi-tap aggregate delivers exactly one IOProc buffer per tap, in
   tap-list order; with a hardware input subdevice, the subdevice's input
   streams come first, then the taps.
+- With a hardware input subdevice as the aggregate's clock, every stream
+  delivers frames at the aggregate's nominal sample rate, but a tap stream's
+  `kAudioStreamPropertyVirtualFormat` still reports the tap's own rate (a
+  48 kHz tap behind a 44.1 kHz microphone reports 48 kHz; observed on macOS
+  26.4). Multitrack takes every track's rate from the aggregate's
+  `kAudioDevicePropertyNominalSampleRate`.
 - Non-mixdown taps require a device UID and stream; a global non-mixdown
   description "succeeds" with tap ID 0.
 - `CATapDescription.processRestoreEnabled` defaults to true on macOS 26.
