@@ -28,9 +28,9 @@ def _paths(tmp_path: Path, count: int) -> list[Path]:
     return [tmp_path / f"track-{index}.wav" for index in range(count)]
 
 
-def _stream_format() -> capture_module._TapStreamFormat:
+def _stream_format(sample_rate: float = 48_000.0) -> capture_module._TapStreamFormat:
     return capture_module._TapStreamFormat(
-        48_000.0,
+        sample_rate,
         1,
         16,
         False,
@@ -40,7 +40,7 @@ def _stream_format() -> capture_module._TapStreamFormat:
 
 
 def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
-    recorder._apply_stream_formats([_stream_format()] * recorder.track_count)
+    recorder._apply_stream_formats([_stream_format()] * recorder.track_count, 48_000.0)
     output_paths = _anchor_output_paths(recorder.output_paths)
     for index, worker in enumerate(recorder._workers):
         worker.start(recorder._make_worker_config(index, output_paths[index]))
@@ -60,8 +60,15 @@ class _SimulatedEngine:
 
     failed_capture_session = None
 
-    def __init__(self, track_count: int) -> None:
+    def __init__(
+        self,
+        track_count: int,
+        stream_formats: list[capture_module._TapStreamFormat] | None = None,
+        sample_rate: float = 48_000.0,
+    ) -> None:
         self.track_count = track_count
+        self.stream_formats = stream_formats or [_stream_format()] * track_count
+        self.sample_rate = sample_rate
 
     def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
         del tap_id
@@ -84,7 +91,11 @@ class _SimulatedEngine:
         device_id: int,
     ) -> list[capture_module._TapStreamFormat]:
         del device_id
-        return [_stream_format()] * self.track_count
+        return list(self.stream_formats)
+
+    def describe_aggregate_sample_rate(self, device_id: int) -> float:
+        del device_id
+        return self.sample_rate
 
     def attach_io_proc(
         self,
@@ -312,7 +323,7 @@ def test_drain_rejects_unequal_frame_group() -> None:
         [None, None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._apply_stream_formats([_stream_format(), _stream_format()])
+    recorder._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
     native = _ChunkRecorder(
         [
             NativeAudioChunk(b"\x01\x00\x02\x00", 2, 10.0, 0),
@@ -341,7 +352,7 @@ def test_callback_failure_disables_future_callbacks_for_every_track() -> None:
         [None, None],
         on_track_buffer=on_track_buffer,
     )
-    recorder._apply_stream_formats([_stream_format(), _stream_format()])
+    recorder._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
     first_callback = recorder._make_worker_config(0, None).on_buffer
     second_callback = recorder._make_worker_config(1, None).on_buffer
     assert first_callback is not None
@@ -783,6 +794,36 @@ def test_relative_output_paths_are_anchored_when_recording_starts(
     assert {
         path: path.read_bytes() for path in later_directory.iterdir()
     } == later_contents
+
+
+def test_tracks_use_the_aggregate_sample_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A 44.1 kHz microphone clocks the aggregate; the tap's stream still
+    # reports its own 48 kHz, but its frames arrive at 44.1 kHz.
+    output_paths = _paths(tmp_path, 2)
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    recorder._capture_engine = cast(
+        Any,
+        _SimulatedEngine(
+            2,
+            stream_formats=[_stream_format(44_100.0), _stream_format(48_000.0)],
+            sample_rate=44_100.0,
+        ),
+    )
+
+    recorder.start()
+    for worker in recorder._workers:
+        assert worker.enqueue_audio_bytes(b"\x01\x00" * 441, 441)
+    recorder.stop()
+
+    assert [f.sample_rate for f in recorder.stream_formats] == [44_100.0, 44_100.0]
+    assert recorder.duration_seconds == pytest.approx(0.01)
+    for path in output_paths:
+        with wave.open(str(path), "rb") as wav_file:
+            assert wav_file.getframerate() == 44_100
+            assert wav_file.getnframes() == 441
 
 
 def test_tracks_share_one_anchor_when_directory_changes_between_workers(
