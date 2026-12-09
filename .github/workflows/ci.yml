@@ -14,8 +14,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
-      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
+      # a time so the rest queue in the workflow instead, and let
+      # rerun-unstarted.yml retry any that still get canceled.
       max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
@@ -60,8 +61,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
-      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
+      # a time so the rest queue in the workflow instead, and let
+      # rerun-unstarted.yml retry any that still get canceled.
       max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
@@ -101,8 +103,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # GitHub cancels a job that waits about 30 minutes for a macOS runner.
-      # Run 2 at a time so the rest wait in the workflow, not in the runner queue.
+      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
+      # a time so the rest queue in the workflow instead, and let
+      # rerun-unstarted.yml retry any that still get canceled.
       max-parallel: 2
       matrix:
         os: [macos-15, macos-26]
