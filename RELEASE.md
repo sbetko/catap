@@ -14,7 +14,7 @@ Close QuickTime Player, keep the default output audible, and pause other audio.
 
 ```bash
 CATAP_RUN_INTEGRATION=1 CATAP_RUN_TONE_INTEGRATION=1 \
-  uv run --group dev pytest -m integration
+  CATAP_RUN_INTERRUPT_STRESS=1 uv run --group dev pytest -m integration
 ```
 
 Every test must run with zero skips. The suite plays audible tones, controls
