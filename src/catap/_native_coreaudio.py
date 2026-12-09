@@ -145,9 +145,6 @@ class NativeCoreAudioLibrary:
         lib.catap_recorder_destroy.argtypes = [ctypes.c_void_p]
         lib.catap_recorder_destroy.restype = None
 
-        lib.catap_recorder_reset.argtypes = [ctypes.c_void_p]
-        lib.catap_recorder_reset.restype = None
-
         lib.catap_recorder_read.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -298,9 +295,6 @@ class NativeCoreAudioRecorder:
     def __del__(self) -> None:
         if hasattr(self, "_handle") and hasattr(self, "_library"):
             self.close()
-
-    def reset(self) -> None:
-        self._library.cdll.catap_recorder_reset(self._handle)
 
     def read(self) -> NativeAudioChunk | None:
         """Return the oldest captured chunk, or None when there is none.
