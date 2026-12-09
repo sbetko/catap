@@ -1,0 +1,43 @@
+name: Rerun unstarted CI jobs
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+jobs:
+  rerun:
+    name: Rerun jobs that never got a runner
+    # GitHub cancels macOS jobs that wait ~15 minutes for a runner, failing
+    # the run. Stop after attempt 3 so a capacity shortage can't loop forever.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+
+    steps:
+      - name: Rerun unless a job failed after it started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # Jobs that never got a runner end with conclusion "cancelled" and no
+          # steps. Any other unsuccessful job is a real failure, so don't mask
+          # it with a rerun.
+          started=$(gh api --paginate \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[]
+              | select(.conclusion != "success" and .conclusion != "skipped")
+              | select(.conclusion != "cancelled" or (.steps | length) > 0)
+              | .name')
+          if [ -n "$started" ]; then
+            echo "Not rerunning. These jobs failed after they started:"
+            echo "$started"
+            exit 0
+          fi
+          gh run rerun "$RUN_ID" --failed
