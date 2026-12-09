@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
 
-from AppKit import NSRunningApplication, NSWorkspace  # ty: ignore[missing-module-member]
+from AppKit import NSRunningApplication  # ty: ignore[missing-module-member]
 
 from catap.bindings._coreaudio import (
     get_optional_property_cfstring as _get_optional_audio_object_cfstring_property,
@@ -29,6 +29,14 @@ kAudioProcessPropertyIsRunningInput = int.from_bytes(b"piri", "big")
 kAudioProcessPropertyIsRunningOutput = int.from_bytes(b"piro", "big")
 
 _PID_T_MAX = (1 << 31) - 1
+
+_proc_pidpath = ctypes.cdll.LoadLibrary("/usr/lib/libproc.dylib").proc_pidpath
+_proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+_proc_pidpath.restype = ctypes.c_int
+
+# PROC_PIDPATHINFO_MAXSIZE from <sys/proc_info.h>. proc_pidpath() rejects a
+# larger buffer.
+_PROC_PIDPATHINFO_MAXSIZE = 4096
 
 
 @dataclass
@@ -77,20 +85,15 @@ def _get_process_bool_property(audio_id: int, selector: int) -> bool:
     return struct.unpack("<I", data[:4])[0] != 0
 
 
-def _running_applications_by_bundle_id() -> dict[str, Any]:
-    """Map bundle IDs to the workspace's running applications."""
-    workspace = NSWorkspace.sharedWorkspace()
-    return {
-        str(app.bundleIdentifier()): app
-        for app in workspace.runningApplications()
-        if app.bundleIdentifier()
-    }
+def _executable_name(pid: int) -> str | None:
+    """Return the filename of the executable ``pid`` is running, if available."""
+    buffer = ctypes.create_string_buffer(_PROC_PIDPATHINFO_MAXSIZE)
+    # Returns 0 on failure, for example when the process has already exited.
+    length = _proc_pidpath(pid, buffer, len(buffer))
+    return os.path.basename(os.fsdecode(buffer.raw[:length])) or None
 
 
-def _read_audio_process(
-    audio_id: int,
-    running_apps: dict[str, Any],
-) -> AudioProcess:
+def _read_audio_process(audio_id: int) -> AudioProcess:
     """Build an ``AudioProcess`` from one Core Audio process object."""
     pid_data = _get_audio_object_property(audio_id, kAudioProcessPropertyPID)
     pid = struct.unpack("<I", pid_data[:4])[0]
@@ -107,16 +110,19 @@ def _read_audio_process(
         audio_id, kAudioProcessPropertyIsRunningInput
     )
 
-    name = "Unknown"
-    if bundle_id and bundle_id in running_apps:
-        app = running_apps[bundle_id]
-        name = str(app.localizedName()) or name
-    else:
-        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        if app:
-            name = str(app.localizedName()) or name
-            if not bundle_id and app.bundleIdentifier():
-                bundle_id = str(app.bundleIdentifier())
+    # Look the name up by PID, not by bundle ID. Processes can share a bundle
+    # ID (every WebKit GPU helper is com.apple.WebKit.GPU), so a lookup by
+    # bundle ID can return another process's name.
+    name = None
+    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    if app:
+        if localized_name := app.localizedName():
+            name = str(localized_name)
+        if not bundle_id and (app_bundle_id := app.bundleIdentifier()):
+            bundle_id = str(app_bundle_id)
+    # Daemons and some app helpers have no NSRunningApplication.
+    if name is None:
+        name = _executable_name(pid) or "Unknown"
 
     return AudioProcess(
         audio_object_id=audio_id,
@@ -137,12 +143,10 @@ def list_audio_processes() -> list[AudioProcess]:
     if not process_ids:
         return []
 
-    running_apps = _running_applications_by_bundle_id()
-
     processes = []
     for audio_id in process_ids:
         try:
-            processes.append(_read_audio_process(audio_id, running_apps))
+            processes.append(_read_audio_process(audio_id))
         except (OSError, struct.error):
             continue
 
@@ -170,48 +174,40 @@ def find_process_by_pid(pid: int) -> AudioProcess | None:
         return None
 
     try:
-        return _read_audio_process(audio_id, _running_applications_by_bundle_id())
+        return _read_audio_process(audio_id)
     except (OSError, struct.error):
         return None
 
 
 def find_process_by_name(name: str) -> AudioProcess | None:
-    """Find an audio process by exact or uniquely partial name match.
+    """Find an audio process by name, bundle ID, or unique partial name.
 
-    Exact application-name matches win over bundle ID matches, which win over
-    partial name matches. Raises AmbiguousAudioProcessError when the query
-    matches more than one process at the same precedence level. Returns None for
-    an empty query; otherwise every process would match.
+    Exact name and bundle ID matches take precedence over partial name
+    matches. Matching is case-insensitive, and the calling process is
+    excluded. Raises AmbiguousAudioProcessError when multiple processes match
+    at the same precedence level. Returns None for an empty query.
     """
     if not name:
         return None
 
     query = name.casefold()
-    processes = list_audio_processes()
-
-    exact_name_matches = [
-        process for process in processes if process.name.casefold() == query
+    # Core Audio lists the calling process too. Skip it so a query such as
+    # "python" can't select catap itself.
+    own_pid = os.getpid()
+    processes = [
+        process for process in list_audio_processes() if process.pid != own_pid
     ]
-    if exact_name_matches:
-        if len(exact_name_matches) > 1:
-            raise AmbiguousAudioProcessError(name, exact_name_matches)
-        return exact_name_matches[0]
 
-    exact_bundle_matches = [
+    # Exact name and bundle ID matches share the same precedence because
+    # WebKit's XPC services name their executable after their bundle ID. If
+    # names took precedence, "com.apple.WebKit.GPU" would pick an unnamed GPU
+    # helper over the others.
+    matches = [
         process
         for process in processes
-        if process.bundle_id and process.bundle_id.casefold() == query
-    ]
-    if exact_bundle_matches:
-        if len(exact_bundle_matches) > 1:
-            raise AmbiguousAudioProcessError(name, exact_bundle_matches)
-        return exact_bundle_matches[0]
-
-    partial_name_matches = [
-        process for process in processes if query in process.name.casefold()
-    ]
-    if len(partial_name_matches) > 1:
-        raise AmbiguousAudioProcessError(name, partial_name_matches)
-    if partial_name_matches:
-        return partial_name_matches[0]
-    return None
+        if process.name.casefold() == query
+        or (process.bundle_id and process.bundle_id.casefold() == query)
+    ] or [process for process in processes if query in process.name.casefold()]
+    if len(matches) > 1:
+        raise AmbiguousAudioProcessError(name, matches)
+    return matches[0] if matches else None

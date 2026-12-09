@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
 from types import SimpleNamespace
 from typing import cast
 
@@ -12,23 +14,31 @@ import catap.bindings.process as process_module
 
 
 class _FakeApp:
-    def __init__(self, bundle_id: str, name: str) -> None:
+    def __init__(self, bundle_id: str, name: str | None) -> None:
         self._bundle_id = bundle_id
         self._name = name
 
     def bundleIdentifier(self) -> str:
         return self._bundle_id
 
-    def localizedName(self) -> str:
+    def localizedName(self) -> str | None:
         return self._name
 
 
-class _FakeWorkspace:
-    def __init__(self, apps: list[_FakeApp]) -> None:
-        self._apps = apps
-
-    def runningApplications(self) -> list[_FakeApp]:
-        return self._apps
+def _install_process_names(
+    monkeypatch: pytest.MonkeyPatch,
+    apps_by_pid: dict[int, _FakeApp],
+    executables_by_pid: dict[int, str] | None = None,
+) -> None:
+    monkeypatch.setattr(
+        process_module,
+        "NSRunningApplication",
+        SimpleNamespace(runningApplicationWithProcessIdentifier_=apps_by_pid.get),
+    )
+    # Always replaced, so a test PID is never looked up on the real system.
+    monkeypatch.setattr(
+        process_module, "_executable_name", (executables_by_pid or {}).get
+    )
 
 
 def test_list_audio_processes_decodes_bundle_ids(
@@ -82,20 +92,7 @@ def test_list_audio_processes_decodes_bundle_ids(
             else None
         ),
     )
-    monkeypatch.setattr(
-        process_module,
-        "NSWorkspace",
-        SimpleNamespace(
-            sharedWorkspace=lambda: _FakeWorkspace(
-                [_FakeApp("com.apple.Music", "Music")]
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        process_module,
-        "NSRunningApplication",
-        SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: None),
-    )
+    _install_process_names(monkeypatch, {9001: _FakeApp("com.apple.Music", "Music")})
 
     processes = process_module.list_audio_processes()
 
@@ -110,6 +107,77 @@ def test_list_audio_processes_decodes_bundle_ids(
             is_inputting=False,
         )
     ]
+
+
+def test_list_audio_processes_names_each_process_by_its_own_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pids = {41: 9001, 42: 9002, 43: 9003, 44: 9004, 45: 9005}
+
+    def get_property(
+        object_id: int,
+        selector: int,
+        scope: int = 0,
+        element: int = 0,
+    ) -> bytes:
+        del scope, element
+        if selector == process_module.kAudioProcessPropertyPID:
+            return struct.pack("<I", pids[object_id])
+        return struct.pack("<I", 0)
+
+    monkeypatch.setattr(
+        process_module,
+        "_get_audio_object_ids",
+        lambda object_id, selector: list(pids),
+    )
+    monkeypatch.setattr(process_module, "_get_audio_object_property", get_property)
+    monkeypatch.setattr(
+        process_module,
+        "_get_optional_audio_object_cfstring_property",
+        lambda object_id, selector, scope=0, element=0: (
+            None if object_id == 45 else "com.apple.WebKit.GPU"
+        ),
+    )
+    _install_process_names(
+        monkeypatch,
+        {
+            9001: _FakeApp("com.apple.WebKit.GPU", "Safari Graphics and Media"),
+            9002: _FakeApp("com.apple.WebKit.GPU", "Mail Graphics and Media"),
+            9005: _FakeApp("com.example.Player", None),
+        },
+        {
+            9002: "com.apple.WebKit.GPU",
+            9003: "com.apple.WebKit.GPU",
+            9005: "player",
+        },
+    )
+
+    processes = process_module.list_audio_processes()
+
+    assert [
+        (process.pid, process.name, process.bundle_id) for process in processes
+    ] == [
+        # No running application, so it is named after its executable.
+        (9003, "com.apple.WebKit.GPU", "com.apple.WebKit.GPU"),
+        (9002, "Mail Graphics and Media", "com.apple.WebKit.GPU"),
+        # The application has no name, and only it knows the bundle ID.
+        (9005, "player", "com.example.Player"),
+        (9001, "Safari Graphics and Media", "com.apple.WebKit.GPU"),
+        (9004, "Unknown", "com.apple.WebKit.GPU"),
+    ]
+
+
+def test_executable_name_reads_a_live_process() -> None:
+    with subprocess.Popen(["/bin/sleep", "60"]) as child:
+        try:
+            assert process_module._executable_name(child.pid) == "sleep"
+        finally:
+            child.kill()
+
+
+def test_executable_name_is_none_for_a_pid_that_does_not_exist() -> None:
+    # macOS never assigns a PID this large.
+    assert process_module._executable_name(process_module._PID_T_MAX) is None
 
 
 def test_list_audio_processes_propagates_core_audio_failures(
@@ -209,6 +277,42 @@ def test_find_process_by_name_prefers_exact_bundle_id_match(
     assert process_module.find_process_by_name("com.apple.music") is target
 
 
+def test_find_process_by_name_treats_name_and_bundle_id_matches_alike(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second helper has no application name, so it is named after its
+    # executable, which matches the bundle ID both helpers share.
+    helpers = [
+        process_module.AudioProcess(
+            1, 100, "com.apple.WebKit.GPU", "Safari Graphics and Media", True
+        ),
+        process_module.AudioProcess(
+            2, 200, "com.apple.WebKit.GPU", "com.apple.WebKit.GPU", False
+        ),
+    ]
+    monkeypatch.setattr(process_module, "list_audio_processes", lambda: helpers)
+
+    with pytest.raises(process_module.AmbiguousAudioProcessError) as exc_info:
+        process_module.find_process_by_name("com.apple.webkit.gpu")
+
+    assert list(exc_info.value.matches) == helpers
+
+
+def test_find_process_by_name_never_returns_the_calling_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own = process_module.AudioProcess(1, os.getpid(), None, "python3.14", False)
+    other = process_module.AudioProcess(2, 200, None, "python3.14", True)
+    processes = [own]
+    monkeypatch.setattr(process_module, "list_audio_processes", lambda: processes)
+
+    assert process_module.find_process_by_name("python3.14") is None
+    assert process_module.find_process_by_name("python") is None
+
+    processes.append(other)
+    assert process_module.find_process_by_name("python") is other
+
+
 def test_find_process_by_pid_returns_none_for_unknown_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -303,11 +407,7 @@ def test_find_process_by_pid_builds_process_from_translated_id(
             else None
         ),
     )
-    monkeypatch.setattr(
-        process_module,
-        "_running_applications_by_bundle_id",
-        lambda: {"com.apple.Music": _FakeApp("com.apple.Music", "Music")},
-    )
+    _install_process_names(monkeypatch, {9001: _FakeApp("com.apple.Music", "Music")})
 
     process = process_module.find_process_by_pid(9001)
 

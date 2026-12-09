@@ -28,7 +28,17 @@ All notable changes to this project will be documented in this file.
   but each tap track's WAV header carried the tap's own rate, so the audio
   played back too fast and high-pitched and drifted out of sync with the
   microphone track. Every track now uses the aggregate's sample rate.
-
+- Fixed helper processes sharing a bundle ID all appearing under the same
+  name (for example, every WebKit GPU helper showing up as "Safari Graphics
+  and Media", causing `catap record Safari` to fail as ambiguous). Process
+  names are now looked up by PID.
+- Audio processes with no running-application record (daemons and some app
+  helpers) are now named after their executable instead of "Unknown", so
+  name queries can match them. `find_process_by_name` skips the calling
+  process, so `catap record python` can't select catap itself.
+- `find_process_by_name` now raises `AmbiguousAudioProcessError` when a
+  query matches both one process's name and another's bundle ID (previously,
+  the name match won).
 
 ## [0.6.2] - 2026-12-01
 
