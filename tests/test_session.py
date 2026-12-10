@@ -64,6 +64,7 @@ class _FakeRecorder:
         self.needs_cleanup = False
         self.captured_only_silence = True
         self.start_calls = 0
+        self.undo_start_calls = 0
         self.stop_calls = 0
         self.frames_recorded = 24_000
         self.duration_seconds = 0.5
@@ -81,6 +82,10 @@ class _FakeRecorder:
         self.start_calls += 1
         self._capture_failed = False
         self.is_recording = True
+
+    def _undo_start(self) -> None:
+        self.undo_start_calls += 1
+        self.is_recording = False
 
     def stop(self) -> None:
         if not self.is_recording:
@@ -207,12 +212,17 @@ class _FakeMultitrackRecorder:
         self.failure_wait_timeouts: list[float | None] = []
         self.stream_formats: list[AudioStreamFormat] = []
         self.start_calls = 0
+        self.undo_start_calls = 0
         self.stop_calls = 0
 
     def start(self) -> None:
         self.start_calls += 1
         self._capture_failed = False
         self.is_recording = True
+
+    def _undo_start(self) -> None:
+        self.undo_start_calls += 1
+        self.is_recording = False
 
     def stop(self) -> None:
         if not self.is_recording:
@@ -2024,6 +2034,88 @@ def test_derive_track_paths_deduplicates_case_insensitively(
     paths = session_module._derive_track_paths(tmp_path, ["Music", "music"])
 
     assert paths == [tmp_path / "Music.wav", tmp_path / "music-2.wav"]
+
+
+def test_recording_session_start_is_undone_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    class _InterruptedStartRecorder(_FakeRecorder):
+        def start(self) -> None:
+            ctrl_c.send()
+            super().start()
+
+    backend = _FakeSessionBackend(recorder_cls=_InterruptedStartRecorder)
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        output_path="recording.wav",
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        session.start()
+
+    recorder = backend.created_recorders[0]
+    assert recorder.undo_start_calls == 1
+    assert recorder.stop_calls == 0
+    assert session.is_recording is False
+    assert backend.destroyed_tap_ids == [77]
+    assert session.tap_id is None
+
+
+def test_second_ctrl_c_during_session_start_still_undoes_it(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    class _InterruptedStartRecorder(_FakeRecorder):
+        def start(self) -> None:
+            ctrl_c.send()
+            ctrl_c.send()
+            super().start()
+
+    backend = _FakeSessionBackend(recorder_cls=_InterruptedStartRecorder)
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        output_path="recording.wav",
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        session.start()
+    # close() waits for the start and its undo, which are still running.
+    session.close()
+
+    recorder = backend.created_recorders[0]
+    assert recorder.undo_start_calls == 1
+    assert recorder.stop_calls == 0
+    assert backend.destroyed_tap_ids == [77]
+    assert session.tap_id is None
+
+
+def test_multitrack_session_start_is_undone_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    class _InterruptedStartRecorder(_FakeMultitrackRecorder):
+        def start(self) -> None:
+            ctrl_c.send()
+            super().start()
+
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _SequentialTapBackend(
+        process_lookup={"Music": music, "Zoom": zoom},
+        multitrack_recorder_cls=_InterruptedStartRecorder,
+    )
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_multitrack(["Music", "Zoom"], output_dir=tmp_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        session.start()
+
+    recorder = backend.created_multitrack_recorders[0]
+    assert recorder.undo_start_calls == 1
+    assert recorder.stop_calls == 0
+    assert session.is_recording is False
+    assert backend.destroyed_tap_ids == [101, 102]
+    assert session.tap_ids == []
 
 
 @pytest.mark.parametrize("call", ["stop", "close"])

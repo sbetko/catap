@@ -22,10 +22,6 @@ RUN_INTERRUPT_STRESS = os.getenv("CATAP_RUN_INTERRUPT_STRESS") == "1"
 # Trials per case. The default keeps each case under pytest's 30-second
 # faulthandler_timeout from pyproject.toml.
 TRIALS = int(os.getenv("CATAP_INTERRUPT_STRESS_TRIALS", "80"))
-# Set to True when stop() and close() publish the recording before raising
-# KeyboardInterrupt and an interrupted start() is undone. While False, those
-# outcomes are printed but not asserted.
-ENFORCE_CTRL_C_GUARANTEES = False
 
 pytestmark = [
     pytest.mark.integration,
@@ -124,9 +120,7 @@ def test_ctrl_c_inside_call(
     assert len(landed) >= _MIN_LANDED, (
         f"only {len(landed)} of {len(trials)} signals landed inside {call}()"
     )
-    checks = list(_MUST_HOLD.items())
-    if ENFORCE_CTRL_C_GUARANTEES:
-        checks.append(_GUARANTEES[call])
+    checks = [*_MUST_HOLD.items(), _GUARANTEES[call]]
     failures: list[str] = []
     for name, holds in checks:
         broken = [trial for trial in landed if not holds(trial)]

@@ -779,6 +779,15 @@ class MultitrackAudioRecorder:
             UnsupportedTapFormatError: If any track's stream format is not
                 a supported PCM layout
         """
+        self._shield.run(self._start, undo=self._undo_start)
+
+    def _undo_start(self) -> None:
+        """Stop a capture after an interrupted start(), discarding output."""
+        with self._stats_lock:
+            self._must_discard = True
+        self._stop()
+
+    def _start(self) -> None:
         cleanup: list[Callable[[], None]] = []
         aggregate_box = ctypes.c_uint32(0)
         lifecycle_claimed = False

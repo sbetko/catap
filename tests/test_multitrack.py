@@ -1182,6 +1182,58 @@ def test_native_retention_interruption_keeps_retryable_owner(
     assert native_recorder.abandon_calls == 1
 
 
+class _InterruptedStartEngine(FakeCaptureEngine):
+    """Capture engine that sends Ctrl-C while starting the device."""
+
+    def __init__(self, ctrl_c: CtrlC, presses: int = 1) -> None:
+        super().__init__(_stream_format(), track_count=2)
+        self._ctrl_c = ctrl_c
+        self.presses = presses
+
+    def start(self, session: capture_module._TapCaptureSession) -> None:
+        for _ in range(self.presses):
+            self._ctrl_c.send()
+        self.presses = 0
+        super().start(session)
+
+
+def test_start_is_undone_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    recorder._capture_engine = _InterruptedStartEngine(ctrl_c)
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+    # The next recording is saved as usual.
+    recorder.start()
+    recorder.stop()
+    assert all(path.exists() for path in output_paths)
+
+
+def test_close_waits_for_a_start_that_a_second_ctrl_c_abandoned(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    recorder._capture_engine = _InterruptedStartEngine(ctrl_c, presses=2)
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.start()
+    recorder.close()
+
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_stop_publishes_every_track_before_raising_ctrl_c(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
 ) -> None:
