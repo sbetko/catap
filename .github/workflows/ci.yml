@@ -185,3 +185,18 @@ jobs:
         with:
           name: dist
           path: dist/*
+
+  result:
+    name: CI result
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [quality, free-threaded, intel-slice, package]
+    # The only check branch protection requires. GitHub treats a skipped
+    # required check as passed, so always run this job and fail if any
+    # upstream job failed or was canceled.
+    if: always()
+
+    steps:
+      - name: Fail if any job failed or was canceled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
