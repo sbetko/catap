@@ -7,6 +7,7 @@ devices that a failed trial leaks are destroyed when the child exits.
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import platform
@@ -19,8 +20,6 @@ from typing import Any
 import pytest
 
 RUN_INTERRUPT_STRESS = os.getenv("CATAP_RUN_INTERRUPT_STRESS") == "1"
-# Trials per case. The default keeps each case under pytest's 30-second
-# faulthandler_timeout from pyproject.toml.
 TRIALS = int(os.getenv("CATAP_INTERRUPT_STRESS_TRIALS", "80"))
 
 pytestmark = [
@@ -29,7 +28,7 @@ pytestmark = [
 ]
 
 _CHILD_SCRIPT = Path(__file__).with_name("_interrupt_stress_child.py")
-# A trial takes about 0.1 seconds; the limit only has to turn a hang into a
+# A trial takes about half a second; the limit only has to turn a hang into a
 # failure.
 _CHILD_TIMEOUT_SECONDS = 60.0 + 2.0 * TRIALS
 # Fewer landed trials than this make the printed counts too coarse to compare
@@ -101,6 +100,10 @@ def test_ctrl_c_inside_call(
     if not RUN_INTERRUPT_STRESS:
         pytest.skip("set CATAP_RUN_INTERRUPT_STRESS=1 to run the Ctrl-C stress test")
 
+    # A case outlasts faulthandler_timeout in pyproject.toml, and a dump here
+    # would only show subprocess.run() waiting. The child sets its own
+    # per-trial dump timeout to catch hangs.
+    faulthandler.cancel_dump_traceback_later()
     result = subprocess.run(
         [sys.executable, str(_CHILD_SCRIPT), kind, call, str(TRIALS), str(tmp_path)],
         capture_output=True,
