@@ -24,11 +24,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from catap import recorder as _recorder_module
 from catap._capture_engine import (
     _TapCaptureEngine,
     _TapCaptureSession,
     _TapStreamFormat,
+)
+from catap._capture_support import (
+    _ABANDONED_NATIVE_CAPTURES,
+    _ABANDONED_NATIVE_CAPTURES_LOCK,
+    _NATIVE_SLOT_FRAME_CAPACITY,
+    _CompositeDriftWatch,
+    _native_recorder_stat_errors,
+    _validate_tap_stream_format,
 )
 from catap._native_coreaudio import (
     CATAP_MAX_BUFFERS,
@@ -58,12 +65,6 @@ from catap.drift import (
     _validate_drift_compensation_quality,
 )
 from catap.events import AudioPropertyEvent, kAudioTapPropertyFormat
-from catap.recorder import (
-    _NATIVE_SLOT_FRAME_CAPACITY,
-    _CompositeDriftWatch,
-    _native_recorder_stat_errors,
-    _validate_tap_stream_format,
-)
 
 
 @dataclass(slots=True)
@@ -742,8 +743,8 @@ class MultitrackAudioRecorder:
                         # clearing the ctypes handle. Identity de-duplication
                         # keeps an interrupted retry from adding the same pair
                         # twice.
-                        with _recorder_module._ABANDONED_NATIVE_CAPTURES_LOCK:
-                            abandoned = _recorder_module._ABANDONED_NATIVE_CAPTURES
+                        with _ABANDONED_NATIVE_CAPTURES_LOCK:
+                            abandoned = _ABANDONED_NATIVE_CAPTURES
                             if not any(
                                 existing_session is capture_session
                                 and existing_recorder is native_recorder
