@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -678,18 +677,11 @@ class RecordingSession:
                 "Session has pending tap cleanup; call close() before restarting"
             )
 
-        # Core Audio writes the new tap's ID into this caller-owned box, so an
-        # interruption between tap creation and storing self._tap_id cannot
-        # lose the only reference to the tap.
-        created_tap_id = ctypes.c_uint32(0)
         try:
             if self._existing_tap_id is not None:
                 tap_id = self._existing_tap_id
             else:
-                tap_id = self._backend.create_process_tap(
-                    self.tap_description,
-                    out=created_tap_id,
-                )
+                tap_id = self._backend.create_process_tap(self.tap_description)
             self._tap_id = tap_id
             recorder = self._backend.create_recorder(
                 tap_id,
@@ -701,26 +693,15 @@ class RecordingSession:
             self._recorder = recorder
             recorder.start()
         except BaseException as exc:
-            if self._tap_id is None and created_tap_id.value:
-                self._tap_id = created_tap_id.value
             if not _recorder_requires_cleanup(self._recorder):
-                try:
-                    cleanup_error = self._destroy_tap()
-                except BaseException as cleanup_exc:
+                cleanup_error = self._destroy_tap()
+                if cleanup_error is not None:
                     _add_secondary_failure(
                         exc,
                         "Cleanup failure during session startup",
-                        cleanup_exc,
+                        cleanup_error,
                     )
-                else:
-                    if cleanup_error is not None:
-                        _add_secondary_failure(
-                            exc,
-                            "Cleanup failure during session startup",
-                            cleanup_error,
-                        )
-                finally:
-                    self._recorder = None
+                self._recorder = None
             raise
 
     def stop(self) -> None:
@@ -763,10 +744,7 @@ class RecordingSession:
                 errors.append(RuntimeError("Recorder cleanup remained pending"))
 
         if not _recorder_requires_cleanup(recorder):
-            try:
-                destroy_error = self._destroy_tap()
-            except BaseException as exc:
-                destroy_error = exc
+            destroy_error = self._destroy_tap()
             if destroy_error is not None:
                 errors.append(destroy_error)
 
@@ -1280,13 +1258,14 @@ class MultitrackRecordingSession:
                 "Session has pending tap cleanup; call close() before restarting"
             )
 
-        boxes: list[ctypes.c_uint32] = []
+        # Record each tap ID as it is created so earlier taps are destroyed if a
+        # later one fails.
+        tap_ids: list[int] = []
         try:
             for tap_description in self.tap_descriptions:
-                box = ctypes.c_uint32(0)
-                boxes.append(box)
-                self._backend.create_process_tap(tap_description, out=box)
-            self._tap_ids = [box.value for box in boxes]
+                tap_id = self._backend.create_process_tap(tap_description)
+                tap_ids.append(tap_id)
+            self._tap_ids = tap_ids
 
             recorder = self._backend.create_multitrack_recorder(
                 self._tap_ids,
@@ -1300,7 +1279,7 @@ class MultitrackRecordingSession:
             self._recorder = recorder
             recorder.start()
         except BaseException as exc:
-            self._tap_ids = [box.value for box in boxes if box.value]
+            self._tap_ids = tap_ids
             if not _recorder_requires_cleanup(self._recorder):
                 for destroy_error in self._destroy_taps():
                     _add_secondary_failure(
@@ -1356,26 +1335,15 @@ class MultitrackRecordingSession:
     def _destroy_taps(self) -> list[BaseException]:
         """Destroy live taps, keeping any that fail for a retried close."""
         errors: list[BaseException] = []
-        remaining = list(self._tap_ids)
-        for tap_id in list(remaining):
-            destroyed = False
+        remaining: list[int] = []
+        for tap_id in self._tap_ids:
             try:
-                try:
-                    self._backend.destroy_process_tap(tap_id)
-                except OSError as exc:
-                    if getattr(exc, "status", None) == kAudioHardwareBadObjectError:
-                        destroyed = True
-                    else:
-                        errors.append(exc)
-                else:
-                    destroyed = True
-            finally:
-                if destroyed:
-                    remaining.remove(tap_id)
-                # Publish progress after every call. If an asynchronous
-                # exception interrupts a later destroy, already-destroyed tap
-                # IDs must not be retried as if they were still live.
-                self._tap_ids = list(remaining)
+                self._backend.destroy_process_tap(tap_id)
+            except OSError as exc:
+                if getattr(exc, "status", None) != kAudioHardwareBadObjectError:
+                    errors.append(exc)
+                    remaining.append(tap_id)
+        self._tap_ids = remaining
         return errors
 
     def record_for(self, duration: float) -> MultitrackRecordingSession:

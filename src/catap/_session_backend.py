@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
@@ -163,12 +162,7 @@ class _SessionBackend(Protocol):
 
     def set_tap_description(self, tap_id: int, description: TapDescription) -> None: ...
 
-    def create_process_tap(
-        self,
-        description: TapDescription,
-        *,
-        out: ctypes.c_uint32 | None = None,
-    ) -> int: ...
+    def create_process_tap(self, description: TapDescription) -> int: ...
 
     def destroy_process_tap(self, tap_id: int) -> None: ...
 
@@ -313,13 +307,8 @@ class _CoreAudioSessionBackend:
     def set_tap_description(self, tap_id: int, description: TapDescription) -> None:
         set_tap_description(tap_id, description)
 
-    def create_process_tap(
-        self,
-        description: TapDescription,
-        *,
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
-        return create_process_tap(description, out=out)
+    def create_process_tap(self, description: TapDescription) -> int:
+        return create_process_tap(description)
 
     def destroy_process_tap(self, tap_id: int) -> None:
         destroy_process_tap(tap_id)
