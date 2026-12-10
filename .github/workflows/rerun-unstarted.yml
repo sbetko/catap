@@ -28,10 +28,12 @@ jobs:
         run: |
           # Jobs that never got a runner end with conclusion "cancelled" and no
           # steps. Any other unsuccessful job is a real failure, so don't mask
-          # it with a rerun.
+          # it with a rerun. Ignore "CI result" since it fails when any other
+          # job fails or is canceled.
           started=$(gh api --paginate \
             "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[]
+              | select(.name != "CI result")
               | select(.conclusion != "success" and .conclusion != "skipped")
               | select(.conclusion != "cancelled" or (.steps | length) > 0)
               | .name')
