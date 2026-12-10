@@ -8,10 +8,39 @@ on:
     - cron: "17 7 * * 1"
 
 jobs:
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      markdown_only: ${{ steps.diff.outputs.markdown_only }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The diff needs the base commit.
+          fetch-depth: 0
+
+      - name: Check whether only Markdown files changed
+        id: diff
+        env:
+          # PR checkouts are merge commits with the base branch at HEAD^1.
+          # Scheduled runs leave BASE empty.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          # git diff exits nonzero if a non-Markdown file changed or the
+          # command fails, so the macOS jobs run in either case.
+          if [ -n "$BASE" ] && git diff --quiet "$BASE" HEAD -- ':!*.md'; then
+            echo "markdown_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   quality:
     name: Quality (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.markdown_only != 'true'
     strategy:
       fail-fast: false
       # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
@@ -59,6 +88,8 @@ jobs:
     name: Free-threaded (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.markdown_only != 'true'
     strategy:
       fail-fast: false
       # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
@@ -101,6 +132,8 @@ jobs:
     name: Intel slice (Rosetta, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.markdown_only != 'true'
     strategy:
       fail-fast: false
       # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
@@ -190,7 +223,7 @@ jobs:
     name: CI result
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [quality, free-threaded, intel-slice, package]
+    needs: [changes, quality, free-threaded, intel-slice, package]
     # The only check branch protection requires. GitHub treats a skipped
     # required check as passed, so always run this job and fail if any
     # upstream job failed or was canceled.
