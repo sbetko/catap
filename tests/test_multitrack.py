@@ -14,7 +14,6 @@ import pytest
 
 import catap._capture_engine as capture_module
 import catap._multitrack as multitrack_module
-import catap.recorder as recorder_module
 from _fakes import CtrlC, FakeCaptureEngine
 from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
 from catap._native_coreaudio import (
@@ -1160,7 +1159,7 @@ def test_native_retention_interruption_keeps_retryable_owner(
     recorder._capture_session = capture_session
     recorder._native_recorder = cast(Any, native_recorder)
     monkeypatch.setattr(
-        recorder_module,
+        multitrack_module,
         "_ABANDONED_NATIVE_CAPTURES",
         _InterruptingList(),
     )
@@ -1172,7 +1171,7 @@ def test_native_retention_interruption_keeps_retryable_owner(
     assert native_recorder.abandon_calls == 0
 
     retained: list[object] = []
-    monkeypatch.setattr(recorder_module, "_ABANDONED_NATIVE_CAPTURES", retained)
+    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", retained)
     retry_errors = recorder._release_native_recorder(drain_quiesced=True)
 
     assert len(retry_errors) == 1

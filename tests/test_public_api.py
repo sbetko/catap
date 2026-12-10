@@ -93,6 +93,7 @@ def test_public_exports_reference_expected_symbols() -> None:
     assert module.AudioRecorder is recorder_module.AudioRecorder
     assert module.DriftCompensationQuality is drift_module.DriftCompensationQuality
     assert module.UnsupportedTapFormatError is recorder_module.UnsupportedTapFormatError
+    assert module.UnsupportedTapFormatError.__module__ == "catap.recorder"
     assert module.TapDescription is tap_module.TapDescription
     assert module.TapMuteBehavior is tap_module.TapMuteBehavior
     assert (
