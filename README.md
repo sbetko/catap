@@ -453,11 +453,11 @@ starts real captures (unmuted private taps, no audio played), sends `SIGINT`
 at a random point inside `start()` or `stop()`, and recovers via `stop()` and
 `close()`. Set `CATAP_INTERRUPT_STRESS_TRIALS` to change the trial count per
 case (default 80). For before/after comparisons, run enough trials to land
-~100 signals per case and disable pytest's 30-second traceback dump:
+~100 signals per case:
 
 ```bash
 CATAP_RUN_INTERRUPT_STRESS=1 CATAP_INTERRUPT_STRESS_TRIALS=400 \
-  uv run --group dev pytest tests/test_interrupt_stress.py -o faulthandler_timeout=0
+  uv run --group dev pytest tests/test_interrupt_stress.py
 ```
 
 ## License
