@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import ctypes
+import signal
+import threading
+import time
 from collections.abc import Sequence
+from types import FrameType
 
 from catap._capture_engine import (
     _TapCaptureEngine,
     _TapCaptureSession,
     _TapStreamFormat,
 )
+from catap._shield import _LifecycleShield
 from catap.drift import DriftCompensationQuality
 
 
@@ -102,3 +107,42 @@ class FakeCaptureEngine(_TapCaptureEngine):
         session.started = False
         session.io_proc_destroyed = True
         session.aggregate_device_destroyed = True
+
+
+class CtrlC:
+    """Sends SIGINT to the main thread while it is inside the shield.
+
+    Install it as the SIGINT handler (see the ``ctrl_c`` fixture). It raises
+    ``exception`` only under ``_LifecycleShield.run``, because a
+    KeyboardInterrupt raised anywhere else would end the pytest session.
+    """
+
+    def __init__(self) -> None:
+        self.raised = 0
+        self.exception: type[BaseException] = KeyboardInterrupt
+
+    def __call__(self, signum: int, frame: FrameType | None) -> None:
+        del signum
+        while frame is not None and frame.f_code is not _LifecycleShield.run.__code__:
+            frame = frame.f_back
+        if frame is not None:
+            self.raised += 1
+            raise self.exception
+
+    def send(self, timeout: float = 5.0) -> None:
+        """Send SIGINT to the main thread and wait until the handler raises."""
+        raised = self.raised
+        main_thread = threading.main_thread().ident
+        assert main_thread is not None
+        deadline = time.monotonic() + timeout
+        while self.raised == raised:
+            assert time.monotonic() < deadline, "the main thread ignored SIGINT"
+            # A signal that arrives just before the main thread blocks in
+            # Lock.acquire() doesn't wake it, so send another after a while.
+            signal.pthread_kill(main_thread, signal.SIGINT)
+            resend = time.monotonic() + 0.05
+            while self.raised == raised and time.monotonic() < resend:
+                time.sleep(0.001)
+        # Give the main thread a moment to unwind if the exception escaped the
+        # shield, before this worker continues.
+        time.sleep(0.02)
