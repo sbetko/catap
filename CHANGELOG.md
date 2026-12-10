@@ -21,13 +21,6 @@ All notable changes to this project will be documented in this file.
   (`TypeError`). Previously, out-of-range integers were truncated to a
   different selector, `True` watched selector 1, and other types raised
   `AttributeError`.
-- Fixed `record_multitrack` with a microphone writing app tracks with the
-  wrong sample rate when the microphone and the output device run at
-  different rates (for example a 44.1 kHz built-in microphone and 48 kHz
-  speakers). The aggregate resamples every tap onto the microphone's clock,
-  but each tap track's WAV header carried the tap's own rate, so the audio
-  played back too fast and high-pitched and drifted out of sync with the
-  microphone track. Every track now uses the aggregate's sample rate.
 - Fixed helper processes sharing a bundle ID all appearing under the same
   name (for example, every WebKit GPU helper showing up as "Safari Graphics
   and Media", causing `catap record Safari` to fail as ambiguous). Process
@@ -39,6 +32,18 @@ All notable changes to this project will be documented in this file.
 - `find_process_by_name` now raises `AmbiguousAudioProcessError` when a
   query matches both one process's name and another's bundle ID (previously,
   the name match won).
+
+## [0.6.3] - 2026-12-09
+
+Bug-fix release.
+
+- Fixed `record_multitrack` with a microphone writing app tracks with the
+  wrong sample rate when the microphone and the output device run at
+  different rates (for example a 44.1 kHz built-in microphone and 48 kHz
+  speakers). The aggregate resamples every tap onto the microphone's clock,
+  but each tap track's WAV header carried the tap's own rate, so the audio
+  played back too fast and high-pitched and drifted out of sync with the
+  microphone track. Every track now uses the aggregate's sample rate.
 
 ## [0.6.2] - 2026-12-01
 
