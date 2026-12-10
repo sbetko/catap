@@ -197,7 +197,6 @@ class _AudioWorker:
                 "signal the owning thread to call stop() instead"
             )
 
-        cleanup_errors: list[BaseException] = []
         if not publish:
             # Cleanup requested by an owning recorder is a terminal rejection,
             # not a one-call preference. If unlinking the temp file fails, a
@@ -205,81 +204,31 @@ class _AudioWorker:
             self._mark_capture_invalid(state)
         publish_output = publish and not state.capture_invalid
         if state.thread is not None:
-            stop_signaled = False
-            try:
-                state.work_queue.put(None)
-            except BaseException as exc:
-                cleanup_errors.append(exc)
-                publish_output = False
-                try:
-                    state.work_queue.put(None)
-                except BaseException as cleanup_exc:
-                    cleanup_errors.append(cleanup_exc)
-                else:
-                    stop_signaled = True
-            else:
-                stop_signaled = True
+            state.work_queue.put(None)
+            state.thread.join()
 
-            if stop_signaled:
-                try:
-                    state.thread.join()
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
-                    publish_output = False
-                    try:
-                        if not state.done_event.is_set():
-                            state.done_event.wait()
-                    except BaseException as cleanup_exc:
-                        cleanup_errors.append(cleanup_exc)
-
-            try:
-                thread_is_alive = state.thread.is_alive()
-            except BaseException as exc:
-                cleanup_errors.append(exc)
-                thread_is_alive = True
-            thread_never_started = (
-                not thread_is_alive and getattr(state.thread, "ident", None) is None
+        if state.failures:
+            self._mark_capture_invalid(state)
+            publish_output = False
+        worker_errors: list[BaseException] = list(state.failures)
+        dropped_buffers, dropped_frames = self._consume_dropped_stats()
+        if dropped_buffers > 0:
+            self._mark_capture_invalid(state)
+            publish_output = False
+            worker_errors.append(
+                RuntimeError(
+                    "Dropped "
+                    f"{dropped_buffers} audio buffer(s) "
+                    f"({dropped_frames} frame(s)) because the background worker "
+                    "fell behind. Try a faster output path or a lighter on_buffer "
+                    "callback."
+                )
             )
-            worker_is_done = thread_never_started or state.done_event.is_set()
-            if not worker_is_done:
-                self._mark_capture_invalid(state)
-                if not cleanup_errors:
-                    cleanup_errors.append(
-                        RuntimeError("Audio worker did not stop after being signaled")
-                    )
-                raise _combine_errors(
-                    "Failed to stop audio worker thread",
-                    cleanup_errors,
-                )
-
-        if cleanup_errors or state.failures:
-            self._mark_capture_invalid(state)
-            publish_output = False
-        worker_errors = [*cleanup_errors, *state.failures]
-        try:
-            dropped_buffers, dropped_frames = self._consume_dropped_stats()
-        except BaseException as exc:
-            self._mark_capture_invalid(state)
-            worker_errors.append(exc)
-            publish_output = False
-        else:
-            if dropped_buffers > 0:
-                self._mark_capture_invalid(state)
-                publish_output = False
-                worker_errors.append(
-                    RuntimeError(
-                        "Dropped "
-                        f"{dropped_buffers} audio buffer(s) "
-                        f"({dropped_frames} frame(s)) because the background worker "
-                        "fell behind. Try a faster output path or a lighter on_buffer "
-                        "callback."
-                    )
-                )
 
         if state.temporary_output_path is not None:
             if worker_errors or not publish_output:
                 self._mark_capture_invalid(state)
-                self._finish_discard_after_interruption(state, worker_errors)
+                self._discard_temporary_output_into(state, worker_errors)
             else:
                 try:
                     assert state.final_output_path is not None
@@ -293,11 +242,7 @@ class _AudioWorker:
                             exc,
                         )
                     )
-                    self._finish_discard_after_interruption(state, worker_errors)
-                except BaseException as exc:
-                    self._mark_capture_invalid(state)
-                    worker_errors.append(exc)
-                    self._finish_discard_after_interruption(state, worker_errors)
+                    self._discard_temporary_output_into(state, worker_errors)
                 else:
                     state.temporary_output_path = None
 
@@ -332,34 +277,8 @@ class _AudioWorker:
 
         errors: list[BaseException] = []
         if state.thread is not None:
-            try:
-                state.work_queue.put(None)
-            except BaseException as exc:
-                errors.append(exc)
-            else:
-                try:
-                    state.thread.join()
-                except BaseException as exc:
-                    errors.append(exc)
-                    try:
-                        if not state.done_event.is_set():
-                            state.done_event.wait()
-                    except BaseException as cleanup_exc:
-                        errors.append(cleanup_exc)
-
-            try:
-                thread_is_alive = state.thread.is_alive()
-            except BaseException as exc:
-                errors.append(exc)
-                thread_is_alive = True
-            thread_never_started = (
-                not thread_is_alive and getattr(state.thread, "ident", None) is None
-            )
-            if not (thread_never_started or state.done_event.is_set()):
-                errors.append(
-                    RuntimeError("Audio worker did not stop after being signaled")
-                )
-                return errors
+            state.work_queue.put(None)
+            state.thread.join()
             state.thread = None
 
         if state.failures:
@@ -370,23 +289,18 @@ class _AudioWorker:
         errors.extend(state.failures)
         state.failures = []
 
-        try:
-            dropped_buffers, dropped_frames = self._consume_dropped_stats()
-        except BaseException as exc:
+        dropped_buffers, dropped_frames = self._consume_dropped_stats()
+        if dropped_buffers > 0:
             self._mark_capture_invalid(state)
-            errors.append(exc)
-        else:
-            if dropped_buffers > 0:
-                self._mark_capture_invalid(state)
-                errors.append(
-                    RuntimeError(
-                        "Dropped "
-                        f"{dropped_buffers} audio buffer(s) "
-                        f"({dropped_frames} frame(s)) because the background "
-                        "worker fell behind. Try a faster output path or a "
-                        "lighter on_buffer callback."
-                    )
+            errors.append(
+                RuntimeError(
+                    "Dropped "
+                    f"{dropped_buffers} audio buffer(s) "
+                    f"({dropped_frames} frame(s)) because the background "
+                    "worker fell behind. Try a faster output path or a "
+                    "lighter on_buffer callback."
                 )
+            )
         return errors
 
     def finalize(self, publish: bool) -> None:
@@ -411,18 +325,18 @@ class _AudioWorker:
                         "Cannot publish audio worker output after a capture failure"
                     )
                 )
-                self._finish_discard_after_interruption(state, errors)
+                self._discard_temporary_output_into(state, errors)
             elif publish:
                 try:
                     assert state.final_output_path is not None
                     state.temporary_output_path.replace(state.final_output_path)
                 except BaseException as exc:
                     errors.append(exc)
-                    self._finish_discard_after_interruption(state, errors)
+                    self._discard_temporary_output_into(state, errors)
                 else:
                     state.temporary_output_path = None
             else:
-                self._finish_discard_after_interruption(state, errors)
+                self._discard_temporary_output_into(state, errors)
 
         if state.temporary_output_path is None:
             self._state = None
@@ -489,24 +403,15 @@ class _AudioWorker:
             raise RuntimeError("Audio worker output was not published")
         self._state = None
 
-    def _finish_discard_after_interruption(
+    def _discard_temporary_output_into(
         self,
         state: _WorkerState,
-        worker_errors: list[BaseException],
+        errors: list[BaseException],
     ) -> None:
-        """Discard temporary output, retrying once after an interruption."""
-        try:
-            discard_error = self._discard_temporary_output(state)
-        except BaseException as exc:
-            worker_errors.append(exc)
-            try:
-                discard_error = self._discard_temporary_output(state)
-            except BaseException as cleanup_exc:
-                worker_errors.append(cleanup_exc)
-                return
-
+        """Remove the temporary output file, appending any error to ``errors``."""
+        discard_error = self._discard_temporary_output(state)
         if discard_error is not None:
-            worker_errors.append(discard_error)
+            errors.append(discard_error)
 
     def enqueue_audio_bytes(
         self,
@@ -619,14 +524,7 @@ class _AudioWorker:
                         lambda: self._unlink_path(temporary_output_path),
                         cleanup_failures,
                     )
-                    try:
-                        output_file = os.fdopen(fd, "wb")
-                    except BaseException:
-                        try:
-                            os.close(fd)
-                        except BaseException as cleanup_exc:
-                            cleanup_failures.append(cleanup_exc)
-                        raise
+                    output_file = os.fdopen(fd, "wb")
                     stack.callback(
                         self._run_startup_cleanup,
                         output_file.close,
@@ -729,60 +627,16 @@ class _AudioWorker:
         if thread is None:
             return
 
-        cleanup_errors: list[BaseException] = []
-        try:
-            thread_is_alive = thread.is_alive()
-        except BaseException as exc:
-            cleanup_errors.append(exc)
-            thread_is_alive = True
+        if thread.is_alive():
+            state.work_queue.put(None)
+            thread.join()
 
-        if thread_is_alive:
-            stop_signaled = False
-            try:
-                state.work_queue.put(None)
-            except BaseException as exc:
-                cleanup_errors.append(exc)
-                try:
-                    state.work_queue.put(None)
-                except BaseException as cleanup_exc:
-                    cleanup_errors.append(cleanup_exc)
-                else:
-                    stop_signaled = True
-            else:
-                stop_signaled = True
-
-            if stop_signaled:
-                try:
-                    thread.join()
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
-                    try:
-                        if not state.done_event.is_set():
-                            state.done_event.wait()
-                    except BaseException as cleanup_exc:
-                        cleanup_errors.append(cleanup_exc)
-
-        try:
-            thread_is_alive = thread.is_alive()
-        except BaseException as exc:
-            cleanup_errors.append(exc)
-            thread_is_alive = True
         thread_never_started = (
-            not thread_is_alive and getattr(thread, "ident", None) is None
+            not thread.is_alive() and getattr(thread, "ident", None) is None
         )
-        worker_is_done = thread_never_started or state.done_event.is_set()
-        if worker_is_done:
-            state.thread = None
-        elif not cleanup_errors:
-            cleanup_errors.append(
-                RuntimeError("Audio worker did not stop during startup cleanup")
-            )
-
-        if cleanup_errors:
-            raise _combine_errors(
-                "Failed to stop audio worker during startup cleanup",
-                cleanup_errors,
-            )
+        if not (thread_never_started or state.done_event.is_set()):
+            raise RuntimeError("Audio worker did not stop during startup cleanup")
+        state.thread = None
 
     def _discard_temporary_output(self, state: _WorkerState) -> OSError | None:
         """Discard a temporary WAV file and return any cleanup failure."""

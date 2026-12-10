@@ -582,167 +582,6 @@ def test_recorder_rejects_stop_from_callback_before_lifecycle_mutation() -> None
     assert recorder._worker.thread is None
 
 
-def test_worker_stop_finishes_cleanup_when_finalization_is_interrupted(
-    tmp_path,
-) -> None:
-    consume_calls = 0
-    interrupt = KeyboardInterrupt("finalization interrupted")
-
-    def _consume_dropped_stats() -> tuple[int, int]:
-        nonlocal consume_calls
-        consume_calls += 1
-        if consume_calls == 1:
-            raise interrupt
-        return (0, 0)
-
-    worker = _make_worker(consume_dropped_stats=_consume_dropped_stats)
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    with pytest.raises(KeyboardInterrupt, match="finalization interrupted") as exc_info:
-        worker.stop()
-
-    assert exc_info.value is interrupt
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_stop_confirms_exit_after_join_is_interrupted(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interrupt = KeyboardInterrupt("join interrupted")
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-    thread = worker.thread
-    assert thread is not None
-    real_join = thread.join
-    join_calls = 0
-
-    def _interrupt_first_join() -> None:
-        nonlocal join_calls
-        join_calls += 1
-        if join_calls == 1:
-            raise interrupt
-        real_join()
-
-    monkeypatch.setattr(thread, "join", _interrupt_first_join)
-
-    with pytest.raises(KeyboardInterrupt, match="join interrupted") as exc_info:
-        worker.stop()
-
-    assert exc_info.value is interrupt
-    assert join_calls == 1
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_stop_retries_sentinel_after_keyboard_interrupt(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interrupt = KeyboardInterrupt("queue put interrupted")
-    real_queue_type = worker_module.queue.SimpleQueue
-    put_calls = 0
-
-    class _InterruptingQueue:
-        def __init__(self) -> None:
-            self._queue = real_queue_type()
-
-        def put(self, item: object) -> None:
-            nonlocal put_calls
-            if item is None:
-                put_calls += 1
-                if put_calls == 1:
-                    raise interrupt
-            self._queue.put(item)
-
-        def get(self) -> object:
-            return self._queue.get()
-
-    monkeypatch.setattr(worker_module.queue, "SimpleQueue", _InterruptingQueue)
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    with pytest.raises(KeyboardInterrupt, match="queue put interrupted") as exc_info:
-        worker.stop()
-
-    assert exc_info.value is interrupt
-    assert put_calls == 2
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_stop_retries_temp_discard_after_keyboard_interrupt(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interrupt = KeyboardInterrupt("discard interrupted")
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-    real_discard = worker._discard_temporary_output
-    discard_calls = 0
-
-    def _interrupt_first_discard(
-        state: worker_module._WorkerState,
-    ) -> OSError | None:
-        nonlocal discard_calls
-        discard_calls += 1
-        if discard_calls == 1:
-            raise interrupt
-        return real_discard(state)
-
-    monkeypatch.setattr(worker, "_discard_temporary_output", _interrupt_first_discard)
-
-    with pytest.raises(KeyboardInterrupt, match="discard interrupted") as exc_info:
-        worker.stop(publish=False)
-
-    assert exc_info.value is interrupt
-    assert discard_calls == 2
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_stop_retains_state_until_interrupted_discard_succeeds(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first_interrupt = KeyboardInterrupt("first discard interrupted")
-    second_interrupt = KeyboardInterrupt("second discard interrupted")
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-    real_discard = worker._discard_temporary_output
-    discard_calls = 0
-
-    def _interrupt_twice(
-        state: worker_module._WorkerState,
-    ) -> OSError | None:
-        nonlocal discard_calls
-        discard_calls += 1
-        if discard_calls == 1:
-            raise first_interrupt
-        if discard_calls == 2:
-            raise second_interrupt
-        return real_discard(state)
-
-    monkeypatch.setattr(worker, "_discard_temporary_output", _interrupt_twice)
-
-    with pytest.raises(
-        KeyboardInterrupt,
-        match="first discard interrupted",
-    ) as exc_info:
-        worker.stop(publish=False)
-
-    assert exc_info.value is first_interrupt
-    assert worker.thread is not None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) != []
-
-    worker.stop(publish=False)
-
-    assert discard_calls == 3
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
 def test_worker_cleanup_rejection_cannot_publish_on_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2070,31 +1909,7 @@ def test_start_worker_failure_closes_resources_without_join(
     assert worker.output_file is None
     assert worker.wav_file is None
     assert worker.pcm_converter is None
-
-
-def test_worker_start_closes_fd_and_temp_file_on_base_exception(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    opened_fds: list[int] = []
-
-    def _interrupt_fdopen(fd: int, mode: str) -> Any:
-        del mode
-        opened_fds.append(fd)
-        raise KeyboardInterrupt("interrupted while opening output")
-
-    monkeypatch.setattr(worker_module.os, "fdopen", _interrupt_fdopen)
-    worker = _make_worker()
-    config = _make_worker_config(output_path=tmp_path / "recording.wav")
-
-    with pytest.raises(KeyboardInterrupt, match="interrupted while opening output"):
-        worker.start(config)
-
-    assert len(opened_fds) == 1
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(opened_fds[0])
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-    assert worker.thread is None
 
 
 def test_worker_start_preserves_primary_when_temp_unlink_fails(
@@ -2102,22 +1917,34 @@ def test_worker_start_preserves_primary_when_temp_unlink_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opened_fds: list[int] = []
+    real_fdopen = os.fdopen
     worker = _make_worker()
 
-    def _interrupt_fdopen(fd: int, mode: str) -> Any:
-        del mode
+    def _record_fdopen(fd: int, mode: str) -> Any:
         opened_fds.append(fd)
-        raise KeyboardInterrupt("fdopen interrupted")
+        return real_fdopen(fd, mode)
+
+    def _fail_converter(*formats: object) -> Any:
+        del formats
+        raise OSError("Failed to create AudioConverter: status -50")
 
     def _fail_unlink(path: Path) -> None:
         del path
         raise PermissionError("startup unlink denied")
 
-    monkeypatch.setattr(worker_module.os, "fdopen", _interrupt_fdopen)
+    monkeypatch.setattr(worker_module.os, "fdopen", _record_fdopen)
+    monkeypatch.setattr(worker_module, "PcmAudioConverter", _fail_converter)
     monkeypatch.setattr(worker, "_unlink_path", _fail_unlink)
 
-    with pytest.raises(KeyboardInterrupt, match="fdopen interrupted") as exc_info:
-        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
+    with pytest.raises(OSError, match="Failed to create AudioConverter") as exc_info:
+        worker.start(
+            _make_worker_config(
+                output_path=tmp_path / "recording.wav",
+                bits_per_sample=32,
+                output_bits_per_sample=16,
+                convert_float_output=True,
+            )
+        )
 
     assert len(opened_fds) == 1
     with pytest.raises(OSError, match="Bad file descriptor"):
@@ -2183,39 +2010,6 @@ def test_recorder_retries_worker_state_after_startup_temp_cleanup_fails(
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
 
 
-def test_worker_start_preserves_primary_when_raw_fd_close_fails(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    opened_fds: list[int] = []
-    real_close = os.close
-
-    def _interrupt_fdopen(fd: int, mode: str) -> Any:
-        del mode
-        opened_fds.append(fd)
-        raise KeyboardInterrupt("fdopen interrupted")
-
-    def _fail_close(fd: int) -> None:
-        del fd
-        raise PermissionError("raw close denied")
-
-    monkeypatch.setattr(worker_module.os, "fdopen", _interrupt_fdopen)
-    monkeypatch.setattr(worker_module.os, "close", _fail_close)
-    worker = _make_worker()
-
-    with pytest.raises(KeyboardInterrupt, match="fdopen interrupted") as exc_info:
-        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    assert len(opened_fds) == 1
-    assert any(
-        "Cleanup failure while starting audio worker" in note
-        and "raw close denied" in note
-        for note in exc_info.value.__notes__
-    )
-    real_close(opened_fds[0])
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
 def test_worker_start_reclaims_thread_when_start_is_interrupted(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2261,120 +2055,6 @@ def test_worker_start_reclaims_thread_when_start_is_interrupted(
     assert len(created_threads) == 1
     interrupted_thread = created_threads[0]
     assert interrupted_thread.is_alive() is False
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_start_retries_interrupted_cleanup_sentinel(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_thread_type = threading.Thread
-    real_queue_type = worker_module.queue.SimpleQueue
-    cleanup_interrupt = KeyboardInterrupt("cleanup sentinel interrupted")
-    created_threads: list[Any] = []
-    sentinel_puts = 0
-
-    class _FailingStartThread:
-        def __init__(
-            self,
-            *,
-            target: Callable[..., None],
-            args: tuple[object, ...],
-            name: str,
-            daemon: bool,
-        ) -> None:
-            self._thread = real_thread_type(
-                target=target,
-                args=args,
-                name=name,
-                daemon=daemon,
-            )
-            created_threads.append(self)
-
-        @property
-        def ident(self) -> int | None:
-            return self._thread.ident
-
-        def start(self) -> None:
-            self._thread.start()
-            raise OSError("thread start wrapper failed")
-
-        def join(self) -> None:
-            self._thread.join()
-
-        def is_alive(self) -> bool:
-            return self._thread.is_alive()
-
-    class _InterruptingQueue:
-        def __init__(self) -> None:
-            self._queue = real_queue_type()
-
-        def put(self, item: object) -> None:
-            nonlocal sentinel_puts
-            if item is None:
-                sentinel_puts += 1
-                if sentinel_puts == 1:
-                    raise cleanup_interrupt
-            self._queue.put(item)
-
-        def get(self) -> object:
-            return self._queue.get()
-
-    monkeypatch.setattr(worker_module.threading, "Thread", _FailingStartThread)
-    monkeypatch.setattr(worker_module.queue, "SimpleQueue", _InterruptingQueue)
-    worker = _make_worker()
-
-    with pytest.raises(OSError, match="thread start wrapper failed") as exc_info:
-        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    assert sentinel_puts == 2
-    assert len(created_threads) == 1
-    assert created_threads[0].is_alive() is False
-    assert any(
-        "cleanup sentinel interrupted" in note for note in exc_info.value.__notes__
-    )
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_worker_start_cleans_state_after_ownership_handoff_interrupt(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interrupt = KeyboardInterrupt("worker ownership handoff interrupted")
-    real_thread_type = threading.Thread
-    real_pop_all = worker_module.contextlib.ExitStack.pop_all
-    created_threads: list[threading.Thread] = []
-
-    def _create_thread(**kwargs: object) -> threading.Thread:
-        thread = real_thread_type(**cast(Any, kwargs))
-        created_threads.append(thread)
-        return thread
-
-    def _interrupt_after_pop_all(
-        stack: worker_module.contextlib.ExitStack,
-    ) -> worker_module.contextlib.ExitStack:
-        real_pop_all(stack)
-        raise interrupt
-
-    monkeypatch.setattr(worker_module.threading, "Thread", _create_thread)
-    monkeypatch.setattr(
-        worker_module.contextlib.ExitStack,
-        "pop_all",
-        _interrupt_after_pop_all,
-    )
-    worker = _make_worker()
-
-    with pytest.raises(
-        KeyboardInterrupt,
-        match="worker ownership handoff interrupted",
-    ) as exc_info:
-        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    assert exc_info.value is interrupt
-    assert len(created_threads) == 1
-    assert created_threads[0].is_alive() is False
     assert worker.thread is None
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
 
