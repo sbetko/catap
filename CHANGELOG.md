@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-09
+
+Bug-fix release.
+
 - Fixed `record_multitrack` with a microphone writing app tracks with the
   wrong sample rate when the microphone and the output device run at
   different rates (for example a 44.1 kHz built-in microphone and 48 kHz
