@@ -167,6 +167,20 @@ During `stop()`, any already-queued buffers are still delivered to `on_buffer`,
 and `stop()` waits for any in-progress callback to finish before returning.
 Keep callbacks quick: a callback that blocks forever will hang `stop()`.
 
+Pressing Ctrl-C while `start()`, `stop()`, or `close()` runs on the main
+thread does not cut the call short:
+
+- During `stop()` or `close()`, the recording is saved before
+  `KeyboardInterrupt` is raised.
+- During `start()`, startup is undone before `KeyboardInterrupt` is raised,
+  so nothing is left recording and no file is written.
+- Pressing Ctrl-C a second time raises `KeyboardInterrupt` immediately while
+  the call finishes in the background. The next `start()`, `stop()`, or
+  `close()` call on the main thread waits for it, as does interpreter exit.
+
+Exceptions raised by other signal handlers, such as `SystemExit` from a
+`SIGTERM` handler, are handled the same way.
+
 By default, `catap` queues up to 256 pending audio buffers before treating a
 slow writer or callback as a capture failure. Tune this with
 `max_pending_buffers=...` on session builders, `RecordingSession`, or
