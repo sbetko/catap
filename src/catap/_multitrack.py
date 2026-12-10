@@ -48,6 +48,7 @@ from catap._recording_support import (
     _validate_max_pending_buffers,
 )
 from catap._recording_worker import _AudioWorker, _WorkerConfig
+from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.tap import AudioTapNotFoundError
@@ -247,6 +248,7 @@ class MultitrackAudioRecorder:
 
         self._lifecycle_lock = threading.Lock()
         self._lifecycle_state = "idle"
+        self._shield = _LifecycleShield()
         self._is_recording = False
         self._reached_recording = False
         self._must_discard = False
@@ -1201,6 +1203,9 @@ class MultitrackAudioRecorder:
             OSError: If Core Audio cleanup fails
             RuntimeError: If not recording, or the capture must be discarded
         """
+        self._shield.run(self._stop)
+
+    def _stop(self) -> None:
         for worker in self._workers:
             if worker.is_worker_thread:
                 raise RuntimeError(
@@ -1436,8 +1441,11 @@ class MultitrackAudioRecorder:
 
     def close(self) -> None:
         """Stop if needed and release resources. Idempotent."""
+        self._shield.run(self._close)
+
+    def _close(self) -> None:
         if self._is_recording or self.needs_cleanup:
-            self.stop()
+            self._stop()
 
     def __enter__(self) -> MultitrackAudioRecorder:
         self.start()

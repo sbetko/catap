@@ -15,7 +15,7 @@ import pytest
 import catap._capture_engine as capture_module
 import catap._multitrack as multitrack_module
 import catap.recorder as recorder_module
-from _fakes import FakeCaptureEngine
+from _fakes import CtrlC, FakeCaptureEngine
 from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
 from catap._native_coreaudio import (
     NativeAudioChunk,
@@ -1180,3 +1180,24 @@ def test_native_retention_interruption_keeps_retryable_owner(
     assert recorder._native_recorder is None
     assert retained == [(capture_session, native_recorder)]
     assert native_recorder.abandon_calls == 1
+
+
+def test_stop_publishes_every_track_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    class _InterruptedStopEngine(FakeCaptureEngine):
+        def stop(self, session: capture_module._TapCaptureSession) -> None:
+            ctrl_c.send()
+            super().stop(session)
+
+    output_paths = _paths(tmp_path, 2)
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    recorder._capture_engine = _InterruptedStopEngine(_stream_format(), track_count=2)
+    recorder.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.stop()
+
+    assert all(path.exists() for path in output_paths)
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False

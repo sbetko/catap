@@ -34,6 +34,7 @@ from catap._recording_worker import (
     _AudioWorker,
     _WorkerConfig,
 )
+from catap._shield import _LifecycleShield
 from catap.audio_buffer import (
     AudioBuffer,
     AudioStreamFormat,
@@ -307,6 +308,7 @@ class AudioRecorder:
         )
         self._lifecycle_lock = threading.Lock()
         self._lifecycle_state = "idle"
+        self._shield = _LifecycleShield()
         self._stats_lock = threading.Lock()
         self._native_recorder: NativeCoreAudioRecorder | None = None
         self._native_drain_thread: threading.Thread | None = None
@@ -917,6 +919,9 @@ class AudioRecorder:
             OSError: If Core Audio cleanup fails
             RuntimeError: If not recording
         """
+        self._shield.run(self._stop)
+
+    def _stop(self) -> None:
         if self._worker.is_worker_thread:
             raise RuntimeError(
                 "Cannot call AudioRecorder.stop() from an on_buffer callback; "
