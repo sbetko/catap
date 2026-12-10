@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -356,17 +355,10 @@ class _FakeSessionBackend:
     ) -> None:
         self.tap_descriptions_set.append((tap_id, description))
 
-    def create_process_tap(
-        self,
-        description: _FakeTapDescription,
-        *,
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
+    def create_process_tap(self, description: _FakeTapDescription) -> int:
         self.created_tap_ids.append(
             description.processes[0] if description.processes else 99
         )
-        if out is not None:
-            out.value = 77
         return 77
 
     def destroy_process_tap(self, tap_id: int) -> None:
@@ -427,17 +419,10 @@ class _SequentialTapBackend(_FakeSessionBackend):
         super().__init__(**kwargs)
         self.next_tap_id = 101
 
-    def create_process_tap(
-        self,
-        description: _FakeTapDescription,
-        *,
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
+    def create_process_tap(self, description: _FakeTapDescription) -> int:
         tap_id = self.next_tap_id
         self.next_tap_id += 1
         self.created_tap_ids.append(tap_id)
-        if out is not None:
-            out.value = tap_id
         return tap_id
 
 
@@ -636,81 +621,24 @@ def test_recording_session_start_reports_tap_cleanup_failure(
     assert destroyed_tap_ids == [77, 77]
 
 
-def test_start_preserves_primary_when_tap_cleanup_is_interrupted(
+def test_close_accepts_bad_object_from_tap_destroy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    primary = OSError("recorder startup failed")
-    interrupt = KeyboardInterrupt("tap cleanup interrupted")
-    destroy_calls = 0
-
-    class _PrimaryStartFailingRecorder(_FakeRecorder):
-        def start(self) -> None:
-            self.start_calls += 1
-            raise primary
-
-    backend = _FakeSessionBackend(recorder_cls=_PrimaryStartFailingRecorder)
-
-    def _interrupt_first_destroy(tap_id: int) -> None:
-        nonlocal destroy_calls
-        destroy_calls += 1
-        if destroy_calls == 1:
-            raise interrupt
-        backend.destroyed_tap_ids.append(tap_id)
-
-    monkeypatch.setattr(backend, "destroy_process_tap", _interrupt_first_destroy)
+    error = OSError("tap no longer exists")
+    error.status = kAudioHardwareBadObjectError  # ty: ignore[missing-attribute]
+    backend = _FakeSessionBackend(destroy_error=error)
     _install_backend(monkeypatch, backend)
     session = session_module.RecordingSession(
         cast(TapDescription, _FakeTapDescription([42])),
         output_path="recording.wav",
     )
-
-    with pytest.raises(OSError, match="recorder startup failed") as exc_info:
-        session.start()
-
-    assert exc_info.value is primary
-    assert any("tap cleanup interrupted" in note for note in exc_info.value.__notes__)
-    assert session.tap_id == 77
-    assert destroy_calls == 1
+    session.start()
 
     session.close()
-    assert destroy_calls == 2
-    assert session.tap_id is None
+
     assert backend.destroyed_tap_ids == [77]
-
-
-def test_close_accepts_bad_object_after_interrupted_tap_destroy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    destroy_calls = 0
-    backend = _FakeSessionBackend()
-
-    def _ambiguous_destroy(tap_id: int) -> None:
-        nonlocal destroy_calls
-        destroy_calls += 1
-        if destroy_calls == 1:
-            raise KeyboardInterrupt("interrupted after native destroy")
-        error = OSError("tap no longer exists")
-        error.status = kAudioHardwareBadObjectError  # ty: ignore[missing-attribute]
-        raise error
-
-    monkeypatch.setattr(backend, "destroy_process_tap", _ambiguous_destroy)
-    _install_backend(monkeypatch, backend)
-    session = session_module.RecordingSession(
-        cast(TapDescription, _FakeTapDescription([42])),
-        output_path="recording.wav",
-    )
-    session._tap_id = 77
-    session._owns_tap = True
-
-    with pytest.raises(KeyboardInterrupt, match="interrupted after native destroy"):
-        session.close()
-
-    assert session.tap_id == 77
-
-    session.close()
-
-    assert destroy_calls == 2
     assert session.tap_id is None
+    assert session.needs_cleanup is False
 
 
 def test_start_failure_retains_active_recorder_and_tap_for_close(
@@ -862,60 +790,6 @@ def test_needs_cleanup_is_false_while_recording_holds_resources(
 
     session.close()
     assert session.needs_cleanup is False
-
-
-class _InterruptedCreateBackend(_FakeSessionBackend):
-    """Backend whose tap creation is interrupted after the tap exists."""
-
-    def create_process_tap(
-        self,
-        description: _FakeTapDescription,
-        *,
-        out: ctypes.c_uint32 | None = None,
-    ) -> int:
-        super().create_process_tap(description, out=out)
-        raise KeyboardInterrupt
-
-
-def test_interrupted_tap_creation_destroys_recovered_tap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend = _InterruptedCreateBackend()
-    _install_backend(monkeypatch, backend)
-    session = session_module.RecordingSession(
-        cast(TapDescription, _FakeTapDescription([42])),
-        output_path="recording.wav",
-    )
-
-    with pytest.raises(KeyboardInterrupt):
-        session.start()
-
-    assert backend.created_recorders == []
-    assert backend.destroyed_tap_ids == [77]
-    assert session.tap_id is None
-    assert session.is_recording is False
-
-
-def test_interrupted_tap_creation_retains_tap_when_destroy_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend = _InterruptedCreateBackend(destroy_error=OSError("destroy deferred"))
-    _install_backend(monkeypatch, backend)
-    session = session_module.RecordingSession(
-        cast(TapDescription, _FakeTapDescription([42])),
-        output_path="recording.wav",
-    )
-
-    with pytest.raises(KeyboardInterrupt):
-        session.start()
-
-    assert backend.destroyed_tap_ids == [77]
-    assert session.tap_id == 77
-
-    backend.destroy_error = None
-    session.close()
-    assert backend.destroyed_tap_ids == [77, 77]
-    assert session.tap_id is None
 
 
 def test_record_system_audio_tracks_excluded_processes(
@@ -1895,6 +1769,35 @@ def test_multitrack_session_start_failure_destroys_created_taps(
     assert session.needs_cleanup is False
 
 
+def test_multitrack_start_failure_destroys_taps_created_before_a_failed_tap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _SecondCreateFailsBackend(_SequentialTapBackend):
+        def create_process_tap(self, description: _FakeTapDescription) -> int:
+            if self.created_tap_ids:
+                raise OSError("tap boom")
+            return super().create_process_tap(description)
+
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _SecondCreateFailsBackend(process_lookup={"Music": music, "Zoom": zoom})
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_multitrack(
+        ["Music", "Zoom"],
+        output_dir=tmp_path,
+    )
+
+    with pytest.raises(OSError, match="tap boom"):
+        session.start()
+
+    assert backend.created_tap_ids == [101]
+    assert backend.destroyed_tap_ids == [101]
+    assert backend.created_multitrack_recorders == []
+    assert session.tap_ids == []
+    assert session.needs_cleanup is False
+
+
 def test_multitrack_stop_keeps_undestroyed_taps_for_retried_close(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1926,27 +1829,26 @@ def test_multitrack_stop_keeps_undestroyed_taps_for_retried_close(
     assert backend.destroyed_tap_ids == [101, 102, 101, 102]
 
 
-def test_multitrack_destroy_taps_publishes_progress_before_interruption(
+def test_multitrack_close_retries_only_taps_that_failed_to_destroy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class _InterruptingDestroyBackend(_SequentialTapBackend):
-        interrupt_destroy = True
+    class _SecondDestroyFailsBackend(_SequentialTapBackend):
+        tap_is_gone = False
 
         def destroy_process_tap(self, tap_id: int) -> None:
             self.destroyed_tap_ids.append(tap_id)
             if tap_id == 102:
-                if self.interrupt_destroy:
-                    raise KeyboardInterrupt
-                error = OSError("tap no longer exists")
-                error.status = (  # ty: ignore[missing-attribute]
-                    kAudioHardwareBadObjectError
-                )
+                error = OSError("destroy boom")
+                if self.tap_is_gone:
+                    error.status = (  # ty: ignore[missing-attribute]
+                        kAudioHardwareBadObjectError
+                    )
                 raise error
 
     music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
     zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
-    backend = _InterruptingDestroyBackend(process_lookup={"Music": music, "Zoom": zoom})
+    backend = _SecondDestroyFailsBackend(process_lookup={"Music": music, "Zoom": zoom})
     _install_backend(monkeypatch, backend)
     session = session_module.record_multitrack(
         ["Music", "Zoom"],
@@ -1954,13 +1856,13 @@ def test_multitrack_destroy_taps_publishes_progress_before_interruption(
     )
     session.start()
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(OSError, match="destroy boom"):
         session.close()
 
     assert session.tap_ids == [102]
     assert session.needs_cleanup is True
 
-    backend.interrupt_destroy = False
+    backend.tap_is_gone = True
     session.close()
 
     assert session.tap_ids == []
