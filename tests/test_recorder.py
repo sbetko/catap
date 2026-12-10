@@ -3148,6 +3148,63 @@ def test_frames_recorded_is_monotonic_during_concurrent_updates() -> None:
     assert observed[-1] == total_updates
 
 
+class _InterruptedStartEngine(FakeCaptureEngine):
+    """Capture engine that sends Ctrl-C while starting the device."""
+
+    def __init__(self, ctrl_c: CtrlC, presses: int = 1) -> None:
+        super().__init__()
+        self._ctrl_c = ctrl_c
+        self.presses = presses
+
+    def start(self, session: capture_module._TapCaptureSession) -> None:
+        for _ in range(self.presses):
+            self._ctrl_c.send()
+        self.presses = 0
+        super().start(session)
+
+
+def test_start_is_undone_before_raising_ctrl_c(tmp_path: Path, ctrl_c: CtrlC) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"keep-this-audio")
+    recorder = AudioRecorder(123, output_path)
+    recorder._capture_engine = _InterruptedStartEngine(ctrl_c)
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+    assert recorder._worker.thread is None
+    assert output_path.read_bytes() == b"keep-this-audio"
+    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+
+    # The next recording is saved as usual.
+    recorder.start()
+    recorder.stop()
+    with wave.open(str(output_path)) as wav_file:
+        assert wav_file.getnframes() == 0
+
+
+def test_second_ctrl_c_during_start_still_undoes_it(
+    tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder = AudioRecorder(123, output_path)
+    recorder._capture_engine = _InterruptedStartEngine(ctrl_c, presses=2)
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.start()
+
+    # The next call waits for the start and its undo, which are still running.
+    with pytest.raises(RuntimeError, match="Not recording"):
+        recorder.stop()
+    assert recorder._lifecycle_state == "idle"
+    assert not output_path.exists()
+    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+
+
 def test_stop_saves_the_recording_before_raising_ctrl_c(
     tmp_path: Path, ctrl_c: CtrlC
 ) -> None:

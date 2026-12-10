@@ -664,6 +664,13 @@ class RecordingSession:
             OSError: If the tap or recorder cannot be started
             RuntimeError: If already recording
         """
+        self._shield.run(self._start, undo=self._undo_start)
+
+    def _undo_start(self) -> None:
+        """Stop and clean up after an interrupted start(), discarding output."""
+        self._shutdown("stop", discard=True)
+
+    def _start(self) -> None:
         if self.is_recording:
             raise RuntimeError("Already recording")
         if self._tap_id is not None:
@@ -739,14 +746,17 @@ class RecordingSession:
         """
         self._shield.run(lambda: self._shutdown("close"))
 
-    def _shutdown(self, action: str) -> None:
+    def _shutdown(self, action: str, *, discard: bool = False) -> None:
         recorder = self._recorder
         errors: list[BaseException] = []
 
         if _recorder_requires_cleanup(recorder):
             assert recorder is not None
             try:
-                recorder.stop()
+                if discard:
+                    recorder._undo_start()
+                else:
+                    recorder.stop()
             except BaseException as exc:
                 errors.append(exc)
             if _recorder_requires_cleanup(recorder) and not errors:
@@ -1256,6 +1266,13 @@ class MultitrackRecordingSession:
             OSError: If the taps or recorder cannot be started
             RuntimeError: If already recording or cleanup is pending
         """
+        self._shield.run(self._start, undo=self._undo_start)
+
+    def _undo_start(self) -> None:
+        """Stop and clean up after an interrupted start(), discarding output."""
+        self._shutdown(discard=True)
+
+    def _start(self) -> None:
         if self.is_recording:
             raise RuntimeError("Already recording")
         if self._tap_ids:
@@ -1314,14 +1331,17 @@ class MultitrackRecordingSession:
         """Close the session and release any active resources. Idempotent."""
         self._shield.run(self._shutdown)
 
-    def _shutdown(self) -> None:
+    def _shutdown(self, *, discard: bool = False) -> None:
         recorder = self._recorder
         errors: list[BaseException] = []
 
         if _recorder_requires_cleanup(recorder):
             assert recorder is not None
             try:
-                recorder.stop()
+                if discard:
+                    recorder._undo_start()
+                else:
+                    recorder.stop()
             except BaseException as exc:
                 errors.append(exc)
             if _recorder_requires_cleanup(recorder) and not errors:

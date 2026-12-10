@@ -309,6 +309,7 @@ class AudioRecorder:
         self._lifecycle_lock = threading.Lock()
         self._lifecycle_state = "idle"
         self._shield = _LifecycleShield()
+        self._discard_output = False
         self._stats_lock = threading.Lock()
         self._native_recorder: NativeCoreAudioRecorder | None = None
         self._native_drain_thread: threading.Thread | None = None
@@ -694,6 +695,14 @@ class AudioRecorder:
             OSError: If recording cannot be started
             RuntimeError: If already recording
         """
+        self._shield.run(self._start, undo=self._undo_start)
+
+    def _undo_start(self) -> None:
+        """Stop a capture after an interrupted start(), discarding output."""
+        self._discard_output = True
+        self._stop()
+
+    def _start(self) -> None:
         start_succeeded = False
         start_error: BaseException | None = None
         lifecycle_claimed = False
@@ -716,6 +725,7 @@ class AudioRecorder:
             # The signal is sticky for the completed capture and resets only
             # after this start has successfully claimed the idle lifecycle.
             self._capture_failure_event.clear()
+            self._discard_output = False
             stream_format = self._capture_engine.describe_tap_stream(self.tap_id)
             self._apply_stream_format(stream_format)
 
@@ -1119,7 +1129,7 @@ class AudioRecorder:
         capture_was_started = capture_session is not None and capture_session.started
 
         cleanup_errors: list[BaseException] = []
-        publish_worker_output = True
+        publish_worker_output = not self._discard_output
         drain_quiesced = self._native_drain_thread is None
         native_handled = native_recorder is None
 
