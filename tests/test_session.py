@@ -11,6 +11,7 @@ import pytest
 
 import catap.bindings.process as process_module
 import catap.session as session_module
+from _fakes import CtrlC
 from catap.audio_buffer import AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.device import AudioDeviceStream
@@ -2023,3 +2024,55 @@ def test_derive_track_paths_deduplicates_case_insensitively(
     paths = session_module._derive_track_paths(tmp_path, ["Music", "music"])
 
     assert paths == [tmp_path / "Music.wav", tmp_path / "music-2.wav"]
+
+
+@pytest.mark.parametrize("call", ["stop", "close"])
+def test_recording_session_finishes_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC, call: str
+) -> None:
+    class _InterruptedStopRecorder(_FakeRecorder):
+        def stop(self) -> None:
+            ctrl_c.send()
+            super().stop()
+
+    backend = _FakeSessionBackend(recorder_cls=_InterruptedStopRecorder)
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        output_path="recording.wav",
+    )
+    session.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        getattr(session, call)()
+
+    assert backend.created_recorders[0].stop_calls == 1
+    assert backend.destroyed_tap_ids == [77]
+    assert session.tap_id is None
+
+
+@pytest.mark.parametrize("call", ["stop", "close"])
+def test_multitrack_session_finishes_before_raising_ctrl_c(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC, call: str
+) -> None:
+    class _InterruptedStopRecorder(_FakeMultitrackRecorder):
+        def stop(self) -> None:
+            ctrl_c.send()
+            super().stop()
+
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _SequentialTapBackend(
+        process_lookup={"Music": music, "Zoom": zoom},
+        multitrack_recorder_cls=_InterruptedStopRecorder,
+    )
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_multitrack(["Music", "Zoom"], output_dir=tmp_path)
+    session.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        getattr(session, call)()
+
+    assert backend.created_multitrack_recorders[0].stop_calls == 1
+    assert backend.destroyed_tap_ids == [101, 102]
+    assert session.tap_ids == []

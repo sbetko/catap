@@ -24,6 +24,7 @@ from catap._session_backend import (
     _RecorderLike,
     _SessionBackend,
 )
+from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.device import AudioDevice, AudioDeviceStream
@@ -267,6 +268,7 @@ class RecordingSession:
         self._owns_tap = True
         self._tap_id: int | None = None
         self._recorder: _RecorderLike | None = None
+        self._shield = _LifecycleShield()
 
     @classmethod
     def from_process(
@@ -722,6 +724,9 @@ class RecordingSession:
             RuntimeError: If not recording
             OSError: If stopping or cleanup fails
         """
+        self._shield.run(self._stop)
+
+    def _stop(self) -> None:
         if not _recorder_requires_cleanup(self._recorder) and self._tap_id is None:
             raise RuntimeError("Not recording")
         self._shutdown("stop")
@@ -732,7 +737,7 @@ class RecordingSession:
 
         This method is idempotent.
         """
-        self._shutdown("close")
+        self._shield.run(lambda: self._shutdown("close"))
 
     def _shutdown(self, action: str) -> None:
         recorder = self._recorder
@@ -1045,6 +1050,7 @@ class MultitrackRecordingSession:
 
         self._tap_ids: list[int] = []
         self._recorder: _MultitrackRecorderLike | None = None
+        self._shield = _LifecycleShield()
         self.source_processes: tuple[AudioProcess, ...] = ()
         self.input_device: AudioDevice | None = None
 
@@ -1295,6 +1301,9 @@ class MultitrackRecordingSession:
             RuntimeError: If not recording
             OSError: If stopping or cleanup fails
         """
+        self._shield.run(self._stop)
+
+    def _stop(self) -> None:
         recorder = self._recorder
         recorder_requires_cleanup = _recorder_requires_cleanup(recorder)
         if not recorder_requires_cleanup and not self._tap_ids:
@@ -1303,7 +1312,7 @@ class MultitrackRecordingSession:
 
     def close(self) -> None:
         """Close the session and release any active resources. Idempotent."""
-        self._shutdown()
+        self._shield.run(self._shutdown)
 
     def _shutdown(self) -> None:
         recorder = self._recorder

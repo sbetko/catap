@@ -8,6 +8,7 @@ import os
 import stat
 import struct
 import threading
+import time
 import wave
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -18,7 +19,7 @@ import pytest
 import catap._capture_engine as capture_module
 import catap._recording_worker as worker_module
 import catap.recorder as recorder_module
-from _fakes import FakeCaptureEngine
+from _fakes import CtrlC, FakeCaptureEngine
 from catap.audio_buffer import (
     AudioBuffer as PublicAudioBuffer,
     AudioStreamFormat,
@@ -3145,3 +3146,64 @@ def test_frames_recorded_is_monotonic_during_concurrent_updates() -> None:
 
     assert observed == sorted(observed)
     assert observed[-1] == total_updates
+
+
+def test_stop_saves_the_recording_before_raising_ctrl_c(
+    tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    output_path = tmp_path / "recording.wav"
+
+    class _InterruptedStopEngine(FakeCaptureEngine):
+        def stop(self, session: capture_module._TapCaptureSession) -> None:
+            ctrl_c.send()
+            super().stop(session)
+
+    recorder = AudioRecorder(123, output_path)
+    recorder._capture_engine = _InterruptedStopEngine()
+    recorder.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.stop()
+
+    with wave.open(str(output_path)) as wav_file:
+        assert wav_file.getnframes() == 0
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+
+
+def test_second_ctrl_c_leaves_a_stop_stuck_behind_a_callback(ctrl_c: CtrlC) -> None:
+    in_callback = threading.Event()
+    release_callback = threading.Event()
+
+    def on_buffer(buffer: PublicAudioBuffer) -> None:
+        del buffer
+        in_callback.set()
+        release_callback.wait(timeout=5)
+
+    def press_ctrl_c_twice() -> None:
+        # Wait until stop() is in progress on the helper thread so it is
+        # blocked on the callback when the two Ctrl-Cs arrive.
+        deadline = time.monotonic() + 5
+        while recorder._lifecycle_state != "stopping" and time.monotonic() < deadline:
+            time.sleep(0.001)
+        ctrl_c.send()
+        ctrl_c.send()
+
+    recorder = AudioRecorder(123, on_buffer=on_buffer)
+    recorder._capture_engine = FakeCaptureEngine()
+    recorder.start()
+    assert recorder._worker.enqueue_audio_bytes(bytes(8), 1)
+    assert in_callback.wait(timeout=1)
+    presses = threading.Thread(target=press_ctrl_c_twice)
+    presses.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.stop()
+
+    presses.join(timeout=5)
+    assert recorder._lifecycle_state == "stopping"
+    release_callback.set()
+    # The next call waits for the stop that is still running.
+    with pytest.raises(RuntimeError, match="Not recording"):
+        recorder.stop()
+    assert recorder._lifecycle_state == "idle"

@@ -32,6 +32,12 @@ All notable changes to this project will be documented in this file.
 - `find_process_by_name` now raises `AmbiguousAudioProcessError` when a
   query matches both one process's name and another's bundle ID (previously,
   the name match won).
+- Pressing Ctrl-C during `stop()` or `close()` on the main thread no longer
+  cuts the call short. The recording is saved and any taps the session
+  created are destroyed before `KeyboardInterrupt` is raised. Previously,
+  an interrupted `stop()` often lost the recording and could leave taps
+  alive until the process exited. A second Ctrl-C is raised immediately,
+  and the call finishes on a background thread.
 
 ## [0.6.3] - 2026-12-09
 
