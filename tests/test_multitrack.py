@@ -19,6 +19,7 @@ from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
 from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeAudioRingStats,
+    NativeCoreAudioError,
     NativeCoreAudioRecorderStats,
 )
 from catap.drift import DriftCompensationQuality
@@ -225,6 +226,79 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
 
     assert engine.quality is DriftCompensationQuality.MAXIMUM
     assert recorder.capture_failed is False
+
+
+@pytest.mark.parametrize(
+    ("failing_step", "error_message"),
+    [
+        ("describe_aggregate_input_streams", "stream query failed"),
+        ("stream_format", "big-endian"),
+        ("native_recorder", "allocation failed"),
+        ("attach_io_proc", "Failed to create IO proc"),
+    ],
+)
+def test_failed_start_destroys_the_aggregate_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+    error_message: str,
+) -> None:
+    class _FailingEngine(FakeCaptureEngine):
+        def __init__(self) -> None:
+            super().__init__(_stream_format(), track_count=2)
+            self.destroy_calls: list[int] = []
+
+        def destroy_aggregate_device(self, device_id: int) -> None:
+            self.destroy_calls.append(device_id)
+
+        def describe_aggregate_input_streams(
+            self,
+            device_id: int,
+        ) -> list[capture_module._TapStreamFormat]:
+            if failing_step == "describe_aggregate_input_streams":
+                raise OSError("stream query failed")
+            formats = super().describe_aggregate_input_streams(device_id)
+            if failing_step == "stream_format":
+                formats[1] = capture_module._TapStreamFormat(
+                    48_000.0,
+                    1,
+                    16,
+                    False,
+                    bytes_per_frame=2,
+                    is_big_endian=True,
+                )
+            return formats
+
+        def attach_io_proc(
+            self,
+            aggregate_device_id: int,
+            callback: object,
+            client_data: object | None = None,
+        ) -> capture_module._TapCaptureSession:
+            if failing_step == "attach_io_proc":
+                raise OSError("Failed to create IO proc: status 1")
+            return super().attach_io_proc(aggregate_device_id, callback, client_data)
+
+    def fail_native_recorder(**kwargs: object) -> None:
+        del kwargs
+        raise NativeCoreAudioError(-1, "allocation failed")
+
+    if failing_step == "native_recorder":
+        monkeypatch.setattr(
+            multitrack_module,
+            "NativeCoreAudioRecorder",
+            fail_native_recorder,
+        )
+    engine = _FailingEngine()
+    recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
+    recorder._capture_engine = engine
+
+    with pytest.raises((OSError, ValueError, RuntimeError), match=error_message):
+        recorder.start()
+
+    assert engine.destroy_calls == [55]
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
 
 
 @pytest.mark.parametrize(
