@@ -189,6 +189,19 @@ def test_odd_data_length_gets_pad_byte(tmp_path: Path) -> None:
     )
 
 
+def test_second_close_does_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "closed.wav"
+
+    with path.open("wb") as file:
+        writer = _WavWriter(file, nchannels=1, sampwidth=2, framerate=48_000)
+        writer.writeframesraw(b"\x01\x00")
+        writer.close()
+        closed_size = file.tell()
+        writer.close()
+
+        assert file.tell() == closed_size
+
+
 def test_recording_past_4_gib_is_written_as_rf64() -> None:
     # 6 h 12 m 50 s of 48 kHz stereo 16-bit audio, just past the WAV limit.
     data_size = 192_000 * (6 * 3600 + 12 * 60 + 50)

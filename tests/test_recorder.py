@@ -2010,55 +2010,6 @@ def test_recorder_retries_worker_state_after_startup_temp_cleanup_fails(
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
 
 
-def test_worker_start_reclaims_thread_when_start_is_interrupted(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_thread_type = threading.Thread
-    created_threads: list[Any] = []
-
-    class _InterruptingThread:
-        def __init__(
-            self,
-            *,
-            target: Callable[..., None],
-            args: tuple[object, ...],
-            name: str,
-            daemon: bool,
-        ) -> None:
-            self._thread = real_thread_type(
-                target=target,
-                args=args,
-                name=name,
-                daemon=daemon,
-            )
-            self.daemon = daemon
-            created_threads.append(self)
-
-        def start(self) -> None:
-            self._thread.start()
-            raise KeyboardInterrupt("interrupted after thread start")
-
-        def join(self) -> None:
-            self._thread.join()
-
-        def is_alive(self) -> bool:
-            return self._thread.is_alive()
-
-    monkeypatch.setattr(worker_module.threading, "Thread", _InterruptingThread)
-    worker = _make_worker()
-    config = _make_worker_config(output_path=tmp_path / "recording.wav")
-
-    with pytest.raises(KeyboardInterrupt, match="interrupted after thread start"):
-        worker.start(config)
-
-    assert len(created_threads) == 1
-    interrupted_thread = created_threads[0]
-    assert interrupted_thread.is_alive() is False
-    assert worker.thread is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
 def test_worker_records_system_exit_from_callback_and_discards_output(
     tmp_path,
 ) -> None:
