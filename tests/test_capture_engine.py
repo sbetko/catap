@@ -334,28 +334,22 @@ def test_open_tap_capture_destroys_aggregate_when_io_proc_creation_fails(
     assert destroyed == [55]
 
 
-def test_open_tap_capture_destroys_aggregate_recovered_after_interruption(
+def test_open_tap_capture_destroys_aggregate_when_session_allocation_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     destroyed: list[int] = []
 
-    def create_aggregate_device_then_interrupt(
-        tap_uid: str,
-        name: str,
-        *,
-        out: ctypes.c_uint32,
-        **kwargs: object,
-    ) -> int:
-        del tap_uid, name, kwargs
-        out.value = 55
-        raise KeyboardInterrupt
+    def fail_session_allocation(**kwargs: object) -> None:
+        del kwargs
+        raise MemoryError("session allocation failed")
 
     monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
     monkeypatch.setattr(
         capture_module,
         "_create_aggregate_device_for_tap",
-        create_aggregate_device_then_interrupt,
+        lambda tap_uid, name, **kwargs: 55,
     )
+    monkeypatch.setattr(capture_module, "_TapCaptureSession", fail_session_allocation)
     monkeypatch.setattr(
         capture_module,
         "_destroy_aggregate_device",
@@ -363,7 +357,7 @@ def test_open_tap_capture_destroys_aggregate_recovered_after_interruption(
     )
 
     engine = capture_module._TapCaptureEngine()
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(MemoryError, match="session allocation failed"):
         engine.open_tap_capture(123, object())
 
     assert destroyed == [55]

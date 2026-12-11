@@ -52,11 +52,8 @@ class FakeCaptureEngine(_TapCaptureEngine):
         *,
         input_device_uids: Sequence[str] = (),
         drift_compensation_quality: DriftCompensationQuality | None = None,
-        out: ctypes.c_uint32 | None = None,
     ) -> int:
         del tap_ids, input_device_uids, drift_compensation_quality
-        if out is not None:
-            out.value = 55
         return 55
 
     def destroy_aggregate_device(self, device_id: int) -> None:

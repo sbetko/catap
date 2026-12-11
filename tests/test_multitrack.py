@@ -206,9 +206,8 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
             *,
             input_device_uids: Sequence[str] = (),
             drift_compensation_quality: DriftCompensationQuality | None = None,
-            out: ctypes.c_uint32 | None = None,
         ) -> int:
-            del tap_ids, input_device_uids, out
+            del tap_ids, input_device_uids
             self.quality = drift_compensation_quality
             raise OSError("stop after observing quality")
 
