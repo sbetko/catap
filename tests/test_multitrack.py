@@ -21,7 +21,6 @@ from catap._native_coreaudio import (
     NativeAudioRingStats,
     NativeCoreAudioRecorderStats,
 )
-from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.drift import DriftCompensationQuality
 
 
@@ -52,8 +51,6 @@ def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
 
 class _UntouchedEngine:
     """Capture engine for a start() that must fail before reaching Core Audio."""
-
-    failed_capture_session = None
 
 
 def _no_drift_watch(*args: object) -> None:
@@ -1059,43 +1056,6 @@ def test_stop_retries_bare_aggregate_cleanup_without_losing_id() -> None:
     assert recorder.needs_cleanup is False
 
 
-def test_stop_accepts_bad_object_after_interrupted_aggregate_destroy() -> None:
-    class _AmbiguousAggregateEngine(FakeCaptureEngine):
-        def __init__(self) -> None:
-            super().__init__()
-            self.destroy_calls: list[int] = []
-
-        def destroy_aggregate_device(self, device_id: int) -> None:
-            self.destroy_calls.append(device_id)
-            if len(self.destroy_calls) == 1:
-                raise KeyboardInterrupt("interrupted after native destroy")
-            error = OSError("aggregate no longer exists")
-            error.status = kAudioHardwareBadObjectError  # ty: ignore[missing-attribute]
-            raise error
-
-    engine = _AmbiguousAggregateEngine()
-    recorder = MultitrackAudioRecorder(
-        [11],
-        [None],
-        on_track_buffer=lambda track_index, buffer: None,
-    )
-    recorder._capture_engine = engine
-    recorder._aggregate_device_id = 55
-    recorder._lifecycle_state = "cleanup_failed"
-
-    with pytest.raises(KeyboardInterrupt, match="interrupted after native destroy"):
-        recorder.stop()
-
-    assert recorder._aggregate_device_id == 55
-    assert recorder.needs_cleanup
-
-    recorder.stop()
-
-    assert engine.destroy_calls == [55, 55]
-    assert recorder._aggregate_device_id is None
-    assert recorder.needs_cleanup is False
-
-
 def test_stop_retries_drift_watch_close() -> None:
     class _RetryingWatch:
         def __init__(self) -> None:
@@ -1128,7 +1088,7 @@ def test_stop_retries_drift_watch_close() -> None:
     assert recorder.needs_cleanup is False
 
 
-def test_native_retention_interruption_keeps_retryable_owner(
+def test_native_recorder_is_retained_when_io_proc_is_not_destroyed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _FakeNativeRecorder:
@@ -1140,11 +1100,6 @@ def test_native_retention_interruption_keeps_retryable_owner(
 
         def close(self) -> None:
             raise AssertionError("unsafe native recorder must not be freed")
-
-    class _InterruptingList(list[object]):
-        def append(self, value: object) -> None:
-            del value
-            raise KeyboardInterrupt("retention interrupted")
 
     capture_session = capture_module._TapCaptureSession(
         55,
@@ -1158,24 +1113,13 @@ def test_native_retention_interruption_keeps_retryable_owner(
     )
     recorder._capture_session = capture_session
     recorder._native_recorder = cast(Any, native_recorder)
-    monkeypatch.setattr(
-        multitrack_module,
-        "_ABANDONED_NATIVE_CAPTURES",
-        _InterruptingList(),
-    )
+    retained: list[object] = []
+    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", retained)
 
     errors = recorder._release_native_recorder(drain_quiesced=True)
 
-    assert len(errors) == 2
-    assert recorder._native_recorder is native_recorder
-    assert native_recorder.abandon_calls == 0
-
-    retained: list[object] = []
-    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", retained)
-    retry_errors = recorder._release_native_recorder(drain_quiesced=True)
-
-    assert len(retry_errors) == 1
-    assert "Retained native recorder state" in str(retry_errors[0])
+    assert len(errors) == 1
+    assert "Retained native recorder state" in str(errors[0])
     assert recorder._native_recorder is None
     assert retained == [(capture_session, native_recorder)]
     assert native_recorder.abandon_calls == 1

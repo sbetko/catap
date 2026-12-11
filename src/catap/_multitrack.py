@@ -57,7 +57,6 @@ from catap._recording_support import (
 from catap._recording_worker import _AudioWorker, _WorkerConfig
 from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
-from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.bindings.tap_description import _as_sequence
 from catap.drift import (
@@ -146,13 +145,12 @@ def _anchor_output_paths(paths: Sequence[Path | None]) -> list[Path | None]:
 
 
 class MultitrackAudioRecorder:
-    """Record several Core Audio taps (plus one optional input device) as
+    """Record several Core Audio taps (plus an optional input device) as
     sample-synchronized tracks.
 
-    Compared to ``AudioRecorder`` this class trades some of the deep
-    interruption-retry hardening for a straightforward list-based
-    lifecycle; cleanup is still ordered, native memory is still retained
-    when Core Audio may reference it, and any track's failure discards
+    This recorder reads all tracks through a single private aggregate device
+    so they share a clock. It can write a WAV file per track, pass buffers to
+    an ``on_track_buffer`` callback, or both. A failure on any track discards
     every track's output rather than publishing a desynchronized session.
     """
 
@@ -624,9 +622,9 @@ class MultitrackAudioRecorder:
                     chunk.input_sample_time,
                 )
         except BaseException:
-            # The attempted queue operation has ambiguous completion, so keep
-            # its reservation. Slots for workers not yet attempted are known
-            # to be unused and can be returned safely.
+            # Return the reserved slots for workers not yet reached. Earlier
+            # workers already queued their chunks, and the worker that raised
+            # has been stopped, so it has no slot to return.
             for reserved_worker in self._workers[attempted_count:]:
                 reserved_worker.cancel_reserved_audio_slot()
             self._mark_capture_invalid()
@@ -698,10 +696,7 @@ class MultitrackAudioRecorder:
 
         thread = self._drain_thread
         if thread is not None and thread.is_alive():
-            try:
-                thread.join(timeout=30.0)
-            except BaseException as exc:
-                errors.append(exc)
+            thread.join(timeout=30.0)
             if thread.is_alive():
                 errors.append(RuntimeError("Native recorder drain did not stop"))
                 return errors
@@ -731,44 +726,26 @@ class MultitrackAudioRecorder:
         capture_session = self._capture_session
         io_proc_destroyed = capture_session is None or capture_session.io_proc_destroyed
         safe_to_close = io_proc_destroyed and drain_quiesced
-        errors: list[BaseException] = []
-        handled = False
-        for _ in range(2):
-            try:
-                if safe_to_close:
-                    native_recorder.close()
-                else:
-                    if capture_session is not None:
-                        # Publish a process-lifetime Python owner before
-                        # clearing the ctypes handle. Identity de-duplication
-                        # keeps an interrupted retry from adding the same pair
-                        # twice.
-                        with _ABANDONED_NATIVE_CAPTURES_LOCK:
-                            abandoned = _ABANDONED_NATIVE_CAPTURES
-                            if not any(
-                                existing_session is capture_session
-                                and existing_recorder is native_recorder
-                                for existing_session, existing_recorder in abandoned
-                            ):
-                                abandoned.append((capture_session, native_recorder))
-                    native_recorder.abandon()
-            except BaseException as exc:
-                errors.append(exc)
-            else:
-                handled = True
-                break
-
-        if handled:
-            self._native_recorder = None
-            if not safe_to_close:
-                errors.append(
-                    RuntimeError(
-                        "Retained native recorder state because cleanup did "
-                        "not confirm both IOProc destruction and drain "
-                        "quiescence."
+        if safe_to_close:
+            native_recorder.close()
+        else:
+            if capture_session is not None:
+                # Keep a process-lifetime reference before clearing the
+                # ctypes handle.
+                with _ABANDONED_NATIVE_CAPTURES_LOCK:
+                    _ABANDONED_NATIVE_CAPTURES.append(
+                        (capture_session, native_recorder)
                     )
-                )
-        return errors
+            native_recorder.abandon()
+        self._native_recorder = None
+        if safe_to_close:
+            return []
+        return [
+            RuntimeError(
+                "Retained native recorder state because cleanup did not confirm "
+                "both IOProc destruction and drain quiescence."
+            )
+        ]
 
     def start(self) -> None:
         """Start the multi-track capture.
@@ -885,12 +862,6 @@ class MultitrackAudioRecorder:
                 raise
             with self._lifecycle_lock:
                 self._is_recording = False
-            # Recover a session lost to an interruption between attach_io_proc
-            # returning and the assignment above.
-            failed_session = self._capture_engine.failed_capture_session
-            if self._capture_session is None and failed_session is not None:
-                self._capture_session = failed_session
-                self._session_owns_aggregate = True
             for step in reversed(cleanup):
                 try:
                     step()
@@ -932,11 +903,7 @@ class MultitrackAudioRecorder:
             return
         aggregate_id = self._aggregate_device_id
         if aggregate_id is not None:
-            try:
-                self._capture_engine.destroy_aggregate_device(aggregate_id)
-            except OSError as exc:
-                if getattr(exc, "status", None) != kAudioHardwareBadObjectError:
-                    raise
+            self._capture_engine.destroy_aggregate_device(aggregate_id)
             self._aggregate_device_id = None
 
     def _cleanup_workers_step(self) -> None:
@@ -1021,12 +988,7 @@ class MultitrackAudioRecorder:
                 suffix=".catap-backup",
             )
             entry.backup_path = Path(backup_name)
-            try:
-                os.close(file_descriptor)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(file_descriptor)
-                raise
+            os.close(file_descriptor)
             shutil.copy2(entry.final_path, entry.backup_path)
             entry.backup_ready = True
 
