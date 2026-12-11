@@ -13,7 +13,6 @@ streams first (when present), then taps in creation order.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import math
 import os
 import shutil
@@ -767,7 +766,6 @@ class MultitrackAudioRecorder:
 
     def _start(self) -> None:
         cleanup: list[Callable[[], None]] = []
-        aggregate_box = ctypes.c_uint32(0)
         lifecycle_claimed = False
         start_succeeded = False
         try:
@@ -813,7 +811,6 @@ class MultitrackAudioRecorder:
                 self.tap_ids,
                 input_device_uids=input_device_uids,
                 drift_compensation_quality=self.drift_compensation_quality,
-                out=aggregate_box,
             )
             self._aggregate_device_id = aggregate_id
             self._session_owns_aggregate = False
@@ -871,8 +868,6 @@ class MultitrackAudioRecorder:
                         "Cleanup failure during multitrack startup",
                         cleanup_exc,
                     )
-            if self._aggregate_device_id is None and aggregate_box.value:
-                self._aggregate_device_id = aggregate_box.value
             close_errors = self._close_capture_session()
             for cleanup_exc in close_errors:
                 _add_secondary_failure(
