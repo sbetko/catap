@@ -672,51 +672,6 @@ def test_failed_capture_remains_unpublishable_across_cleanup_retry(
     assert recorder.needs_cleanup is False
 
 
-def test_worker_failure_stays_sticky_if_error_collection_is_interrupted(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output_paths = _paths(tmp_path, 2)
-
-    def on_track_buffer(track_index: int, buffer: object) -> None:
-        del buffer
-        if track_index == 0:
-            raise RuntimeError("callback failed")
-
-    recorder = MultitrackAudioRecorder(
-        [11, 12],
-        output_paths,
-        on_track_buffer=on_track_buffer,
-    )
-    _start_test_workers(recorder)
-    for worker in recorder._workers:
-        assert worker.enqueue_audio_bytes(b"\x01\x00", 1)
-
-    first_worker = recorder._workers[0]
-    real_drain = first_worker.drain_and_collect
-
-    def interrupt_after_consuming_errors() -> list[BaseException]:
-        real_drain()
-        raise KeyboardInterrupt("after worker errors were consumed")
-
-    monkeypatch.setattr(
-        first_worker,
-        "drain_and_collect",
-        interrupt_after_consuming_errors,
-    )
-    with pytest.raises(KeyboardInterrupt, match="errors were consumed"):
-        recorder.stop()
-
-    assert first_worker.capture_is_invalid
-    assert recorder.needs_cleanup
-
-    monkeypatch.setattr(first_worker, "drain_and_collect", real_drain)
-    recorder.stop()
-
-    assert not any(path.exists() for path in output_paths)
-    assert recorder.needs_cleanup is False
-
-
 def test_publication_failure_restores_every_preexisting_destination(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

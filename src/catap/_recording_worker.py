@@ -67,7 +67,6 @@ class _WorkerState:
     final_output_path: Path | None = None
     temporary_output_path: Path | None = None
     failures: list[_WorkerFailure] = field(default_factory=list)
-    done_event: threading.Event = field(default_factory=threading.Event)
     # Keep the two sink failures independent so one broken sink does not
     # silence the other for the rest of the capture.
     callback_failed: bool = False
@@ -208,7 +207,6 @@ class _AudioWorker:
             state.thread.join()
 
         if state.failures:
-            self._mark_capture_invalid(state)
             publish_output = False
         worker_errors: list[BaseException] = list(state.failures)
         dropped_buffers, dropped_frames = self._consume_dropped_stats()
@@ -281,11 +279,6 @@ class _AudioWorker:
             state.thread.join()
             state.thread = None
 
-        if state.failures:
-            # Latch before clearing the detailed errors. If the owning thread
-            # is interrupted immediately afterward, a retry can still refuse
-            # publication even though these one-shot diagnostics were consumed.
-            self._mark_capture_invalid(state)
         errors.extend(state.failures)
         state.failures = []
 
@@ -468,10 +461,7 @@ class _AudioWorker:
             num_frames=num_frames,
             input_sample_time=input_sample_time,
         )
-        # A BaseException after ``put`` commits is indistinguishable from one
-        # raised before it. Do not release here: an early failure can leak one
-        # reservation until teardown, while releasing after a committed put
-        # would let the worker over-release its bounded semaphore later.
+        # The worker loop releases the slot after processing this item.
         state.work_queue.put(item)
 
     def record_dropped_audio_buffer(self, num_frames: int) -> None:
@@ -583,7 +573,7 @@ class _AudioWorker:
                 state.thread = thread
                 stack.callback(
                     self._run_startup_cleanup,
-                    lambda: self._stop_thread_during_startup_unwind(state),
+                    lambda: self._forget_unstarted_thread(state),
                     cleanup_failures,
                 )
                 self._state = state
@@ -621,21 +611,11 @@ class _AudioWorker:
             cleanup_failures.append(exc)
 
     @staticmethod
-    def _stop_thread_during_startup_unwind(state: _WorkerState) -> None:
-        """Stop a thread that may have started before startup was interrupted."""
-        thread = state.thread
-        if thread is None:
-            return
+    def _forget_unstarted_thread(state: _WorkerState) -> None:
+        """Clear the thread reference after ``Thread.start()`` fails.
 
-        if thread.is_alive():
-            state.work_queue.put(None)
-            thread.join()
-
-        thread_never_started = (
-            not thread.is_alive() and getattr(thread, "ident", None) is None
-        )
-        if not (thread_never_started or state.done_event.is_set()):
-            raise RuntimeError("Audio worker did not stop during startup cleanup")
+        An unstarted thread cannot be joined by ``stop()``.
+        """
         state.thread = None
 
     def _discard_temporary_output(self, state: _WorkerState) -> OSError | None:
@@ -726,10 +706,7 @@ class _AudioWorker:
             )
             self._mark_capture_invalid(state)
         finally:
-            try:
-                self._close_resources(state)
-            finally:
-                state.done_event.set()
+            self._close_resources(state)
 
     def _close_resources(self, state: _WorkerState) -> None:
         """Close worker-owned resources and retain any failures."""
