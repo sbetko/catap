@@ -113,7 +113,6 @@ def _create_aggregate_device(
     *,
     input_device_uids: Sequence[str] = (),
     drift_compensation_quality: DriftCompensationQuality | None = None,
-    out: ctypes.c_uint32 | None = None,
 ) -> int:
     """Create a private aggregate device over taps and optional input devices.
 
@@ -121,10 +120,6 @@ def _create_aggregate_device(
     stream order, which is also the IOProc's buffer order. When an input
     device is present it becomes the aggregate's master clock and each tap
     is drift-compensated against it.
-
-    Core Audio writes the new device's ID into ``out`` when provided, so a
-    caller interrupted between creation and storing the returned ID can still
-    recover and destroy the device.
     """
     quality = _validate_drift_compensation_quality(drift_compensation_quality)
     agg_uid = f"io.github.catap.aggregate.{uuid.uuid4()}"
@@ -160,11 +155,9 @@ def _create_aggregate_device(
     description = NSDictionary.dictionaryWithDictionary_(description_entries)
 
     cf_dict_ptr = description.__c_void_p__()
-    device_id = ctypes.c_uint32(0) if out is None else out
-    device_id.value = 0
+    device_id = ctypes.c_uint32(0)
     status = _AudioHardwareCreateAggregateDevice(cf_dict_ptr, ctypes.byref(device_id))
     if status != 0:
-        device_id.value = 0
         raise OSError(f"Failed to create aggregate device: status {status}")
 
     return device_id.value
@@ -175,23 +168,19 @@ def _create_aggregate_device_for_tap(
     name: str,
     *,
     drift_compensation_quality: DriftCompensationQuality | None = None,
-    out: ctypes.c_uint32 | None = None,
 ) -> int:
     """Create an aggregate device that includes the specified tap."""
     return _create_aggregate_device(
         [tap_uid],
         name,
         drift_compensation_quality=drift_compensation_quality,
-        out=out,
     )
 
 
 def _destroy_aggregate_device(device_id: int) -> None:
     """Destroy an aggregate device."""
     status = _AudioHardwareDestroyAggregateDevice(device_id)
-    # A previous call may have completed in Core Audio before an asynchronous
-    # Python exception recorded that progress.  In teardown, "already gone"
-    # is the desired end state and makes the retry unambiguous.
+    # Treat an already-destroyed aggregate as success.
     if status == kAudioHardwareBadObjectError:
         return
     if status != 0:
@@ -204,9 +193,7 @@ def _destroy_aggregate_device(device_id: int) -> None:
 def _destroy_io_proc(device_id: int, io_proc_id: ctypes.c_void_p) -> None:
     """Destroy a Core Audio IO proc."""
     status = _AudioDeviceDestroyIOProcID(device_id, io_proc_id)
-    # The IOProc (or its aggregate device) may already be gone after an
-    # interrupted teardown call. Treat that terminal state as success so the
-    # owning session can publish cleanup progress and converge on retry.
+    # Treat an already-destroyed IOProc (or aggregate) as success.
     if status == kAudioHardwareBadObjectError:
         return
     if status != 0:
@@ -305,7 +292,6 @@ class _TapCaptureEngine:
         *,
         input_device_uids: Sequence[str] = (),
         drift_compensation_quality: DriftCompensationQuality | None = None,
-        out: ctypes.c_uint32 | None = None,
     ) -> int:
         """Create the private aggregate device for a multi-track capture."""
         tap_uids = [self.resolve_tap_uid(tap_id) for tap_id in tap_ids]
@@ -314,7 +300,6 @@ class _TapCaptureEngine:
             "catap Multitrack Recording Device",
             input_device_uids=input_device_uids,
             drift_compensation_quality=drift_compensation_quality,
-            out=out,
         )
 
     def destroy_aggregate_device(self, device_id: int) -> None:
@@ -414,7 +399,6 @@ class _TapCaptureEngine:
 
         cleanup_errors: list[BaseException] = []
         aggregate_device_id: int | None = None
-        aggregate_device_box = ctypes.c_uint32(0)
         session: _TapCaptureSession | None = None
 
         try:
@@ -422,7 +406,6 @@ class _TapCaptureEngine:
                 tap_uid,
                 "catap Recording Device",
                 drift_compensation_quality=drift_compensation_quality,
-                out=aggregate_device_box,
             )
             # Allocate every Python owner before handing Core Audio the client-data
             # pointer. After successful registration, returning this already-built
@@ -448,10 +431,6 @@ class _TapCaptureEngine:
 
             return session
         except BaseException as exc:
-            if aggregate_device_id is None and aggregate_device_box.value:
-                # The device exists but its ID was lost to an interruption
-                # before it could be stored; recover it for cleanup below.
-                aggregate_device_id = aggregate_device_box.value
             if session is not None:
                 if session.io_proc_id.value is None:
                     session.io_proc_destroyed = True
