@@ -1,0 +1,800 @@
+"""What a user of AudioRecorder can observe.
+
+These tests call only AudioRecorder's public API. Core Audio is replaced at
+two points, both in the ``simulate`` fixture: the capture engine, and the
+property watch that reports tap changes. Audio enters the recorder the way it
+does in production, through the IOProc the recorder hands to the engine.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import inspect
+import re
+import struct
+import time
+import wave
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import catap._capture_support as capture_support_module
+from _coreaudio_structs import (
+    AudioBuffer as CoreAudioBuffer,
+    AudioTimeStamp,
+    kAudioTimeStampSampleTimeValid,
+)
+from _fakes import FakeCaptureEngine
+from catap import (
+    AudioBuffer,
+    AudioRecorder,
+    AudioStreamFormat,
+    AudioTapNotFoundError,
+    DriftCompensationQuality,
+    UnsupportedTapFormatError,
+)
+from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
+from catap.events import AudioPropertyEvent
+
+_TAP_ID = 123
+
+# The signature Core Audio gives an AudioDeviceIOProc.
+_IOProc = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+)
+
+
+class _AudioBufferList(ctypes.Structure):
+    _fields_ = [
+        ("mNumberBuffers", ctypes.c_uint32),
+        ("mBuffers", CoreAudioBuffer * 1),
+    ]
+
+
+class _PropertyWatch:
+    """Stands in for AudioPropertyWatch and registers nothing with Core Audio."""
+
+    def __init__(
+        self,
+        tap: _SimulatedTap,
+        object_id: int,
+        selectors: Sequence[int],
+        callback: Callable[[AudioPropertyEvent], None],
+    ) -> None:
+        if tap.watch_error is not None:
+            raise tap.watch_error
+        self.object_id = object_id
+        self.selectors = tuple(selectors)
+        self.callback = callback
+        self._tap = tap
+        tap.watches.append(self)
+
+    def close(self) -> None:
+        if self._tap.watch_close_errors:
+            raise self._tap.watch_close_errors.pop(0)
+        self._tap.watches.remove(self)
+
+
+class _SimulatedTap(FakeCaptureEngine):
+    """Capture engine that plays the tap, its device and Core Audio's callbacks.
+
+    ``before`` maps a step (``"describe"``, ``"open"``, ``"start"``,
+    ``"stop"`` or ``"close"``) to a function the engine calls before it does
+    that step. A test uses it to fail the step, hold it, or act in the middle
+    of start() or stop().
+    """
+
+    def __init__(self, stream_format: _TapStreamFormat | None = None) -> None:
+        super().__init__(stream_format)
+        self.before: dict[str, Callable[[], object]] = {}
+        self.sessions: list[_TapCaptureSession] = []
+        self.opened: list[tuple[int, DriftCompensationQuality | None]] = []
+        self.watches: list[_PropertyWatch] = []
+        self.watch_error: BaseException | None = None
+        self.watch_close_errors: list[BaseException] = []
+        self._io_proc: Callable[..., int] | None = None
+        self._client_data: ctypes.c_void_p | None = None
+
+    def _before(self, step: str) -> None:
+        hook = self.before.get(step)
+        if hook is not None:
+            hook()
+
+    def describe_tap_stream(self, tap_id: int) -> _TapStreamFormat:
+        self._before("describe")
+        return super().describe_tap_stream(tap_id)
+
+    def open_tap_capture(
+        self,
+        tap_id: int,
+        callback: object,
+        client_data: object | None = None,
+        *,
+        drift_compensation_quality: DriftCompensationQuality | None = None,
+    ) -> _TapCaptureSession:
+        self.opened.append((tap_id, drift_compensation_quality))
+        return super().open_tap_capture(
+            tap_id,
+            callback,
+            client_data,
+            drift_compensation_quality=drift_compensation_quality,
+        )
+
+    def attach_io_proc(
+        self,
+        aggregate_device_id: int,
+        callback: object,
+        client_data: object | None = None,
+    ) -> _TapCaptureSession:
+        self._before("open")
+        assert isinstance(callback, ctypes.c_void_p)
+        assert isinstance(client_data, ctypes.c_void_p)
+        assert callback.value is not None
+        self._io_proc = _IOProc(callback.value)
+        self._client_data = client_data
+        session = super().attach_io_proc(aggregate_device_id, callback, client_data)
+        self.sessions.append(session)
+        return session
+
+    def start(self, session: _TapCaptureSession) -> None:
+        self._before("start")
+        super().start(session)
+
+    def stop(self, session: _TapCaptureSession) -> None:
+        self._before("stop")
+        super().stop(session)
+
+    def close(self, session: _TapCaptureSession) -> None:
+        self._before("close")
+        super().close(session)
+
+    @property
+    def running(self) -> bool:
+        """True while the device is started and calling the IOProc."""
+        return bool(self.sessions) and self.sessions[-1].started
+
+    @property
+    def released(self) -> bool:
+        """True when every device and IOProc this engine opened is gone."""
+        return all(
+            not session.started
+            and session.io_proc_destroyed
+            and session.aggregate_device_destroyed
+            for session in self.sessions
+        )
+
+    def deliver(
+        self,
+        data: bytes,
+        *,
+        sample_time: float | None = None,
+        channels: int | None = None,
+    ) -> None:
+        """Call the recorder's IOProc with one input buffer, as the device does."""
+        # The recorder frees the IOProc's client data once the device has
+        # stopped, so a call after that would read freed memory.
+        assert self.running, "the device calls the IOProc only while it runs"
+        assert self._io_proc is not None
+        storage = ctypes.create_string_buffer(data, len(data))
+        buffer_list = _AudioBufferList()
+        buffer_list.mNumberBuffers = 1
+        buffer_list.mBuffers[0].mNumberChannels = (
+            self.stream_format.num_channels if channels is None else channels
+        )
+        buffer_list.mBuffers[0].mDataByteSize = len(data)
+        buffer_list.mBuffers[0].mData = ctypes.cast(storage, ctypes.c_void_p)
+        timestamp = AudioTimeStamp()
+        if sample_time is not None:
+            timestamp.mSampleTime = sample_time
+            timestamp.mFlags = kAudioTimeStampSampleTimeValid
+        status = self._io_proc(
+            self.sessions[-1].aggregate_device_id,
+            None,
+            ctypes.addressof(buffer_list),
+            ctypes.addressof(timestamp),
+            None,
+            None,
+            self._client_data,
+        )
+        assert status == 0
+
+    def notify(self, selector: int) -> None:
+        """Deliver the property-change notification the recorder listens for."""
+        listening = [watch for watch in self.watches if selector in watch.selectors]
+        assert listening, "the recorder is not watching this property"
+        for watch in listening:
+            watch.callback(
+                AudioPropertyEvent(object_id=watch.object_id, selector=selector)
+            )
+
+
+class _Simulator:
+    """Builds recorders that capture from a simulated tap, one at a time."""
+
+    def __init__(self) -> None:
+        self.created: list[tuple[AudioRecorder, _SimulatedTap]] = []
+
+    def __call__(
+        self,
+        output_path: str | Path | None = None,
+        on_buffer: Callable[[AudioBuffer], None] | None = None,
+        *,
+        stream_format: _TapStreamFormat | None = None,
+        **options: Any,
+    ) -> tuple[AudioRecorder, _SimulatedTap]:
+        recorder = AudioRecorder(_TAP_ID, output_path, on_buffer, **options)
+        tap = _SimulatedTap(stream_format)
+        recorder._capture_engine = tap
+        self.created.append((recorder, tap))
+        return recorder, tap
+
+    def watch(
+        self,
+        object_id: int,
+        selectors: Sequence[int],
+        callback: Callable[[AudioPropertyEvent], None],
+    ) -> _PropertyWatch:
+        return _PropertyWatch(self.created[-1][1], object_id, selectors, callback)
+
+
+@pytest.fixture
+def simulate(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Simulator]:
+    """Return a function that builds a recorder on a simulated tap.
+
+    This fixture and ``_Simulator`` are the only code in this file that
+    reaches into catap: they set the recorder's ``_capture_engine`` and
+    replace ``AudioPropertyWatch`` where ``catap._capture_support`` looks it
+    up.
+    """
+    simulator = _Simulator()
+    monkeypatch.setattr(capture_support_module, "AudioPropertyWatch", simulator.watch)
+
+    yield simulator
+
+    # Stop whatever a failed test left running so its threads don't outlive it.
+    for recorder, tap in simulator.created:
+        tap.before.clear()
+        tap.watch_close_errors.clear()
+        if recorder.is_recording or recorder.needs_cleanup:
+            with contextlib.suppress(BaseException):
+                recorder.stop()
+
+
+_FLOAT32_STEREO = _TapStreamFormat(
+    48_000.0,
+    2,
+    32,
+    True,
+    bytes_per_frame=8,
+    is_signed_integer=False,
+)
+_AAC = int.from_bytes(b"aac ", "big")
+
+
+def _integer_pcm(
+    bits_per_sample: int,
+    *,
+    sample_rate: float = 44_100.0,
+    channels: int = 1,
+) -> _TapStreamFormat:
+    return _TapStreamFormat(
+        sample_rate,
+        channels,
+        bits_per_sample,
+        False,
+        bytes_per_frame=channels * bits_per_sample // 8,
+    )
+
+
+def _floats(*samples: float) -> bytes:
+    return struct.pack(f"<{len(samples)}f", *samples)
+
+
+def _silence(frames: int) -> bytes:
+    """Return ``frames`` frames of silence in the default float32 stereo layout."""
+    return bytes(8 * frames)
+
+
+def _ignore(buffer: AudioBuffer) -> None:
+    del buffer
+
+
+def _raise(error: BaseException) -> Callable[[], None]:
+    """Return a ``before`` hook that fails its step with ``error``."""
+
+    def hook() -> None:
+        raise error
+
+    return hook
+
+
+def _exactly(message: str) -> str:
+    """Return a ``match`` pattern for an error that says exactly ``message``."""
+    # pytest matches against the message with any notes on the lines after it.
+    return rf"^{re.escape(message)}(\n|$)"
+
+
+def _names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.iterdir())
+
+
+def _saved_frames(path: Path) -> int:
+    with wave.open(str(path), "rb") as wav_file:
+        return wav_file.getnframes()
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition was not met in time"
+        time.sleep(0.001)
+
+
+def test_constructor_parameters() -> None:
+    parameters = inspect.signature(AudioRecorder).parameters.values()
+
+    assert [(p.name, p.kind, p.default) for p in parameters] == [
+        ("tap_id", inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.empty),
+        ("output_path", inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+        ("on_buffer", inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+        ("max_pending_buffers", inspect.Parameter.KEYWORD_ONLY, 256),
+        ("drift_compensation_quality", inspect.Parameter.KEYWORD_ONLY, None),
+    ]
+
+
+def test_public_names() -> None:
+    recorder = AudioRecorder(_TAP_ID, on_buffer=_ignore)
+
+    assert [name for name in dir(recorder) if not name.startswith("_")] == [
+        "capture_failed",
+        "captured_only_silence",
+        "drift_compensation_quality",
+        "duration_seconds",
+        "frames_recorded",
+        "is_recording",
+        "max_pending_buffers",
+        "needs_cleanup",
+        "output_path",
+        "start",
+        "stop",
+        "stream_format",
+        "tap_id",
+        "wait_for_capture_failure",
+    ]
+    # Unlike MultitrackAudioRecorder, it has no close() and is not a context
+    # manager.
+    assert not hasattr(recorder, "__enter__")
+
+
+@pytest.mark.parametrize("output_path", [None, ""])
+def test_constructor_requires_output_path_or_on_buffer(output_path: str | None) -> None:
+    with pytest.raises(
+        ValueError,
+        match=_exactly(
+            "output_path must be provided unless on_buffer is set for streaming mode"
+        ),
+    ):
+        AudioRecorder(_TAP_ID, output_path)
+
+
+def test_output_path_is_kept_as_a_path() -> None:
+    from_string = AudioRecorder(_TAP_ID, "recording.wav").output_path
+    assert isinstance(from_string, Path)
+    assert from_string == Path("recording.wav")
+    assert AudioRecorder(_TAP_ID, Path("/music/take.wav")).output_path == Path(
+        "/music/take.wav"
+    )
+    assert AudioRecorder(_TAP_ID, None, _ignore).output_path is None
+    assert AudioRecorder(_TAP_ID, "", _ignore).output_path is None
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_constructor_rejects_max_pending_buffers_below_one(value: int) -> None:
+    with pytest.raises(
+        ValueError, match=_exactly("max_pending_buffers must be greater than 0")
+    ):
+        AudioRecorder(_TAP_ID, "recording.wav", max_pending_buffers=value)
+
+
+@pytest.mark.parametrize("value", [True, 1.5, "8", None])
+def test_constructor_rejects_non_integer_max_pending_buffers(value: Any) -> None:
+    with pytest.raises(
+        TypeError, match=_exactly("max_pending_buffers must be an integer")
+    ):
+        AudioRecorder(_TAP_ID, "recording.wav", max_pending_buffers=value)
+
+
+@pytest.mark.parametrize("value", [int(DriftCompensationQuality.MEDIUM), "medium"])
+def test_constructor_rejects_drift_compensation_quality_that_is_not_the_enum(
+    value: Any,
+) -> None:
+    with pytest.raises(
+        TypeError,
+        match=_exactly(
+            "drift_compensation_quality must be a DriftCompensationQuality "
+            "value or None"
+        ),
+    ):
+        AudioRecorder(_TAP_ID, "recording.wav", drift_compensation_quality=value)
+
+
+def test_constructor_arguments_are_readable_afterwards() -> None:
+    recorder = AudioRecorder(
+        _TAP_ID,
+        "recording.wav",
+        max_pending_buffers=8,
+        drift_compensation_quality=DriftCompensationQuality.HIGH,
+    )
+
+    assert recorder.tap_id == _TAP_ID
+    assert recorder.max_pending_buffers == 8
+    assert recorder.drift_compensation_quality is DriftCompensationQuality.HIGH
+
+
+def test_new_recorder_is_idle() -> None:
+    recorder = AudioRecorder(_TAP_ID, "recording.wav")
+
+    assert recorder.max_pending_buffers == 256
+    assert recorder.drift_compensation_quality is None
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert recorder.capture_failed is False
+    assert recorder.wait_for_capture_failure(timeout=0) is False
+    assert recorder.captured_only_silence is True
+    assert recorder.frames_recorded == 0
+    assert recorder.duration_seconds == 0.0
+    assert recorder.stream_format is None
+
+
+def test_constructing_a_recorder_writes_nothing(tmp_path: Path) -> None:
+    AudioRecorder(_TAP_ID, tmp_path / "missing" / "recording.wav")
+
+    assert _names(tmp_path) == []
+
+
+def test_start_and_stop_change_is_recording(simulate: _Simulator) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+
+    recorder.start()
+
+    assert recorder.is_recording is True
+    assert recorder.needs_cleanup is False
+    assert tap.running
+
+    recorder.stop()
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert tap.watches == []
+
+
+@pytest.mark.parametrize(
+    ("tap_format", "expected"),
+    [
+        (
+            _FLOAT32_STEREO,
+            AudioStreamFormat(
+                sample_rate=48_000.0,
+                num_channels=2,
+                bits_per_sample=32,
+                sample_type="float",
+                format_id="lpcm",
+            ),
+        ),
+        (
+            _integer_pcm(24),
+            AudioStreamFormat(
+                sample_rate=44_100.0,
+                num_channels=1,
+                bits_per_sample=24,
+                sample_type="signed_integer",
+                format_id="lpcm",
+            ),
+        ),
+    ],
+    ids=["float32", "int24"],
+)
+def test_stream_format_describes_the_tap_once_recording_starts(
+    simulate: _Simulator,
+    tap_format: _TapStreamFormat,
+    expected: AudioStreamFormat,
+) -> None:
+    recorder, _ = simulate(on_buffer=_ignore, stream_format=tap_format)
+    assert recorder.stream_format is None
+
+    recorder.start()
+    assert recorder.stream_format == expected
+
+    recorder.stop()
+    assert recorder.stream_format == expected
+
+
+def test_start_raises_while_already_recording(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+
+    with pytest.raises(RuntimeError, match=_exactly("Already recording")):
+        recorder.start()
+
+    assert recorder.is_recording is True
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+
+
+def test_stop_raises_when_nothing_is_recording(simulate: _Simulator) -> None:
+    recorder, _ = simulate(on_buffer=_ignore)
+
+    with pytest.raises(RuntimeError, match=_exactly("Not recording")):
+        recorder.stop()
+
+    recorder.start()
+    recorder.stop()
+    with pytest.raises(RuntimeError, match=_exactly("Not recording")):
+        recorder.stop()
+
+
+def test_recorder_records_again_after_stop(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_floats(0.5, 0.5, 0.5, 0.5, 0.5, 0.5))
+    recorder.stop()
+    assert recorder.frames_recorded == 3
+    assert recorder.captured_only_silence is False
+
+    recorder.start()
+
+    assert recorder.frames_recorded == 0
+    assert recorder.captured_only_silence is True
+    tap.deliver(_silence(1))
+    recorder.stop()
+    assert recorder.frames_recorded == 1
+    assert _saved_frames(output_path) == 1
+    assert tap.released
+
+
+@pytest.mark.parametrize("quality", [None, DriftCompensationQuality.MEDIUM])
+def test_start_captures_its_tap_with_the_drift_compensation_quality(
+    simulate: _Simulator,
+    quality: DriftCompensationQuality | None,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore, drift_compensation_quality=quality)
+
+    recorder.start()
+    recorder.stop()
+
+    assert tap.opened == [(_TAP_ID, quality)]
+
+
+def test_start_raises_audio_tap_not_found_error_for_a_tap_that_is_gone(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    missing = AudioTapNotFoundError("Audio tap 123 is no longer available.")
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    tap.before["describe"] = _raise(missing)
+
+    with pytest.raises(AudioTapNotFoundError) as raised:
+        recorder.start()
+
+    assert raised.value is missing
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+_UNSUPPORTED_TAP_FORMATS = {
+    "not-linear-pcm": (
+        replace(_FLOAT32_STEREO, format_id=_AAC),
+        "Unsupported tap format: only linear PCM streams are currently "
+        f"supported, got format id {_AAC}",
+    ),
+    "nan-sample-rate": (
+        replace(_FLOAT32_STEREO, sample_rate=float("nan")),
+        "Unsupported tap sample rate: nan",
+    ),
+    "infinite-sample-rate": (
+        replace(_FLOAT32_STEREO, sample_rate=float("inf")),
+        "Unsupported tap sample rate: inf",
+    ),
+    "zero-sample-rate": (
+        replace(_FLOAT32_STEREO, sample_rate=0.0),
+        "Unsupported tap sample rate: 0.0",
+    ),
+    "no-channels": (
+        replace(_FLOAT32_STEREO, num_channels=0),
+        "Unsupported tap channel count: 0",
+    ),
+    "partial-byte-depth": (
+        replace(_FLOAT32_STEREO, bits_per_sample=12),
+        "Unsupported tap bit depth: 12",
+    ),
+    "big-endian": (
+        replace(_FLOAT32_STEREO, is_big_endian=True),
+        "Unsupported tap byte order: big-endian PCM is not currently supported",
+    ),
+    "not-packed": (
+        replace(_FLOAT32_STEREO, is_packed=False),
+        "Unsupported tap format: non-packed PCM is not currently supported",
+    ),
+    "float64": (
+        replace(_FLOAT32_STEREO, bits_per_sample=64, bytes_per_frame=16),
+        "Unsupported floating-point tap format: only packed float32 is "
+        "currently supported",
+    ),
+    "unsigned-integer": (
+        replace(_integer_pcm(16), is_signed_integer=False),
+        "Unsupported integer tap format: only signed integer PCM is "
+        "currently supported",
+    ),
+    "int8": (
+        _integer_pcm(8),
+        "Unsupported integer tap bit depth: only 16-, 24-, and 32-bit "
+        "signed integer PCM is currently supported, got 8-bit",
+    ),
+    "not-interleaved": (
+        replace(_FLOAT32_STEREO, is_interleaved=False),
+        "Unsupported tap layout: non-interleaved audio buffers are not "
+        "currently supported",
+    ),
+    "padded-frames": (
+        replace(_integer_pcm(24, channels=2), bytes_per_frame=8),
+        "Unsupported tap format: expected packed interleaved 6-byte frames, got 8",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("tap_format", "message"),
+    _UNSUPPORTED_TAP_FORMATS.values(),
+    ids=_UNSUPPORTED_TAP_FORMATS.keys(),
+)
+def test_start_rejects_a_tap_format_it_cannot_record(
+    simulate: _Simulator,
+    tmp_path: Path,
+    tap_format: _TapStreamFormat,
+    message: str,
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav", stream_format=tap_format)
+
+    with pytest.raises(UnsupportedTapFormatError, match=_exactly(message)) as raised:
+        recorder.start()
+
+    assert isinstance(raised.value, ValueError)
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert recorder.stream_format is None
+    assert tap.released
+    assert _names(tmp_path) == []
+
+
+def test_start_rejects_an_unsupported_tap_format_in_streaming_mode(
+    simulate: _Simulator,
+) -> None:
+    recorder, _ = simulate(
+        on_buffer=_ignore,
+        stream_format=replace(_FLOAT32_STEREO, is_big_endian=True),
+    )
+
+    with pytest.raises(UnsupportedTapFormatError):
+        recorder.start()
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+
+
+@pytest.mark.parametrize("step", ["describe", "open", "start"])
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_start_that_fails_leaves_the_recorder_idle(
+    simulate: _Simulator,
+    tmp_path: Path,
+    step: str,
+    error_type: type[Exception],
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    error = error_type("failed")
+    recorder, tap = simulate(output_path)
+    tap.before[step] = _raise(error)
+
+    with pytest.raises(error_type) as raised:
+        recorder.start()
+
+    assert raised.value is error
+    assert not hasattr(error, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert tap.watches == []
+    assert output_path.read_bytes() == b"earlier recording"
+    assert _names(tmp_path) == ["recording.wav"]
+    with pytest.raises(RuntimeError, match=_exactly("Not recording")):
+        recorder.stop()
+
+    # The next start() records as usual.
+    del tap.before[step]
+    recorder.start()
+    tap.deliver(_silence(2))
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+
+
+def test_start_fails_when_the_output_directory_is_missing(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    recorder, tap = simulate(tmp_path / "missing" / "recording.wav")
+
+    with pytest.raises(FileNotFoundError):
+        recorder.start()
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == []
+
+
+def test_start_refuses_an_output_path_that_is_a_directory(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.mkdir()
+    recorder, tap = simulate(output_path)
+
+    with pytest.raises(IsADirectoryError):
+        recorder.start()
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == ["recording.wav"]
+    assert _names(output_path) == []
+
+
+def test_frames_recorded_and_duration_seconds_count_captured_audio(
+    simulate: _Simulator,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+    recorder.start()
+
+    tap.deliver(_silence(2))
+    _wait_until(lambda: recorder.frames_recorded == 2)
+    assert recorder.duration_seconds == 2 / 48_000
+
+    tap.deliver(_silence(3))
+    recorder.stop()
+
+    assert recorder.frames_recorded == 5
+    assert recorder.duration_seconds == 5 / 48_000
+
+
+def test_captured_only_silence_turns_false_at_the_first_nonzero_sample(
+    simulate: _Simulator,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+    recorder.start()
+
+    tap.deliver(_silence(4))
+    _wait_until(lambda: recorder.frames_recorded == 4)
+    assert recorder.captured_only_silence is True
+
+    tap.deliver(_silence(3) + _floats(0.0, 0.25))
+    recorder.stop()
+
+    assert recorder.captured_only_silence is False
