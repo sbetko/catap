@@ -181,19 +181,15 @@ class _CompositeDriftWatch:
             raise
 
     def close(self) -> None:
+        """Close all watches, keeping any that fail so close() can retry them."""
         errors: list[BaseException] = []
-        remaining = list(self._watches)
-        for watch in list(remaining):
+        remaining: list[AudioPropertyWatch] = []
+        for watch in self._watches:
             try:
                 watch.close()
             except BaseException as exc:
                 errors.append(exc)
-            else:
-                remaining.remove(watch)
-            finally:
-                # Retain only children whose close did not complete. Publish
-                # progress after every child so an interruption cannot make a
-                # later retry revisit already-closed watches.
-                self._watches = list(remaining)
+                remaining.append(watch)
+        self._watches = remaining
         if errors:
             raise _combine_errors("Failed to close capture drift watches", errors)
