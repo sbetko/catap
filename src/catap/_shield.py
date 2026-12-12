@@ -86,8 +86,10 @@ def _start_helper_thread(job: _Job) -> None:
         interrupt = exc.__context__
         if interrupt is not None and interrupt is not handled:
             raise interrupt from None
-    # Python 3.12.0-3.12.2 can't start a thread while the interpreter exits,
-    # which is when the exit hook's fallback calls stop() on the main thread.
+    # No thread could start: either the process is at its thread limit, or
+    # Python 3.12.0-3.12.2 is exiting (when the exit hook's fallback calls
+    # stop() on the main thread). Running the job here leaves it open to
+    # Ctrl-C, as noted in the README.
     job.run()
 
 

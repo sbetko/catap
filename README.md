@@ -181,6 +181,12 @@ thread does not cut the call short:
 Exceptions raised by other signal handlers, such as `SystemExit` from a
 `SIGTERM` handler, are handled the same way.
 
+This protection runs the call on a helper thread while the main thread waits.
+If Python cannot start that thread, the call falls back to the main thread
+and Ctrl-C can interrupt it partway. That happens if the process hits its
+thread limit, or during shutdown on Python 3.12.0 through 3.12.2, which
+cannot start new threads while exiting.
+
 By default, `catap` queues up to 256 pending audio buffers before treating a
 slow writer or callback as a capture failure. Tune this with
 `max_pending_buffers=...` on session builders, `RecordingSession`, or
