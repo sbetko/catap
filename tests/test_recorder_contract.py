@@ -31,7 +31,7 @@ from _coreaudio_structs import (
     AudioTimeStamp,
     kAudioTimeStampSampleTimeValid,
 )
-from _fakes import FakeCaptureEngine
+from _fakes import CtrlC, FakeCaptureEngine
 from catap import (
     AudioBuffer,
     AudioRecorder,
@@ -1622,4 +1622,355 @@ def test_start_whose_cleanup_fails_is_finished_by_stop(
 
     assert recorder.needs_cleanup is False
     assert tap.released
+    assert _names(tmp_path) == []
+
+
+def test_start_and_stop_work_off_the_main_thread(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    errors: list[BaseException] = []
+
+    def record() -> None:
+        try:
+            recorder.start()
+            tap.deliver(_silence(2))
+            recorder.stop()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=record)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert errors == []
+    assert _saved_frames(output_path) == 2
+
+
+def test_wait_for_capture_failure_wakes_a_thread_that_is_waiting(
+    simulate: _Simulator,
+) -> None:
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        raise ValueError("boom")
+
+    recorder, tap = simulate(on_buffer=on_buffer)
+    recorder.start()
+    results: list[bool] = []
+    waiter = threading.Thread(
+        target=lambda: results.append(recorder.wait_for_capture_failure())
+    )
+    waiter.start()
+    waiter.join(timeout=0.05)
+    assert waiter.is_alive()
+
+    tap.deliver(_silence(1))
+    waiter.join(timeout=5)
+
+    assert results == [True]
+    # Waiting doesn't stop the recorder.
+    assert recorder.is_recording is True
+    with pytest.raises(RuntimeError):
+        recorder.stop()
+
+
+def test_frames_recorded_never_decreases_while_another_thread_reads_it(
+    simulate: _Simulator,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+    recorder.start()
+
+    def deliver_buffers() -> None:
+        for _ in range(200):
+            tap.deliver(_silence(1))
+
+    device = threading.Thread(target=deliver_buffers)
+    device.start()
+    observed: list[int] = []
+    while device.is_alive():
+        observed.append(recorder.frames_recorded)
+    device.join()
+    recorder.stop()
+    observed.append(recorder.frames_recorded)
+
+    assert observed == sorted(observed)
+    assert observed[-1] == 200
+
+
+def test_stop_is_refused_while_another_thread_is_stopping(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    in_callback = threading.Event()
+    release = threading.Event()
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        in_callback.set()
+        release.wait(timeout=5)
+
+    recorder, tap = simulate(output_path, on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+    assert in_callback.wait(timeout=5)
+    stopping = threading.Thread(target=recorder.stop)
+    stopping.start()
+    # stop() clears is_recording as it begins, then waits for on_buffer.
+    _wait_until(lambda: not recorder.is_recording)
+
+    with pytest.raises(RuntimeError) as second_stop:
+        recorder.stop()
+    # Note: needs_cleanup is already true while the other stop() is running,
+    # so start() reports pending cleanup instead of a stop in progress.
+    with pytest.raises(RuntimeError) as start:
+        recorder.start()
+
+    assert str(second_stop.value) == "Recorder is already starting or stopping"
+    assert str(start.value) == (
+        "Recorder has pending cleanup; call stop() before restarting"
+    )
+    release.set()
+    stopping.join(timeout=5)
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_path) == 2
+
+
+def test_start_and_stop_are_refused_while_another_thread_is_starting(
+    simulate: _Simulator,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    recorder, tap = simulate(on_buffer=_ignore)
+    tap.before["start"] = hold
+    starting = threading.Thread(target=recorder.start)
+    starting.start()
+    assert entered.wait(timeout=5)
+
+    with pytest.raises(RuntimeError) as start:
+        recorder.start()
+    with pytest.raises(RuntimeError) as stop:
+        recorder.stop()
+
+    assert str(start.value) == "Recorder is already starting or stopping"
+    assert str(stop.value) == "Recorder is already starting or stopping"
+    release.set()
+    starting.join(timeout=5)
+    assert recorder.is_recording is True
+    recorder.stop()
+
+
+def test_start_is_refused_while_another_thread_is_opening_the_capture(
+    simulate: _Simulator,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    recorder, tap = simulate(on_buffer=_ignore)
+    tap.before["open"] = hold
+    starting = threading.Thread(target=recorder.start)
+    starting.start()
+    assert entered.wait(timeout=5)
+
+    # Note: needs_cleanup is already true this early in the other start(),
+    # so a second start() reports pending cleanup instead of a start in
+    # progress.
+    assert recorder.needs_cleanup is True
+    with pytest.raises(RuntimeError) as start:
+        recorder.start()
+
+    assert str(start.value) == (
+        "Recorder has pending cleanup; call stop() before restarting"
+    )
+    release.set()
+    starting.join(timeout=5)
+    assert recorder.is_recording is True
+    recorder.stop()
+
+
+def test_ctrl_c_during_start_undoes_the_start_before_it_is_raised(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    recorder, tap = simulate(output_path)
+    tap.before["start"] = ctrl_c.send
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert tap.watches == []
+    assert output_path.read_bytes() == b"earlier recording"
+    assert _names(tmp_path) == ["recording.wav"]
+
+    # The next recording is saved as usual.
+    del tap.before["start"]
+    recorder.start()
+    tap.deliver(_silence(2))
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+
+
+def test_second_ctrl_c_during_start_is_raised_while_the_start_is_still_undone(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav")
+
+    def press_twice() -> None:
+        ctrl_c.send()
+        ctrl_c.send()
+
+    tap.before["start"] = press_twice
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.start()
+
+    # The next call waits for the start and its undo, which are still running.
+    with pytest.raises(RuntimeError, match=_exactly("Not recording")):
+        recorder.stop()
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == []
+
+
+def test_ctrl_c_during_stop_saves_the_recording_before_it_is_raised(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    tap.before["stop"] = ctrl_c.send
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.stop()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_second_ctrl_c_during_stop_is_raised_while_stop_is_still_running(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    in_callback = threading.Event()
+    release = threading.Event()
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        in_callback.set()
+        release.wait(timeout=5)
+
+    def press_twice() -> None:
+        # stop() clears is_recording as it begins, then waits for on_buffer,
+        # so both Ctrl-Cs arrive while it is blocked.
+        _wait_until(lambda: not recorder.is_recording)
+        ctrl_c.send()
+        ctrl_c.send()
+
+    recorder, tap = simulate(output_path, on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+    assert in_callback.wait(timeout=5)
+    presses = threading.Thread(target=press_twice)
+    presses.start()
+
+    with pytest.raises(KeyboardInterrupt):
+        recorder.stop()
+
+    presses.join(timeout=5)
+    assert not output_path.exists()
+    release.set()
+    # The next call waits for the stop that is still running.
+    with pytest.raises(RuntimeError, match=_exactly("Not recording")):
+        recorder.stop()
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_path) == 2
+
+
+def test_other_signal_handler_exceptions_are_held_like_ctrl_c(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    ctrl_c.exception = SystemExit
+    tap.before["stop"] = ctrl_c.send
+
+    with pytest.raises(SystemExit):
+        recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_path) == 2
+
+
+def test_ctrl_c_reports_a_stop_that_also_failed(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    recorder.start()
+
+    def press_and_fail() -> None:
+        ctrl_c.send()
+        raise OSError("device stop failed")
+
+    tap.before["stop"] = press_and_fail
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.stop()
+
+    (note,) = raised.value.__notes__
+    assert note.startswith("The interrupted call also failed:\n")
+    assert "OSError: device stop failed" in note
+    assert recorder.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_ctrl_c_reports_a_start_it_could_not_undo(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    tap.before["start"] = ctrl_c.send
+    tap.before["stop"] = _raise(OSError("device stop failed"))
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.start()
+
+    (note,) = raised.value.__notes__
+    assert note.startswith("Failed to undo the interrupted call:\n")
+    assert "OSError: device stop failed" in note
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
     assert _names(tmp_path) == []
