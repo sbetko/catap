@@ -354,11 +354,11 @@ class _TapCaptureEngine:
         callback: object,
         client_data: object | None = None,
     ) -> _TapCaptureSession:
-        """Register an IOProc on an aggregate the caller already owns.
+        """Register an IOProc on an aggregate device the caller already owns.
 
-        On success the returned session owns both the IOProc and the
-        aggregate device, and is published through
-        ``failed_capture_session`` until the caller acknowledges it.
+        On success, the returned session takes ownership of both the IOProc
+        and the aggregate device. On failure, the caller still owns the
+        aggregate and must destroy it.
         """
         session = _TapCaptureSession(
             aggregate_device_id=aggregate_device_id,
@@ -366,9 +366,6 @@ class _TapCaptureEngine:
             io_proc_callback=callback,
             client_data=client_data,
         )
-        # Publish ownership before Core Audio can retain the client-data
-        # pointer, mirroring open_tap_capture's handoff contract.
-        self.failed_capture_session = session
         status = _AudioDeviceCreateIOProcID(
             aggregate_device_id,
             callback,
@@ -376,8 +373,6 @@ class _TapCaptureEngine:
             ctypes.byref(session.io_proc_id),
         )
         if status != 0:
-            session.io_proc_destroyed = True
-            self.failed_capture_session = None
             raise OSError(f"Failed to create IO proc: status {status}")
         return session
 

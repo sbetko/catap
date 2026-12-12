@@ -830,7 +830,6 @@ class MultitrackAudioRecorder:
                 native_recorder.handle,
             )
             self._capture_session = capture_session
-            self._capture_engine.acknowledge_capture_session(capture_session)
             # The session's close() now owns both the IOProc and the
             # aggregate device.
             self._session_owns_aggregate = True
