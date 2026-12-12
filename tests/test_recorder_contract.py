@@ -11,8 +11,11 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import inspect
+import os
 import re
+import stat
 import struct
+import threading
 import time
 import wave
 from collections.abc import Callable, Iterator, Sequence
@@ -798,3 +801,419 @@ def test_captured_only_silence_turns_false_at_the_first_nonzero_sample(
     recorder.stop()
 
     assert recorder.captured_only_silence is False
+
+
+def test_on_buffer_receives_each_buffer_the_device_delivers(
+    simulate: _Simulator,
+) -> None:
+    received: list[AudioBuffer] = []
+    recorder, tap = simulate(on_buffer=received.append)
+    first = _floats(0.5, -0.5, 1.0, -1.0)
+    second = _floats(0.25, -0.25)
+
+    recorder.start()
+    tap.deliver(first, sample_time=1_024.0)
+    tap.deliver(second)
+    recorder.stop()
+
+    assert [buffer.data for buffer in received] == [first, second]
+    assert [type(buffer.data) for buffer in received] == [bytes, bytes]
+    assert [buffer.frame_count for buffer in received] == [2, 1]
+    assert [buffer.byte_count for buffer in received] == [16, 8]
+    assert [buffer.input_sample_time for buffer in received] == [1_024.0, None]
+    assert received[0].duration_seconds == 2 / 48_000
+    assert [buffer.format for buffer in received] == [recorder.stream_format] * 2
+
+
+def test_on_buffer_runs_on_one_background_thread(simulate: _Simulator) -> None:
+    threads: list[threading.Thread] = []
+    recorder, tap = simulate(
+        on_buffer=lambda buffer: threads.append(threading.current_thread())
+    )
+
+    recorder.start()
+    tap.deliver(_silence(1))
+    tap.deliver(_silence(1))
+    recorder.stop()
+
+    assert len(threads) == 2
+    assert threads[0] is threads[1]
+    assert threads[0] is not threading.main_thread()
+    assert threads[0].daemon is True
+    assert not threads[0].is_alive()
+
+
+def test_streaming_mode_writes_no_file(
+    simulate: _Simulator,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    received: list[AudioBuffer] = []
+    recorder, tap = simulate(on_buffer=received.append)
+
+    recorder.start()
+    tap.deliver(_silence(2))
+    recorder.stop()
+
+    assert len(received) == 1
+    assert _names(tmp_path) == []
+
+
+def test_file_and_on_buffer_both_get_the_audio(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    received: list[AudioBuffer] = []
+    recorder, tap = simulate(output_path, received.append)
+    audio = _floats(0.5, -0.5)
+
+    recorder.start()
+    tap.deliver(audio)
+    recorder.stop()
+
+    # on_buffer gets the tap's float samples, not the 16-bit ones in the file.
+    assert [buffer.data for buffer in received] == [audio]
+    with wave.open(str(output_path), "rb") as wav_file:
+        assert wav_file.readframes(1) == struct.pack("<2h", 16384, -16384)
+
+
+def test_stop_waits_for_on_buffer_and_delivers_what_is_queued(
+    simulate: _Simulator,
+) -> None:
+    in_callback = threading.Event()
+    release = threading.Event()
+    received: list[int] = []
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        received.append(buffer.frame_count)
+        in_callback.set()
+        release.wait(timeout=5)
+
+    recorder, tap = simulate(on_buffer=on_buffer)
+    recorder.start()
+    for frames in (1, 2, 3):
+        tap.deliver(_silence(frames))
+    assert in_callback.wait(timeout=5)
+
+    stopping = threading.Thread(target=recorder.stop)
+    stopping.start()
+    _wait_until(lambda: not recorder.is_recording)
+    stopping.join(timeout=0.05)
+    assert stopping.is_alive()
+    assert received == [1]
+
+    release.set()
+    stopping.join(timeout=5)
+    assert not stopping.is_alive()
+    assert received == [1, 2, 3]
+
+
+@pytest.mark.parametrize("error_type", [ValueError, SystemExit])
+def test_on_buffer_that_raises_fails_the_capture(
+    simulate: _Simulator,
+    tmp_path: Path,
+    error_type: type[BaseException],
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    error = error_type("boom")
+    calls = 0
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        nonlocal calls
+        del buffer
+        calls += 1
+        raise error
+
+    recorder, tap = simulate(output_path, on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+
+    assert recorder.wait_for_capture_failure(timeout=5) is True
+    assert recorder.capture_failed is True
+    assert recorder.is_recording is True
+
+    tap.deliver(_silence(2))
+    with pytest.raises(RuntimeError) as raised:
+        recorder.stop()
+
+    assert str(raised.value) == "Audio buffer callback failed: boom"
+    assert raised.value.__cause__ is error
+    assert raised.value.__notes__ == [
+        "Failed to finalize audio worker",
+        "Failed to stop recording cleanly",
+    ]
+    # on_buffer is not called again once it has raised.
+    assert calls == 1
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert recorder.capture_failed is True
+    assert tap.released
+    assert output_path.read_bytes() == b"earlier recording"
+    assert _names(tmp_path) == ["recording.wav"]
+
+
+def test_on_buffer_that_falls_behind_fails_the_capture(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    in_callback = threading.Event()
+    release = threading.Event()
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        in_callback.set()
+        release.wait(timeout=5)
+
+    recorder, tap = simulate(
+        tmp_path / "recording.wav", on_buffer, max_pending_buffers=1
+    )
+    recorder.start()
+    tap.deliver(_silence(2))
+    assert in_callback.wait(timeout=5)
+
+    # The one pending buffer is still in on_buffer, so this one has no room.
+    tap.deliver(_silence(3))
+
+    assert recorder.wait_for_capture_failure(timeout=5) is True
+    assert recorder.is_recording is True
+    release.set()
+    with pytest.raises(RuntimeError) as raised:
+        recorder.stop()
+
+    assert str(raised.value) == (
+        "Dropped 1 audio buffer(s) (3 frame(s)) because the background worker "
+        "fell behind. Try a faster output path or a lighter on_buffer callback."
+    )
+    assert "Failed to stop recording cleanly" in raised.value.__notes__
+    assert recorder.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_stop_and_start_are_refused_inside_on_buffer(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    refusals: list[str] = []
+    recorder: AudioRecorder
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        for call in (recorder.stop, recorder.start):
+            try:
+                call()
+            except RuntimeError as exc:
+                refusals.append(str(exc))
+
+    recorder, tap = simulate(output_path, on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+    _wait_until(lambda: len(refusals) == 2)
+
+    assert refusals == [
+        "Cannot call AudioRecorder.stop() from an on_buffer callback; signal "
+        "the owning thread with threading.Event and call stop() there instead",
+        "Already recording",
+    ]
+    assert recorder.is_recording is True
+    assert recorder.capture_failed is False
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+
+
+@pytest.mark.parametrize(
+    ("tap_format", "audio", "sample_width", "saved"),
+    [
+        (
+            _FLOAT32_STEREO,
+            _floats(0.5, -0.5, 1.0, -1.0),
+            2,
+            struct.pack("<4h", 16384, -16384, 32767, -32768),
+        ),
+        (
+            _integer_pcm(16),
+            struct.pack("<3h", 100, -200, 300),
+            2,
+            struct.pack("<3h", 100, -200, 300),
+        ),
+        (
+            _integer_pcm(24),
+            bytes.fromhex("010203 fffefd"),
+            3,
+            bytes.fromhex("010203 fffefd"),
+        ),
+        (
+            _integer_pcm(32, channels=2),
+            struct.pack("<4i", 1, -2, 3, -4),
+            4,
+            struct.pack("<4i", 1, -2, 3, -4),
+        ),
+    ],
+    ids=["float32-as-int16", "int16", "int24", "int32"],
+)
+def test_stop_saves_a_wav_file(
+    simulate: _Simulator,
+    tmp_path: Path,
+    tap_format: _TapStreamFormat,
+    audio: bytes,
+    sample_width: int,
+    saved: bytes,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path, stream_format=tap_format)
+
+    recorder.start()
+    tap.deliver(audio)
+    recorder.stop()
+
+    with wave.open(str(output_path), "rb") as wav_file:
+        assert wav_file.getframerate() == int(tap_format.sample_rate)
+        assert wav_file.getnchannels() == tap_format.num_channels
+        assert wav_file.getsampwidth() == sample_width
+        assert wav_file.readframes(wav_file.getnframes()) == saved
+    assert _names(tmp_path) == ["recording.wav"]
+
+
+def test_recording_without_audio_saves_an_empty_wav_file(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, _ = simulate(output_path)
+
+    recorder.start()
+    recorder.stop()
+
+    with wave.open(str(output_path), "rb") as wav_file:
+        assert wav_file.getframerate() == 48_000
+        assert wav_file.getnchannels() == 2
+        assert wav_file.getnframes() == 0
+
+
+@pytest.mark.parametrize(
+    ("umask", "expected_mode"),
+    [(0o022, 0o644), (0o077, 0o600)],
+    ids=["umask-022", "umask-077"],
+)
+def test_new_file_gets_its_permissions_from_the_umask(
+    simulate: _Simulator,
+    tmp_path: Path,
+    umask: int,
+    expected_mode: int,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, _ = simulate(output_path)
+    previous_umask = os.umask(umask)
+    try:
+        recorder.start()
+        recorder.stop()
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(output_path.stat().st_mode) == expected_mode
+
+
+def test_replaced_file_keeps_its_permissions(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    output_path.chmod(0o640)
+    recorder, _ = simulate(output_path)
+
+    recorder.start()
+    recorder.stop()
+
+    assert stat.S_IMODE(output_path.stat().st_mode) == 0o640
+    assert _saved_frames(output_path) == 0
+
+
+def test_new_file_appears_only_when_stop_saves(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+
+    recorder.start()
+    tap.deliver(_silence(2))
+    _wait_until(lambda: recorder.frames_recorded == 2)
+    assert not output_path.exists()
+
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+
+
+def test_existing_file_is_replaced_only_when_stop_saves(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    recorder, tap = simulate(output_path)
+
+    recorder.start()
+    tap.deliver(_silence(2))
+    _wait_until(lambda: recorder.frames_recorded == 2)
+    assert output_path.read_bytes() == b"earlier recording"
+
+    recorder.stop()
+    assert _saved_frames(output_path) == 2
+    assert _names(tmp_path) == ["recording.wav"]
+
+
+def test_relative_output_path_is_resolved_when_recording_starts(
+    simulate: _Simulator,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start_directory = tmp_path / "start"
+    later_directory = tmp_path / "later"
+    start_directory.mkdir()
+    later_directory.mkdir()
+    monkeypatch.chdir(start_directory)
+    recorder, _ = simulate("recording.wav")
+
+    recorder.start()
+    monkeypatch.chdir(later_directory)
+    recorder.stop()
+
+    assert recorder.output_path == Path("recording.wav")
+    assert _names(start_directory) == ["recording.wav"]
+    assert _names(later_directory) == []
+
+
+def test_stop_that_cannot_save_the_file_leaves_nothing_behind(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    # A file can't be renamed over a directory, so stop() fails to save.
+    output_path.mkdir()
+
+    with pytest.raises(OSError, match=r"^Failed to publish WAV file: ") as raised:
+        recorder.stop()
+
+    assert isinstance(raised.value.__cause__, IsADirectoryError)
+    assert "Failed to stop recording cleanly" in raised.value.__notes__
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == ["recording.wav"]
+    assert _names(output_path) == []
+
+
+def test_stop_saves_the_buffer_the_device_delivers_while_it_stops(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    # AudioDeviceStop returns only after the IOProc call in progress has
+    # finished, so its buffer arrives while stop() is already running.
+    tap.before["stop"] = lambda: tap.deliver(_silence(3))
+
+    recorder.stop()
+
+    assert recorder.frames_recorded == 5
+    assert _saved_frames(output_path) == 5
