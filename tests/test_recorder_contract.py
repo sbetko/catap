@@ -1586,6 +1586,33 @@ def test_stop_that_cannot_close_the_capture_saves_the_file_and_can_be_retried(
     assert _saved_frames(output_path) == 2
 
 
+def test_retried_stop_finishes_after_the_tap_is_gone(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    tap.before["close"] = _raise(OSError("close failed"))
+    with pytest.raises(OSError, match="close failed"):
+        recorder.stop()
+    assert recorder.needs_cleanup is True
+
+    # The recorder does not own the tap, so it can be destroyed between the
+    # two calls. The capture ended with the first one.
+    tap.before = {
+        "describe": _raise(
+            AudioTapNotFoundError("Audio tap 123 is no longer available.")
+        )
+    }
+    recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert recorder.capture_failed is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
 def test_start_whose_cleanup_fails_is_finished_by_stop(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
@@ -1610,6 +1637,29 @@ def test_start_whose_cleanup_fails_is_finished_by_stop(
     )
 
     tap.before.clear()
+    recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == []
+
+
+def test_stop_finishes_a_failed_start_after_the_tap_is_gone(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    tap.before["start"] = _raise(OSError("device start failed"))
+    tap.before["close"] = _raise(OSError("close failed"))
+    with pytest.raises(OSError, match="device start failed"):
+        recorder.start()
+    assert recorder.needs_cleanup is True
+
+    # No capture ran, so a tap destroyed since then is not a capture failure.
+    tap.before = {
+        "describe": _raise(
+            AudioTapNotFoundError("Audio tap 123 is no longer available.")
+        )
+    }
     recorder.stop()
 
     assert recorder.needs_cleanup is False
