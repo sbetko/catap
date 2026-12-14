@@ -1200,8 +1200,10 @@ class MultitrackAudioRecorder:
         try:
             capture_session = self._capture_session
             native_recorder = self._native_recorder
+            capture_was_started = False
 
             if capture_session is not None and capture_session.started:
+                capture_was_started = True
                 try:
                     self._capture_engine.stop(capture_session)
                 except BaseException as exc:
@@ -1226,11 +1228,14 @@ class MultitrackAudioRecorder:
                 publish = False
                 self._mark_capture_invalid()
 
-            drift_errors = self._detect_tap_drift()
-            if drift_errors:
-                errors.extend(drift_errors)
-                publish = False
-                self._mark_capture_invalid()
+            # A stop() that only finishes earlier cleanup has no capture to
+            # check, and the taps may have been destroyed since.
+            if capture_was_started:
+                drift_errors = self._detect_tap_drift()
+                if drift_errors:
+                    errors.extend(drift_errors)
+                    publish = False
+                    self._mark_capture_invalid()
 
             # Tap drift is watched live, but the input-device track has no
             # per-track format property to listen on; re-read the aggregate's

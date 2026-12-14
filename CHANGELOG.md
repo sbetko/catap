@@ -42,6 +42,11 @@ All notable changes to this project will be documented in this file.
   before `KeyboardInterrupt` is raised. The capture is stopped without writing
   to disk, and any taps the session created are destroyed. Previously, an
   interrupted `start()` could leave a capture running or leak a thread or tap.
+- Fixed `MultitrackAudioRecorder.stop()` reporting that a tap disappeared
+  during capture when the tap was destroyed after the capture had ended. This
+  happened when `stop()` was called again to finish a failed cleanup, or to
+  clean up after a failed `start()`. Only the `stop()` that ends a capture
+  checks its taps now.
 
 ## [0.6.3] - 2026-12-09
 
