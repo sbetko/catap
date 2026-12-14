@@ -22,6 +22,7 @@ from catap._native_coreaudio import (
     NativeCoreAudioError,
     NativeCoreAudioRecorderStats,
 )
+from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 
 
@@ -1114,6 +1115,91 @@ def test_stop_retries_drift_watch_close() -> None:
     assert watch.close_calls == 2
     assert recorder._drift_watch is None
     assert recorder.needs_cleanup is False
+
+
+class _VanishingTapEngine(FakeCaptureEngine):
+    """Capture engine whose close() can fail and whose taps can disappear."""
+
+    def __init__(self) -> None:
+        super().__init__(_stream_format(), track_count=2)
+        self.close_error: OSError | None = None
+        self.taps_gone = False
+
+    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
+        if self.taps_gone:
+            raise AudioTapNotFoundError(f"Audio tap {tap_id} is no longer available.")
+        return super().describe_tap_stream(tap_id)
+
+    def close(self, session: capture_module._TapCaptureSession) -> None:
+        if self.close_error is not None:
+            raise self.close_error
+        super().close(session)
+
+
+def test_stop_reports_a_tap_that_disappeared_during_capture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    engine = _VanishingTapEngine()
+    recorder._capture_engine = engine
+    recorder.start()
+    engine.taps_gone = True
+
+    with pytest.raises(OSError, match=r"^Tap 11 disappeared during capture"):
+        recorder.stop()
+
+    assert recorder.capture_failed is True
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_retried_stop_finishes_after_the_taps_are_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", [])
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    engine = _VanishingTapEngine()
+    recorder._capture_engine = engine
+    recorder.start()
+    engine.close_error = OSError("close failed")
+    with pytest.raises(OSError, match="close failed"):
+        recorder.stop()
+    assert recorder.needs_cleanup is True
+
+    # The recorder does not own the taps, so they can be destroyed between
+    # the two calls. The capture ended with the first one.
+    engine.close_error = None
+    engine.taps_gone = True
+    recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert recorder._lifecycle_state == "idle"
+
+
+def test_stop_finishes_a_failed_start_after_the_taps_are_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_start(session: capture_module._TapCaptureSession) -> None:
+        del session
+        raise OSError("device start failed")
+
+    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", [])
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    engine = _VanishingTapEngine()
+    monkeypatch.setattr(engine, "start", fail_start)
+    recorder._capture_engine = engine
+    engine.close_error = OSError("close failed")
+    with pytest.raises(OSError, match="device start failed"):
+        recorder.start()
+    assert recorder.needs_cleanup is True
+
+    # No capture ran, so taps destroyed since then are not a capture failure.
+    engine.close_error = None
+    engine.taps_gone = True
+    recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_native_recorder_is_retained_when_io_proc_is_not_destroyed(
