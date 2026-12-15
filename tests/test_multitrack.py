@@ -20,6 +20,7 @@ from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeAudioRingStats,
     NativeCoreAudioError,
+    NativeCoreAudioRecorder,
     NativeCoreAudioRecorderStats,
 )
 from catap.bindings.tap import AudioTapNotFoundError
@@ -299,6 +300,65 @@ def test_failed_start_destroys_the_aggregate_once(
     assert engine.destroy_calls == [55]
     assert recorder._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
+
+
+def test_start_rolls_back_when_the_drain_thread_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class _ThreadingWithoutNewThreads:
+        """Stands in for the threading module where the drain thread is made."""
+
+        class Thread(threading.Thread):
+            def start(self) -> None:
+                raise RuntimeError("can't start new thread")
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(threading, name)
+
+    class _ClosedSessionsEngine(FakeCaptureEngine):
+        def __init__(self) -> None:
+            super().__init__(_stream_format(), track_count=2)
+            self.closed_sessions: list[capture_module._TapCaptureSession] = []
+
+        def close(self, session: capture_module._TapCaptureSession) -> None:
+            super().close(session)
+            self.closed_sessions.append(session)
+
+    native_close_calls: list[NativeCoreAudioRecorder] = []
+
+    class _NativeRecorder(NativeCoreAudioRecorder):
+        def close(self) -> None:
+            native_close_calls.append(self)
+            super().close()
+
+    abandoned: list[object] = []
+    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", abandoned)
+    monkeypatch.setattr(multitrack_module, "NativeCoreAudioRecorder", _NativeRecorder)
+    output_paths = _paths(tmp_path, 2)
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    engine = _ClosedSessionsEngine()
+    recorder._capture_engine = engine
+
+    with monkeypatch.context() as patch:
+        patch.setattr(multitrack_module, "threading", _ThreadingWithoutNewThreads())
+        with pytest.raises(RuntimeError, match="can't start new thread") as raised:
+            recorder.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder._lifecycle_state == "idle"
+    assert recorder.needs_cleanup is False
+    [session] = engine.closed_sessions
+    assert session.io_proc_destroyed
+    assert session.aggregate_device_destroyed
+    assert len(native_close_calls) == 1
+    assert abandoned == []
+    assert all(worker.thread is None for worker in recorder._workers)
+    assert list(tmp_path.iterdir()) == []
+
+    # The recorder can start again without a stop() in between.
+    recorder.start()
+    recorder.stop()
+    assert all(path.exists() for path in output_paths)
 
 
 @pytest.mark.parametrize(

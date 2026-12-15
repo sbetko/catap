@@ -47,6 +47,10 @@ All notable changes to this project will be documented in this file.
   happened when `stop()` was called again to finish a failed cleanup, or to
   clean up after a failed `start()`. Only the `stop()` that ends a capture
   checks its taps now.
+- Fixed `MultitrackAudioRecorder.start()` leaving cleanup pending when the
+  drain thread (which reads captured audio from the native ring) could not be
+  started. `start()` now releases everything it created before raising, so the
+  recorder can be started again without calling `stop()` first.
 
 ## [0.6.3] - 2026-12-09
 

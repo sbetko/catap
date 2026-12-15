@@ -841,8 +841,10 @@ class MultitrackAudioRecorder:
             for index, worker in enumerate(self._workers):
                 worker.start(self._make_worker_config(index, output_paths[index]))
 
-            self._start_drain(native_recorder)
+            # Registered before the drain starts, so a thread that fails to
+            # start is still forgotten.
             cleanup.append(self._cleanup_drain_step)
+            self._start_drain(native_recorder)
 
             self._start_drift_watch()
             cleanup.append(self._cleanup_drift_watch_step)
