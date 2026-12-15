@@ -239,7 +239,6 @@ class MultitrackAudioRecorder:
         self._capture_engine = _TapCaptureEngine()
         self._capture_session: _TapCaptureSession | None = None
         self._aggregate_device_id: int | None = None
-        self._session_owns_aggregate = False
         self._native_recorder: NativeCoreAudioRecorder | None = None
         self._drift_watch: _CompositeDriftWatch | None = None
         self._capture_failure_event = threading.Event()
@@ -796,7 +795,6 @@ class MultitrackAudioRecorder:
                 self._must_discard = False
             with self._callback_state_lock:
                 self._callbacks_enabled = True
-            self._session_owns_aggregate = False
 
             output_paths = _anchor_output_paths(self.output_paths)
             self._start_tap_formats = [
@@ -813,7 +811,6 @@ class MultitrackAudioRecorder:
                 drift_compensation_quality=self.drift_compensation_quality,
             )
             self._aggregate_device_id = aggregate_id
-            self._session_owns_aggregate = False
 
             self._apply_stream_formats(
                 self._capture_engine.describe_aggregate_input_streams(aggregate_id),
@@ -829,9 +826,6 @@ class MultitrackAudioRecorder:
                 native_recorder.handle,
             )
             self._capture_session = capture_session
-            # The session's close() now owns both the IOProc and the
-            # aggregate device.
-            self._session_owns_aggregate = True
 
             # Registered before the first worker starts, so a failure starting
             # worker N still stops (and discards) workers 0..N-1; stopping a
@@ -892,15 +886,6 @@ class MultitrackAudioRecorder:
                     else:
                         self._lifecycle_state = "idle"
 
-    def _cleanup_aggregate_step(self) -> None:
-        """Destroy a bare aggregate the capture session does not own yet."""
-        if self._session_owns_aggregate or self._capture_session is not None:
-            return
-        aggregate_id = self._aggregate_device_id
-        if aggregate_id is not None:
-            self._capture_engine.destroy_aggregate_device(aggregate_id)
-            self._aggregate_device_id = None
-
     def _cleanup_workers_step(self) -> None:
         errors: list[BaseException] = []
         for worker in self._workers:
@@ -922,22 +907,22 @@ class MultitrackAudioRecorder:
             raise _combine_errors("Failed to close drift watch during cleanup", errors)
 
     def _close_capture_session(self) -> list[BaseException]:
-        """Close the capture session (IOProc plus aggregate), if any."""
+        """Close the capture session, which owns the IOProc and the aggregate.
+
+        A start() that failed before attaching the IOProc leaves an aggregate
+        with no session, and this destroys it instead.
+        """
         capture_session = self._capture_session
-        if capture_session is None:
-            # A bare aggregate may still exist if IOProc attachment failed.
-            try:
-                self._cleanup_aggregate_step()
-            except BaseException as exc:
-                return [exc]
-            return []
+        aggregate_id = self._aggregate_device_id
         try:
-            self._capture_engine.close(capture_session)
+            if capture_session is not None:
+                self._capture_engine.close(capture_session)
+            elif aggregate_id is not None:
+                self._capture_engine.destroy_aggregate_device(aggregate_id)
         except BaseException as exc:
             return [exc]
         self._capture_session = None
         self._aggregate_device_id = None
-        self._session_owns_aggregate = False
         return []
 
     @staticmethod
