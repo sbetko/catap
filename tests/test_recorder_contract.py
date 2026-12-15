@@ -591,6 +591,61 @@ def test_start_captures_its_tap_with_the_drift_compensation_quality(
     assert tap.opened == [(_TAP_ID, quality)]
 
 
+def test_output_path_set_between_recordings_receives_the_next_one(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    first = tmp_path / "first.wav"
+    second = tmp_path / "second.wav"
+    recorder, tap = simulate(first)
+    recorder.start()
+    tap.deliver(_silence(2))
+    recorder.stop()
+
+    recorder.output_path = second
+    recorder.start()
+    tap.deliver(_silence(3))
+    recorder.stop()
+
+    assert recorder.output_path == second
+    # The first take was not overwritten.
+    assert _saved_frames(first) == 2
+    assert _saved_frames(second) == 3
+    assert _names(tmp_path) == ["first.wav", "second.wav"]
+
+
+def test_tap_id_set_between_recordings_is_captured_by_the_next_one(
+    simulate: _Simulator,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+    recorder.start()
+    recorder.stop()
+
+    recorder.tap_id = 456
+    recorder.start()
+    watched = {watch.object_id for watch in tap.watches}
+    recorder.stop()
+
+    assert recorder.tap_id == 456
+    assert tap.opened == [(_TAP_ID, None), (456, None)]
+    assert 456 in watched
+    assert _TAP_ID not in watched
+
+
+def test_drift_compensation_quality_set_between_recordings_applies_to_the_next_one(
+    simulate: _Simulator,
+) -> None:
+    recorder, tap = simulate(on_buffer=_ignore)
+    recorder.start()
+    recorder.stop()
+
+    recorder.drift_compensation_quality = DriftCompensationQuality.HIGH
+    recorder.start()
+    recorder.stop()
+
+    assert recorder.drift_compensation_quality is DriftCompensationQuality.HIGH
+    assert tap.opened == [(_TAP_ID, None), (_TAP_ID, DriftCompensationQuality.HIGH)]
+
+
 def test_start_raises_audio_tap_not_found_error_for_a_tap_that_is_gone(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
