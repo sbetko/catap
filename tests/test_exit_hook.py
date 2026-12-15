@@ -92,6 +92,22 @@ def test_exit_saves_multitrack_recording_left_running(tmp_path: Path) -> None:
     _assert_saved(result, tmp_path, ["track-0.wav", "track-1.wav"])
 
 
+@pytest.mark.parametrize(
+    ("kind", "names"),
+    [
+        ("single", ["recording.wav"]),
+        ("multitrack", ["track-0.wav", "track-1.wav"]),
+    ],
+)
+def test_exit_saves_a_recording_whose_recorder_the_script_dropped(
+    tmp_path: Path, kind: str, names: list[str]
+) -> None:
+    result = _run_child(kind, "dropped", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    _assert_saved(result, tmp_path, names)
+
+
 def test_exit_saves_recorders_that_are_equal_and_unhashable(tmp_path: Path) -> None:
     result = _run_child("twins", "end", tmp_path)
 
