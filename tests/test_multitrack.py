@@ -198,6 +198,125 @@ def test_pre_start_properties_report_idle_state(tmp_path: Path) -> None:
     assert recorder.wait_for_capture_failure(timeout=0) is False
 
 
+class _RequestLog(FakeCaptureEngine):
+    """Capture engine that records what each start() and stop() asked for."""
+
+    def __init__(self) -> None:
+        super().__init__(_stream_format(), track_count=2)
+        self.tap_reads: list[int] = []
+        self.aggregate_taps: list[list[int]] = []
+        self.input_devices: list[tuple[str, ...]] = []
+        self.qualities: list[DriftCompensationQuality | None] = []
+
+    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
+        self.tap_reads.append(tap_id)
+        return super().describe_tap_stream(tap_id)
+
+    def create_aggregate_for_taps(
+        self,
+        tap_ids: Sequence[int],
+        *,
+        input_device_uids: Sequence[str] = (),
+        drift_compensation_quality: DriftCompensationQuality | None = None,
+    ) -> int:
+        self.aggregate_taps.append(list(tap_ids))
+        self.input_devices.append(tuple(input_device_uids))
+        self.qualities.append(drift_compensation_quality)
+        return super().create_aggregate_for_taps(
+            tap_ids,
+            input_device_uids=input_device_uids,
+            drift_compensation_quality=drift_compensation_quality,
+        )
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["reassigned", "in place"])
+def test_output_paths_changed_between_recordings_receive_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, in_place: bool
+) -> None:
+    first = _paths(tmp_path, 2)
+    retake = [tmp_path / "retake-0.wav", tmp_path / "retake-1.wav"]
+    recorder = _simulated_recorder(monkeypatch, first)
+    recorder.start()
+    recorder.stop()
+    first_take = [path.stat().st_ino for path in first]
+
+    if in_place:
+        recorder.output_paths[:] = retake
+    else:
+        recorder.output_paths = list(retake)
+    recorder.start()
+    recorder.stop()
+
+    assert recorder.output_paths == retake
+    assert all(path.exists() for path in retake)
+    # Saving over the first take would have replaced its files.
+    assert [path.stat().st_ino for path in first] == first_take
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["reassigned", "in place"])
+def test_tap_ids_changed_between_recordings_are_captured_by_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, in_place: bool
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    engine = _RequestLog()
+    recorder._capture_engine = engine
+    recorder.start()
+    recorder.stop()
+
+    if in_place:
+        recorder.tap_ids[:] = [21, 22]
+    else:
+        recorder.tap_ids = [21, 22]
+    engine.tap_reads.clear()
+    recorder.start()
+    recorder.stop()
+
+    assert recorder.tap_ids == [21, 22]
+    assert engine.aggregate_taps == [[11, 12], [21, 22]]
+    # start() reads each tap's format and stop() reads it again.
+    assert engine.tap_reads == [21, 22, 21, 22]
+
+
+def test_input_device_changed_between_recordings_is_captured_by_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(multitrack_module, "_CompositeDriftWatch", _no_drift_watch)
+    recorder = MultitrackAudioRecorder(
+        [11],
+        _paths(tmp_path, 2),
+        input_device_uid="first-microphone",
+        input_stream_count=1,
+    )
+    engine = _RequestLog()
+    recorder._capture_engine = engine
+    recorder.start()
+    recorder.stop()
+
+    recorder.input_device_uid = "second-microphone"
+    recorder.start()
+    recorder.stop()
+
+    assert recorder.input_device_uid == "second-microphone"
+    assert engine.input_devices == [("first-microphone",), ("second-microphone",)]
+
+
+def test_drift_quality_changed_between_recordings_applies_to_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    engine = _RequestLog()
+    recorder._capture_engine = engine
+    recorder.start()
+    recorder.stop()
+
+    recorder.drift_compensation_quality = DriftCompensationQuality.HIGH
+    recorder.start()
+    recorder.stop()
+
+    assert recorder.drift_compensation_quality is DriftCompensationQuality.HIGH
+    assert engine.qualities == [None, DriftCompensationQuality.HIGH]
+
+
 def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None:
     class _QualityCaptureEngine(FakeCaptureEngine):
         quality: DriftCompensationQuality | None = None
