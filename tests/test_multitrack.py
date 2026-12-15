@@ -302,6 +302,46 @@ def test_failed_start_destroys_the_aggregate_once(
     assert recorder.needs_cleanup is False
 
 
+def test_failed_start_leaves_an_aggregate_it_cannot_destroy_to_stop(
+    tmp_path: Path,
+) -> None:
+    class _StubbornAggregateEngine(FakeCaptureEngine):
+        def __init__(self) -> None:
+            super().__init__(_stream_format(), track_count=2)
+            self.destroy_calls: list[int] = []
+            self.destroy_error: OSError | None = OSError("aggregate destroy failed")
+
+        def describe_aggregate_input_streams(
+            self,
+            device_id: int,
+        ) -> list[capture_module._TapStreamFormat]:
+            raise OSError("stream query failed")
+
+        def destroy_aggregate_device(self, device_id: int) -> None:
+            self.destroy_calls.append(device_id)
+            if self.destroy_error is not None:
+                raise self.destroy_error
+
+    engine = _StubbornAggregateEngine()
+    recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
+    recorder._capture_engine = engine
+
+    with pytest.raises(OSError, match="stream query failed") as raised:
+        recorder.start()
+
+    assert engine.destroy_calls == [55]
+    [note] = raised.value.__notes__
+    assert note.startswith("Cleanup failure during multitrack startup:\n")
+    assert note.endswith("OSError: aggregate destroy failed")
+    assert recorder.needs_cleanup is True
+
+    engine.destroy_error = None
+    recorder.stop()
+
+    assert engine.destroy_calls == [55, 55]
+    assert recorder.needs_cleanup is False
+
+
 def test_start_rolls_back_when_the_drain_thread_cannot_start(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
