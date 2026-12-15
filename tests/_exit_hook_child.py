@@ -11,6 +11,7 @@ unhashable subclass whose ``__eq__`` always returns True). SCENARIO is:
 
 - ``end``: exit normally.
 - ``raise``: exit with an uncaught exception.
+- ``dropped``: drop every reference to the recorders, then exit.
 - ``fail``: change the tap format so stop() fails and discards the output.
 - ``hang``: block forever in the first recorder's buffer callback.
 - ``stopping``: exit while another thread is inside stop().
@@ -25,6 +26,7 @@ script simulates that restriction by default unless ``threads`` is passed.
 from __future__ import annotations
 
 import ctypes
+import gc
 import os
 import sys
 import threading
@@ -213,6 +215,11 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
 
     if scenario == "raise":
         raise RuntimeError("script failed before calling stop()")
+    if scenario == "dropped":
+        # From here on only catap itself can still reach the recorders.
+        del recorder, finishing
+        recorders.clear()
+        gc.collect()
     if scenario == "fail":
         engines[0].stream_format = _TapStreamFormat(
             44_100.0,
