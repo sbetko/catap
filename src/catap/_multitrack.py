@@ -814,7 +814,6 @@ class MultitrackAudioRecorder:
             )
             self._aggregate_device_id = aggregate_id
             self._session_owns_aggregate = False
-            cleanup.append(self._cleanup_aggregate_step)
 
             self._apply_stream_formats(
                 self._capture_engine.describe_aggregate_input_streams(aggregate_id),
