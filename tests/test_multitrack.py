@@ -12,10 +12,11 @@ from typing import Any, cast
 
 import pytest
 
+import catap._capture_core as core_module
 import catap._capture_engine as capture_module
-import catap._multitrack as multitrack_module
 from _fakes import CtrlC, FakeCaptureEngine
-from catap._multitrack import MultitrackAudioRecorder, _anchor_output_paths
+from catap._capture_core import _anchor_output_paths
+from catap._multitrack import MultitrackAudioRecorder
 from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeAudioRingStats,
@@ -43,13 +44,15 @@ def _stream_format(sample_rate: float = 48_000.0) -> capture_module._TapStreamFo
 
 
 def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
-    recorder._apply_stream_formats([_stream_format()] * recorder.track_count, 48_000.0)
+    recorder._core._apply_stream_formats(
+        [_stream_format()] * recorder.track_count, 48_000.0
+    )
     output_paths = _anchor_output_paths(recorder.output_paths)
-    for index, worker in enumerate(recorder._workers):
-        worker.start(recorder._make_worker_config(index, output_paths[index]))
-    recorder._reached_recording = True
-    recorder._is_recording = True
-    recorder._lifecycle_state = "recording"
+    for index, worker in enumerate(recorder._core._workers):
+        worker.start(recorder._core._make_worker_config(index, output_paths[index]))
+    recorder._core._reached_recording = True
+    recorder._core._is_recording = True
+    recorder._core._lifecycle_state = "recording"
 
 
 class _UntouchedEngine:
@@ -66,12 +69,12 @@ def _simulated_recorder(
     output_paths: list[Path],
 ) -> MultitrackAudioRecorder:
     """Return a recorder whose real start() and stop() run on a simulated engine."""
-    monkeypatch.setattr(multitrack_module, "_CompositeDriftWatch", _no_drift_watch)
+    monkeypatch.setattr(core_module, "_CompositeDriftWatch", _no_drift_watch)
     recorder = MultitrackAudioRecorder(
         list(range(11, 11 + len(output_paths))),
         output_paths,
     )
-    recorder._capture_engine = FakeCaptureEngine(
+    recorder._core._capture_engine = FakeCaptureEngine(
         _stream_format(),
         track_count=len(output_paths),
     )
@@ -259,7 +262,7 @@ def test_tap_ids_changed_between_recordings_are_captured_by_the_next_one(
 ) -> None:
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
     engine = _RequestLog()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     recorder.start()
     recorder.stop()
 
@@ -280,7 +283,7 @@ def test_tap_ids_changed_between_recordings_are_captured_by_the_next_one(
 def test_input_device_changed_between_recordings_is_captured_by_the_next_one(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(multitrack_module, "_CompositeDriftWatch", _no_drift_watch)
+    monkeypatch.setattr(core_module, "_CompositeDriftWatch", _no_drift_watch)
     recorder = MultitrackAudioRecorder(
         [11],
         _paths(tmp_path, 2),
@@ -288,7 +291,7 @@ def test_input_device_changed_between_recordings_is_captured_by_the_next_one(
         input_stream_count=1,
     )
     engine = _RequestLog()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     recorder.start()
     recorder.stop()
 
@@ -305,7 +308,7 @@ def test_drift_quality_changed_between_recordings_applies_to_the_next_one(
 ) -> None:
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
     engine = _RequestLog()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     recorder.start()
     recorder.stop()
 
@@ -338,8 +341,8 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
         _paths(tmp_path, 2),
         drift_compensation_quality=DriftCompensationQuality.MAXIMUM,
     )
-    recorder._capture_engine = engine
-    recorder._capture_failure_event.set()
+    recorder._core._capture_engine = engine
+    recorder._core._capture_failure_event.set()
 
     with pytest.raises(OSError, match="stop after observing quality"):
         recorder.start()
@@ -405,19 +408,19 @@ def test_failed_start_destroys_the_aggregate_once(
 
     if failing_step == "native_recorder":
         monkeypatch.setattr(
-            multitrack_module,
+            core_module,
             "NativeCoreAudioRecorder",
             fail_native_recorder,
         )
     engine = _FailingEngine()
     recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
 
     with pytest.raises((OSError, ValueError, RuntimeError), match=error_message):
         recorder.start()
 
     assert engine.destroy_calls == [55]
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
 
 
@@ -443,7 +446,7 @@ def test_failed_start_leaves_an_aggregate_it_cannot_destroy_to_stop(
 
     engine = _StubbornAggregateEngine()
     recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
 
     with pytest.raises(OSError, match="stream query failed") as raised:
         recorder.start()
@@ -491,27 +494,27 @@ def test_start_rolls_back_when_the_drain_thread_cannot_start(
             super().close()
 
     abandoned: list[object] = []
-    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", abandoned)
-    monkeypatch.setattr(multitrack_module, "NativeCoreAudioRecorder", _NativeRecorder)
+    monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", abandoned)
+    monkeypatch.setattr(core_module, "NativeCoreAudioRecorder", _NativeRecorder)
     output_paths = _paths(tmp_path, 2)
     recorder = _simulated_recorder(monkeypatch, output_paths)
     engine = _ClosedSessionsEngine()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
 
     with monkeypatch.context() as patch:
-        patch.setattr(multitrack_module, "threading", _ThreadingWithoutNewThreads())
+        patch.setattr(core_module, "threading", _ThreadingWithoutNewThreads())
         with pytest.raises(RuntimeError, match="can't start new thread") as raised:
             recorder.start()
 
     assert not hasattr(raised.value, "__notes__")
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
     [session] = engine.closed_sessions
     assert session.io_proc_destroyed
     assert session.aggregate_device_destroyed
     assert len(native_close_calls) == 1
     assert abandoned == []
-    assert all(worker.thread is None for worker in recorder._workers)
+    assert all(worker.thread is None for worker in recorder._core._workers)
     assert list(tmp_path.iterdir()) == []
 
     # The recorder can start again without a stop() in between.
@@ -572,7 +575,7 @@ def test_drain_rejects_unequal_frame_group() -> None:
         [None, None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
+    recorder._core._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
     native = _ChunkRecorder(
         [
             NativeAudioChunk(b"\x01\x00\x02\x00", 2, 10.0, 0),
@@ -581,7 +584,7 @@ def test_drain_rejects_unequal_frame_group() -> None:
     )
 
     with pytest.raises(RuntimeError, match="unequal frame counts"):
-        recorder._drain_native_recorder(
+        recorder._core._drain_native_recorder(
             cast(Any, native),
             threading.Event(),
         )
@@ -601,9 +604,9 @@ def test_callback_failure_disables_future_callbacks_for_every_track() -> None:
         [None, None],
         on_track_buffer=on_track_buffer,
     )
-    recorder._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
-    first_callback = recorder._make_worker_config(0, None).on_buffer
-    second_callback = recorder._make_worker_config(1, None).on_buffer
+    recorder._core._apply_stream_formats([_stream_format(), _stream_format()], 48_000.0)
+    first_callback = recorder._core._make_worker_config(0, None).on_buffer
+    second_callback = recorder._core._make_worker_config(1, None).on_buffer
     assert first_callback is not None
     assert second_callback is not None
 
@@ -612,7 +615,7 @@ def test_callback_failure_disables_future_callbacks_for_every_track() -> None:
     second_callback(cast(Any, object()))
 
     assert callback_tracks == [0]
-    assert recorder._capture_is_invalid()
+    assert recorder._core._capture_is_invalid()
 
 
 def test_worker_queue_admits_or_drops_whole_group() -> None:
@@ -652,7 +655,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
     )
 
     try:
-        assert recorder._drain_native_recorder(
+        assert recorder._core._drain_native_recorder(
             cast(Any, first_group), threading.Event()
         )
         assert slow_callback_started.wait(timeout=1)
@@ -661,31 +664,31 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
         # Confirm the fast track has returned its reservation while the slow
         # track still owns its only slot.
         deadline = time.monotonic() + 1
-        while not recorder._workers[1].try_reserve_audio_slot():
+        while not recorder._core._workers[1].try_reserve_audio_slot():
             if time.monotonic() >= deadline:
                 pytest.fail("fast track did not return its worker reservation")
             threading.Event().wait(0.001)
-        recorder._workers[1].cancel_reserved_audio_slot()
+        recorder._core._workers[1].cancel_reserved_audio_slot()
 
-        assert recorder._drain_native_recorder(
+        assert recorder._core._drain_native_recorder(
             cast(Any, second_group), threading.Event()
         )
-        assert recorder._capture_is_invalid()
+        assert recorder._core._capture_is_invalid()
         assert recorder.capture_failed is True
     finally:
         release_slow_callback.set()
         worker_errors = [
             error
-            for worker in recorder._workers
+            for worker in recorder._core._workers
             for error in worker.drain_and_collect()
         ]
-        for worker in recorder._workers:
+        for worker in recorder._core._workers:
             worker.finalize(publish=False)
 
     assert len(worker_errors) == 2
     assert all("Dropped 1 audio buffer" in str(error) for error in worker_errors)
     assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
-    assert recorder._accepted_frames == [1, 1]
+    assert recorder._core._accepted_frames == [1, 1]
 
 
 def _last_group() -> list[NativeAudioChunk]:
@@ -756,7 +759,7 @@ def test_drain_delivers_group_landing_after_empty_read() -> None:
     native = _LateCallbackRecorder()
     done_event = threading.Event()
     try:
-        recorder._drain_loop(
+        recorder._core._drain_loop(
             cast(Any, native),
             stop_event,
             threading.Event(),
@@ -765,14 +768,14 @@ def test_drain_delivers_group_landing_after_empty_read() -> None:
     finally:
         worker_errors = [
             error
-            for worker in recorder._workers
+            for worker in recorder._core._workers
             for error in worker.drain_and_collect()
         ]
-        for worker in recorder._workers:
+        for worker in recorder._core._workers:
             worker.finalize(publish=False)
 
     assert done_event.is_set()
-    assert recorder._drain_failures == []
+    assert recorder._core._drain_failures == []
     assert native.queued == []
     assert worker_errors == []
     assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
@@ -794,7 +797,7 @@ def test_drain_abort_skips_final_drain_after_stop() -> None:
     stop_event.set()
     abort_event.set()
 
-    recorder._drain_loop(
+    recorder._core._drain_loop(
         cast(Any, _UnexpectedReadRecorder()),
         stop_event,
         abort_event,
@@ -802,7 +805,7 @@ def test_drain_abort_skips_final_drain_after_stop() -> None:
     )
 
     assert done_event.is_set()
-    assert recorder._drain_failures == []
+    assert recorder._core._drain_failures == []
     assert recorder.capture_failed is False
 
 
@@ -821,7 +824,7 @@ def test_stop_signals_drain_only_after_device_stop() -> None:
         drain_signalled_before_device_stop: bool | None = None
 
         def stop(self, session: capture_module._TapCaptureSession) -> None:
-            stop_event = recorder._drain_stop_event
+            stop_event = recorder._core._drain_stop_event
             self.drain_signalled_before_device_stop = (
                 stop_event is None or stop_event.is_set()
             )
@@ -831,15 +834,15 @@ def test_stop_signals_drain_only_after_device_stop() -> None:
             super().stop(session)
 
     engine = _DeviceStopEngine()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     _start_test_workers(recorder)
-    recorder._capture_session = capture_module._TapCaptureSession(
+    recorder._core._capture_session = capture_module._TapCaptureSession(
         55,
         ctypes.c_void_p(77),
         started=True,
     )
-    recorder._native_recorder = cast(Any, native)
-    recorder._start_drain(cast(Any, native))
+    recorder._core._native_recorder = cast(Any, native)
+    recorder._core._start_drain(cast(Any, native))
 
     recorder.stop()
 
@@ -867,10 +870,10 @@ def test_failed_capture_remains_unpublishable_across_cleanup_retry(
         on_track_buffer=on_track_buffer,
     )
     _start_test_workers(recorder)
-    for worker in recorder._workers:
+    for worker in recorder._core._workers:
         assert worker.enqueue_audio_bytes(b"\x01\x00", 1)
 
-    first_worker = recorder._workers[0]
+    first_worker = recorder._core._workers[0]
     real_discard = first_worker._discard_temporary_output
     monkeypatch.setattr(
         first_worker,
@@ -882,7 +885,7 @@ def test_failed_capture_remains_unpublishable_across_cleanup_retry(
         recorder.stop()
 
     assert recorder.needs_cleanup
-    assert recorder._capture_is_invalid()
+    assert recorder._core._capture_is_invalid()
     assert not any(path.exists() for path in output_paths)
 
     monkeypatch.setattr(first_worker, "_discard_temporary_output", real_discard)
@@ -904,14 +907,14 @@ def test_publication_failure_restores_every_preexisting_destination(
     recorder = MultitrackAudioRecorder([11, 12], output_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
         assert worker.enqueue_audio_bytes(data, 1)
 
     monkeypatch.setattr(
-        recorder._workers[1],
+        recorder._core._workers[1],
         "publish_staged_output",
         lambda: (_ for _ in ()).throw(OSError("second publish failed")),
     )
@@ -934,7 +937,7 @@ def test_successful_publication_commits_every_track_and_removes_backups(
     recorder = MultitrackAudioRecorder([11, 12], output_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
@@ -975,7 +978,7 @@ def test_relative_output_paths_are_anchored_when_recording_starts(
     recorder = MultitrackAudioRecorder([11, 12], relative_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
@@ -1015,13 +1018,13 @@ def test_tracks_use_the_aggregate_sample_rate(
 
     output_paths = _paths(tmp_path, 2)
     recorder = _simulated_recorder(monkeypatch, output_paths)
-    recorder._capture_engine = _MicrophoneClockedEngine(
+    recorder._core._capture_engine = _MicrophoneClockedEngine(
         _stream_format(),
         track_count=2,
     )
 
     recorder.start()
-    for worker in recorder._workers:
+    for worker in recorder._core._workers:
         assert worker.enqueue_audio_bytes(b"\x01\x00" * 441, 441)
     recorder.stop()
 
@@ -1043,13 +1046,15 @@ def test_tracks_share_one_anchor_when_directory_changes_between_workers(
     later_contents = {path: path.read_bytes() for path in later_directory.iterdir()}
     monkeypatch.chdir(start_directory)
     recorder = _simulated_recorder(monkeypatch, relative_paths)
-    first_worker_start = recorder._workers[0].start
+    first_worker_start = recorder._core._workers[0].start
 
     def start_then_change_directory(config: Any) -> None:
         first_worker_start(config)
         monkeypatch.chdir(later_directory)
 
-    monkeypatch.setattr(recorder._workers[0], "start", start_then_change_directory)
+    monkeypatch.setattr(
+        recorder._core._workers[0], "start", start_then_change_directory
+    )
 
     recorder.start()
     recorder.stop()
@@ -1073,13 +1078,13 @@ def test_start_rejects_paths_that_coincide_from_the_start_directory(
         [11, 12],
         [Path("track-1.wav"), later_directory / "track-1.wav"],
     )
-    recorder._capture_engine = cast(Any, _UntouchedEngine())
+    recorder._core._capture_engine = cast(Any, _UntouchedEngine())
     monkeypatch.chdir(later_directory)
 
     with pytest.raises(ValueError, match="tracks 0 and 1 refer to the same"):
         recorder.start()
 
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
     assert (later_directory / "track-1.wav").read_bytes() == b"unrelated track-1.wav"
 
@@ -1110,13 +1115,13 @@ def test_start_interrupted_right_after_its_claim_returns_to_idle(
             raise KeyboardInterrupt
 
     recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
-    recorder._capture_engine = cast(Any, _UntouchedEngine())
-    recorder._capture_failure_event = cast(Any, _InterruptingEvent())
+    recorder._core._capture_engine = cast(Any, _UntouchedEngine())
+    recorder._core._capture_failure_event = cast(Any, _InterruptingEvent())
 
     with pytest.raises(KeyboardInterrupt):
         recorder.start()
 
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
 
 
@@ -1138,7 +1143,7 @@ def test_rollback_restores_anchored_destinations_after_chdir(
     recorder = MultitrackAudioRecorder([11, 12], relative_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
@@ -1148,7 +1153,7 @@ def test_rollback_restores_anchored_destinations_after_chdir(
         raise OSError("second publish failed")
 
     monkeypatch.setattr(
-        recorder._workers[1],
+        recorder._core._workers[1],
         "publish_staged_output",
         fail_second_publish,
     )
@@ -1179,7 +1184,7 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
     recorder = MultitrackAudioRecorder([11, 12], output_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
@@ -1189,7 +1194,7 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
         raise OSError("second publish failed")
 
     monkeypatch.setattr(
-        recorder._workers[1],
+        recorder._core._workers[1],
         "publish_staged_output",
         fail_second_publish,
     )
@@ -1233,7 +1238,7 @@ def test_commit_retries_backup_unlink_without_rolling_back_published_wavs(
     recorder = MultitrackAudioRecorder([11, 12], output_paths)
     _start_test_workers(recorder)
     for worker, data in zip(
-        recorder._workers,
+        recorder._core._workers,
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
@@ -1287,20 +1292,20 @@ def test_stop_retries_bare_aggregate_cleanup_without_losing_id() -> None:
         [None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._capture_engine = engine
-    recorder._aggregate_device_id = 55
-    recorder._lifecycle_state = "cleanup_failed"
+    recorder._core._capture_engine = engine
+    recorder._core._aggregate_device_id = 55
+    recorder._core._lifecycle_state = "cleanup_failed"
 
     with pytest.raises(OSError, match="aggregate cleanup failed"):
         recorder.stop()
 
-    assert recorder._aggregate_device_id == 55
+    assert recorder._core._aggregate_device_id == 55
     assert recorder.needs_cleanup
 
     recorder.stop()
 
     assert engine.destroy_calls == [55, 55]
-    assert recorder._aggregate_device_id is None
+    assert recorder._core._aggregate_device_id is None
     assert recorder.needs_cleanup is False
 
 
@@ -1320,19 +1325,19 @@ def test_stop_retries_drift_watch_close() -> None:
         [None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._drift_watch = cast(Any, watch)
-    recorder._lifecycle_state = "cleanup_failed"
+    recorder._core._drift_watch = cast(Any, watch)
+    recorder._core._lifecycle_state = "cleanup_failed"
 
     with pytest.raises(OSError, match="listener removal failed"):
         recorder.stop()
 
-    assert recorder._drift_watch is watch
+    assert recorder._core._drift_watch is watch
     assert recorder.needs_cleanup
 
     recorder.stop()
 
     assert watch.close_calls == 2
-    assert recorder._drift_watch is None
+    assert recorder._core._drift_watch is None
     assert recorder.needs_cleanup is False
 
 
@@ -1360,7 +1365,7 @@ def test_stop_reports_a_tap_that_disappeared_during_capture(
 ) -> None:
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
     engine = _VanishingTapEngine()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     recorder.start()
     engine.taps_gone = True
 
@@ -1375,10 +1380,10 @@ def test_stop_reports_a_tap_that_disappeared_during_capture(
 def test_retried_stop_finishes_after_the_taps_are_gone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", [])
+    monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", [])
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
     engine = _VanishingTapEngine()
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     recorder.start()
     engine.close_error = OSError("close failed")
     with pytest.raises(OSError, match="close failed"):
@@ -1392,7 +1397,7 @@ def test_retried_stop_finishes_after_the_taps_are_gone(
     recorder.stop()
 
     assert recorder.needs_cleanup is False
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
 
 
 def test_stop_finishes_a_failed_start_after_the_taps_are_gone(
@@ -1402,11 +1407,11 @@ def test_stop_finishes_a_failed_start_after_the_taps_are_gone(
         del session
         raise OSError("device start failed")
 
-    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", [])
+    monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", [])
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
     engine = _VanishingTapEngine()
     monkeypatch.setattr(engine, "start", fail_start)
-    recorder._capture_engine = engine
+    recorder._core._capture_engine = engine
     engine.close_error = OSError("close failed")
     with pytest.raises(OSError, match="device start failed"):
         recorder.start()
@@ -1444,16 +1449,16 @@ def test_native_recorder_is_retained_when_io_proc_is_not_destroyed(
         [None],
         on_track_buffer=lambda track_index, buffer: None,
     )
-    recorder._capture_session = capture_session
-    recorder._native_recorder = cast(Any, native_recorder)
+    recorder._core._capture_session = capture_session
+    recorder._core._native_recorder = cast(Any, native_recorder)
     retained: list[object] = []
-    monkeypatch.setattr(multitrack_module, "_ABANDONED_NATIVE_CAPTURES", retained)
+    monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", retained)
 
-    errors = recorder._release_native_recorder(drain_quiesced=True)
+    errors = recorder._core._release_native_recorder(drain_quiesced=True)
 
     assert len(errors) == 1
     assert "Retained native recorder state" in str(errors[0])
-    assert recorder._native_recorder is None
+    assert recorder._core._native_recorder is None
     assert retained == [(capture_session, native_recorder)]
     assert native_recorder.abandon_calls == 1
 
@@ -1478,14 +1483,14 @@ def test_start_is_undone_before_raising_ctrl_c(
 ) -> None:
     output_paths = _paths(tmp_path, 2)
     recorder = _simulated_recorder(monkeypatch, output_paths)
-    recorder._capture_engine = _InterruptedStartEngine(ctrl_c)
+    recorder._core._capture_engine = _InterruptedStartEngine(ctrl_c)
 
     with pytest.raises(KeyboardInterrupt) as raised:
         recorder.start()
 
     assert not hasattr(raised.value, "__notes__")
     assert recorder.is_recording is False
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
     assert list(tmp_path.iterdir()) == []
 
@@ -1499,13 +1504,13 @@ def test_close_waits_for_a_start_that_a_second_ctrl_c_abandoned(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
 ) -> None:
     recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
-    recorder._capture_engine = _InterruptedStartEngine(ctrl_c, presses=2)
+    recorder._core._capture_engine = _InterruptedStartEngine(ctrl_c, presses=2)
 
     with pytest.raises(KeyboardInterrupt):
         recorder.start()
     recorder.close()
 
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
     assert list(tmp_path.iterdir()) == []
 
@@ -1520,12 +1525,14 @@ def test_stop_publishes_every_track_before_raising_ctrl_c(
 
     output_paths = _paths(tmp_path, 2)
     recorder = _simulated_recorder(monkeypatch, output_paths)
-    recorder._capture_engine = _InterruptedStopEngine(_stream_format(), track_count=2)
+    recorder._core._capture_engine = _InterruptedStopEngine(
+        _stream_format(), track_count=2
+    )
     recorder.start()
 
     with pytest.raises(KeyboardInterrupt):
         recorder.stop()
 
     assert all(path.exists() for path in output_paths)
-    assert recorder._lifecycle_state == "idle"
+    assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
