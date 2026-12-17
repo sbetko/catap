@@ -1,0 +1,631 @@
+"""Tests of ``_CaptureCore`` on a native recorder and an engine the test controls.
+
+They cover the failures the recorder contract tests cannot cause: a drain
+thread that fails or hangs, native recorder state that has to outlive the
+capture, and a ``stop()`` or ``start()`` that leaves cleanup for a later call.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, NoReturn, cast
+
+import pytest
+
+import catap._capture_core as core_module
+import catap._recording_worker as worker_module
+from _fakes import FakeCaptureEngine
+from catap._capture_core import _CaptureCore
+from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
+from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
+from catap._native_coreaudio import (
+    NativeAudioChunk,
+    NativeAudioRingStats,
+    NativeCoreAudioRecorderStats,
+)
+from catap.audio_buffer import AudioBuffer
+from catap.bindings._coreaudio import kAudioObjectSystemObject
+from catap.bindings.tap import AudioTapNotFoundError
+from catap.events import (
+    AudioPropertyEvent,
+    kAudioHardwarePropertyTapList,
+    kAudioTapPropertyFormat,
+)
+
+_MONO = _TapStreamFormat(
+    48_000.0, 1, 16, False, bytes_per_frame=2, is_signed_integer=True
+)
+_STEREO = _TapStreamFormat(
+    48_000.0, 2, 16, False, bytes_per_frame=4, is_signed_integer=True
+)
+_STOP_SUMMARY = "Failed to stop multitrack recording cleanly"
+_RETAINED = (
+    "Retained native recorder state because cleanup did not confirm both "
+    "IOProc destruction and drain quiescence."
+)
+
+
+class _FakeNativeRecorder:
+    """Native recorder whose ring, counters, and lifetime the test controls."""
+
+    def __init__(self, **config: object) -> None:
+        self.config = config
+        self.io_proc_pointer = ctypes.c_void_p(456)
+        self.handle = ctypes.c_void_p(789)
+        self.read_error: BaseException | None = None
+        # Clear it to make the drain thread hang in its next read.
+        self.reads_allowed = threading.Event()
+        self.reads_allowed.set()
+        self.callback_failures = 0
+        self.dropped_chunks = 0
+        self.closed = False
+        self.abandoned = False
+        self._lock = threading.Lock()
+        self._queued: list[NativeAudioChunk] = []
+
+    def deliver(self, tracks: Sequence[bytes], frame_count: int = 1) -> None:
+        """Queue one buffer per track, matching a single IOProc callback."""
+        group = [
+            NativeAudioChunk(data, frame_count, None, index)
+            for index, data in enumerate(tracks)
+        ]
+        with self._lock:
+            self._queued.extend(group)
+
+    def read(self) -> NativeAudioChunk | None:
+        self.reads_allowed.wait()
+        if self.read_error is not None:
+            raise self.read_error
+        with self._lock:
+            return self._queued.pop(0) if self._queued else None
+
+    def stats(self) -> NativeCoreAudioRecorderStats:
+        return NativeCoreAudioRecorderStats(
+            captured_chunks=0,
+            captured_frames=0,
+            callback_failures=self.callback_failures,
+            last_error_status=-3 if self.callback_failures else 0,
+            last_error_name="UNSUPPORTED_AUDIO_LAYOUT"
+            if self.callback_failures
+            else "OK",
+            ring=NativeAudioRingStats(
+                slot_count=0,
+                slot_capacity=0,
+                queued_chunks=0,
+                dropped_chunks=self.dropped_chunks,
+                dropped_frames=32 * self.dropped_chunks,
+                oversized_chunks=0,
+            ),
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+    def abandon(self) -> None:
+        self.abandoned = True
+
+
+class _FakeDriftWatch:
+    def __init__(self, callback: Callable[[AudioPropertyEvent], None]) -> None:
+        self.callback = callback
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Engine(FakeCaptureEngine):
+    """Capture engine whose taps and ``close()`` the test can break."""
+
+    def __init__(self, formats: Sequence[_TapStreamFormat]) -> None:
+        super().__init__(formats[0], track_count=len(formats))
+        self.formats = list(formats)
+        self.tap_reads: list[int] = []
+        self.changed_taps: dict[int, _TapStreamFormat] = {}
+        self.missing_taps: set[int] = set()
+        self.attached: list[tuple[object, object | None]] = []
+        self.sessions: list[_TapCaptureSession] = []
+        self.close_error: OSError | None = None
+        self.failed_close_destroys_io_proc = False
+
+    def describe_tap_stream(self, tap_id: int) -> _TapStreamFormat:
+        self.tap_reads.append(tap_id)
+        if tap_id in self.missing_taps:
+            raise AudioTapNotFoundError(f"Audio tap {tap_id} is no longer available.")
+        return self.changed_taps.get(tap_id, self.stream_format)
+
+    def describe_aggregate_input_streams(
+        self, device_id: int
+    ) -> list[_TapStreamFormat]:
+        del device_id
+        return list(self.formats)
+
+    def attach_io_proc(
+        self,
+        aggregate_device_id: int,
+        callback: object,
+        client_data: object | None = None,
+    ) -> _TapCaptureSession:
+        self.attached.append((callback, client_data))
+        session = super().attach_io_proc(aggregate_device_id, callback, client_data)
+        self.sessions.append(session)
+        return session
+
+    def close(self, session: _TapCaptureSession) -> None:
+        if self.close_error is not None:
+            session.started = False
+            session.io_proc_destroyed = self.failed_close_destroys_io_proc
+            raise self.close_error
+        super().close(session)
+
+
+class _Rig:
+    """A core on a simulated engine, with the fakes it was built on."""
+
+    def __init__(self, core: _CaptureCore, engine: _Engine) -> None:
+        self.core = core
+        self.engine = engine
+        self.natives: list[_FakeNativeRecorder] = []
+        self.watches: list[_FakeDriftWatch] = []
+        # Stands in for the process-lifetime list of native state that Core
+        # Audio may still call into.
+        self.retained: list[object] = []
+
+    @property
+    def native(self) -> _FakeNativeRecorder:
+        return self.natives[-1]
+
+
+_Build = Callable[..., _Rig]
+
+
+@pytest.fixture
+def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
+    """Return a function that builds one core per test, two mono tracks by default."""
+    rigs: list[_Rig] = []
+
+    def build_rig(
+        formats: Sequence[_TapStreamFormat] = (_MONO, _MONO),
+        *,
+        on_track_buffer: Callable[[int, AudioBuffer], None] | None = None,
+        max_pending_buffers: int = 4,
+    ) -> _Rig:
+        core = _CaptureCore(
+            tap_ids=list(range(11, 11 + len(formats))),
+            output_paths=[
+                tmp_path / f"track-{index}.wav" for index in range(len(formats))
+            ],
+            on_track_buffer=on_track_buffer,
+            max_pending_buffers=max_pending_buffers,
+            input_device_uid=None,
+            input_stream_count=0,
+            drift_compensation_quality=None,
+        )
+        engine = _Engine(formats)
+        core._capture_engine = engine
+        rig = _Rig(core, engine)
+
+        def make_native_recorder(**config: object) -> _FakeNativeRecorder:
+            rig.natives.append(_FakeNativeRecorder(**config))
+            return rig.native
+
+        def make_drift_watch(
+            tap_ids: Sequence[int],
+            callback: Callable[[AudioPropertyEvent], None],
+        ) -> _FakeDriftWatch:
+            del tap_ids
+            rig.watches.append(_FakeDriftWatch(callback))
+            return rig.watches[-1]
+
+        monkeypatch.setattr(
+            core_module, "NativeCoreAudioRecorder", make_native_recorder
+        )
+        monkeypatch.setattr(core_module, "_CompositeDriftWatch", make_drift_watch)
+        monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", rig.retained)
+        rigs.append(rig)
+        return rig
+
+    yield build_rig
+    # Stop what a failed test left running so it cannot outlive the test.
+    for rig in rigs:
+        rig.engine.close_error = None
+        for native in rig.natives:
+            native.reads_allowed.set()
+        with contextlib.suppress(BaseException):
+            rig.core.close()
+
+
+class _ThreadingWithoutNewThreads:
+    """Fake ``threading`` module whose threads fail to start."""
+
+    class Thread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(threading, name)
+
+
+class _ImpatientJoin:
+    """Wraps the drain thread so that ``stop()`` gives up on it at once."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        self._thread = thread
+        self.ident = thread.ident
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        del timeout
+        self._thread.join(0.01)
+
+
+def _raise(error: BaseException) -> Callable[..., NoReturn]:
+    def fail(*args: object, **kwargs: object) -> NoReturn:
+        del args, kwargs
+        raise error
+
+    return fail
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition was not met in time"
+        time.sleep(0.001)
+
+
+def _names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.iterdir())
+
+
+def test_stop_reports_a_drain_that_failed(build: _Build, tmp_path: Path) -> None:
+    rig = build()
+    rig.core.start()
+    # SystemExit, because the drain thread must report whatever ends it.
+    failure = SystemExit("native read exited")
+    rig.native.read_error = failure
+
+    assert rig.core.wait_for_capture_failure(timeout=5) is True
+    assert rig.core.is_recording is True
+    with pytest.raises(RuntimeError) as raised:
+        rig.core.stop()
+
+    assert str(raised.value) == "Native recorder drain failed: native read exited"
+    assert raised.value.__cause__ is failure
+    assert raised.value.__notes__ == [_STOP_SUMMARY]
+    assert rig.core.needs_cleanup is False
+    assert rig.native.closed
+    assert _names(tmp_path) == []
+
+
+def test_stop_gives_up_on_a_drain_thread_that_does_not_stop(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build()
+    rig.core.start()
+    drain_thread = rig.core._drain_thread
+    assert drain_thread is not None
+    rig.native.reads_allowed.clear()
+    rig.core._drain_thread = cast(Any, _ImpatientJoin(drain_thread))
+
+    with pytest.raises(RuntimeError) as raised:
+        rig.core.stop()
+
+    assert str(raised.value) == "Native recorder drain did not stop"
+    assert rig.core.is_recording is False
+    assert rig.core.capture_failed is True
+    assert rig.core.needs_cleanup is True
+    assert rig.core._lifecycle_state == "cleanup_failed"
+    # The thread can still read the native ring, so the ring is never freed.
+    assert rig.native.abandoned
+    assert not rig.native.closed
+    assert _names(tmp_path) == []
+
+    rig.native.reads_allowed.set()
+    drain_thread.join(timeout=5)
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+    assert rig.core._lifecycle_state == "idle"
+    assert _names(tmp_path) == []
+
+
+def test_stop_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
+    build: _Build,
+) -> None:
+    rig = build()
+    rig.core.start()
+    rig.engine.close_error = OSError("IOProc cleanup failed")
+
+    with pytest.raises(OSError, match="IOProc cleanup failed") as raised:
+        rig.core.stop()
+
+    [session] = rig.engine.sessions
+    assert raised.value.__notes__[0] == _STOP_SUMMARY
+    assert any(_RETAINED in note for note in raised.value.__notes__)
+    assert rig.native.abandoned
+    assert not rig.native.closed
+    assert rig.retained == [(session, rig.native)]
+    assert rig.core.needs_cleanup is True
+    assert rig.core._lifecycle_state == "cleanup_failed"
+
+    rig.engine.close_error = None
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+    assert rig.retained == [(session, rig.native)]
+
+
+def test_stop_frees_native_state_once_the_io_proc_is_destroyed(build: _Build) -> None:
+    rig = build()
+    rig.core.start()
+    rig.engine.close_error = OSError("aggregate destroy failed")
+    rig.engine.failed_close_destroys_io_proc = True
+
+    with pytest.raises(OSError, match="aggregate destroy failed") as raised:
+        rig.core.stop()
+
+    assert raised.value.__notes__ == [_STOP_SUMMARY]
+    assert rig.native.closed
+    assert not rig.native.abandoned
+    assert rig.retained == []
+    # The aggregate is still there for the next stop() to destroy.
+    assert rig.core.needs_cleanup is True
+
+    rig.engine.close_error = None
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+
+
+def test_failed_start_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build()
+    monkeypatch.setattr(rig.engine, "start", _raise(OSError("device start failed")))
+    rig.engine.close_error = OSError("IOProc cleanup failed")
+
+    with pytest.raises(OSError, match="device start failed") as raised:
+        rig.core.start()
+
+    [session] = rig.engine.sessions
+    first_note, second_note = raised.value.__notes__
+    assert first_note.startswith("Cleanup failure during multitrack startup:\n")
+    assert first_note.endswith("OSError: IOProc cleanup failed")
+    assert _RETAINED in second_note
+    assert rig.native.abandoned
+    assert not rig.native.closed
+    assert rig.retained == [(session, rig.native)]
+    assert rig.core.needs_cleanup is True
+    assert rig.core._lifecycle_state == "cleanup_failed"
+
+    rig.engine.close_error = None
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+
+
+@pytest.mark.parametrize(
+    ("formats", "config"),
+    [
+        (
+            [_STEREO],
+            {
+                "slot_count": 4,
+                "slot_capacity": 4 * _NATIVE_SLOT_FRAME_CAPACITY,
+                "expected_channel_count": [2],
+                "bytes_per_frame": [4],
+            },
+        ),
+        (
+            [_MONO, _STEREO],
+            {
+                # One slot per track for each of the four pending buffers,
+                # each big enough for the widest track.
+                "slot_count": 8,
+                "slot_capacity": 4 * _NATIVE_SLOT_FRAME_CAPACITY,
+                "expected_channel_count": [1, 2],
+                "bytes_per_frame": [2, 4],
+            },
+        ),
+    ],
+)
+def test_native_recorder_is_sized_for_its_tracks_and_attached_as_the_io_proc(
+    build: _Build,
+    formats: list[_TapStreamFormat],
+    config: dict[str, object],
+) -> None:
+    rig = build(formats, max_pending_buffers=4)
+
+    rig.core.start()
+
+    assert rig.native.config == config
+    assert rig.engine.attached == [(rig.native.io_proc_pointer, rig.native.handle)]
+    rig.core.stop()
+    assert rig.native.closed
+    assert not rig.native.abandoned
+
+
+@pytest.mark.parametrize(
+    ("counter", "message"),
+    [
+        (
+            "callback_failures",
+            "Native CoreAudio callback rejected 2 audio buffer group(s); last "
+            "error UNSUPPORTED_AUDIO_LAYOUT (-3).",
+        ),
+        (
+            "dropped_chunks",
+            "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
+            "the track workers.",
+        ),
+    ],
+)
+def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
+    build: _Build, tmp_path: Path, counter: str, message: str
+) -> None:
+    rig = build()
+    rig.core.start()
+
+    setattr(rig.native, counter, 2)
+
+    assert rig.core.wait_for_capture_failure(timeout=5) is True
+    assert rig.core.is_recording is True
+    with pytest.raises(RuntimeError) as raised:
+        rig.core.stop()
+    assert str(raised.value) == message
+    assert raised.value.__notes__ == [_STOP_SUMMARY]
+    assert rig.core.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_stop_is_refused_inside_on_track_buffer(build: _Build) -> None:
+    refusals: dict[int, str] = {}
+
+    def on_track_buffer(track_index: int, buffer: AudioBuffer) -> None:
+        del buffer
+        try:
+            rig.core.stop()
+        except RuntimeError as exc:
+            refusals[track_index] = str(exc)
+
+    rig = build(on_track_buffer=on_track_buffer)
+    rig.core.start()
+
+    rig.native.deliver([b"\x01\x00", b"\x02\x00"])
+    _wait_until(lambda: len(refusals) == 2)
+
+    refusal = (
+        "Cannot call stop() from an on_track_buffer callback; signal the owning "
+        "thread with threading.Event and call stop() there instead"
+    )
+    assert refusals == {0: refusal, 1: refusal}
+    assert rig.core.is_recording is True
+    rig.core.stop()
+    assert rig.core.needs_cleanup is False
+
+
+def test_stop_that_raises_unexpectedly_can_be_retried(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build()
+    rig.core.start()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.core, "_stop_drain", _raise(RuntimeError("unexpected")))
+        with pytest.raises(RuntimeError, match="unexpected"):
+            rig.core.stop()
+
+    assert rig.core.is_recording is False
+    assert rig.core.needs_cleanup is True
+    assert rig.core._lifecycle_state == "cleanup_failed"
+
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+    assert rig.core._lifecycle_state == "idle"
+
+
+def test_stop_finishes_a_start_that_left_a_temporary_file(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker_module, "threading", _ThreadingWithoutNewThreads())
+        patch.setattr(
+            rig.core._workers[0],
+            "_unlink_path",
+            _raise(PermissionError("unlink denied")),
+        )
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            rig.core.start()
+
+    assert rig.core.needs_cleanup is True
+    assert rig.core._lifecycle_state == "cleanup_failed"
+    assert len(_names(tmp_path)) == 1
+
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_each_track_is_silent_until_it_delivers_a_nonzero_sample(
+    build: _Build,
+) -> None:
+    rig = build()
+    rig.core.start()
+    assert rig.core.track_captured_only_silence == (True, True)
+
+    rig.native.deliver([b"\x00\x00", b"\x01\x00"])
+    _wait_until(lambda: rig.core.track_captured_only_silence == (True, False))
+
+    assert rig.core.captured_only_silence is False
+    rig.core.stop()
+    assert rig.core.track_captured_only_silence == (True, False)
+
+    # The next recording starts silent again.
+    rig.core.start()
+    assert rig.core.track_captured_only_silence == (True, True)
+    assert rig.core.captured_only_silence is True
+    rig.core.stop()
+
+
+def test_format_event_rechecks_only_the_tap_it_names(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build()
+    rig.core.start()
+    [watch] = rig.watches
+    rig.engine.changed_taps[12] = replace(_MONO, sample_rate=44_100.0)
+    rig.engine.tap_reads.clear()
+
+    watch.callback(AudioPropertyEvent(object_id=12, selector=kAudioTapPropertyFormat))
+
+    assert rig.engine.tap_reads == [12]
+    assert rig.core.capture_failed is True
+    assert rig.core.is_recording is True
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Tap 12 stream format changed during capture \(started as .*"
+        r"sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\); discarding output\n",
+    ):
+        rig.core.stop()
+    assert watch.closed
+    assert rig.core.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_tap_list_event_finds_the_tap_that_disappeared(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build()
+    rig.core.start()
+    [watch] = rig.watches
+    rig.engine.missing_taps.add(12)
+    rig.engine.tap_reads.clear()
+
+    watch.callback(
+        AudioPropertyEvent(
+            object_id=kAudioObjectSystemObject,
+            selector=kAudioHardwarePropertyTapList,
+        )
+    )
+
+    assert rig.engine.tap_reads == [11, 12]
+    assert rig.core.capture_failed is True
+    assert rig.core.is_recording is True
+    with pytest.raises(RuntimeError) as raised:
+        rig.core.stop()
+    assert str(raised.value) == "Tap 12 disappeared during capture; discarding output"
+    assert rig.core.needs_cleanup is False
+    assert _names(tmp_path) == []
