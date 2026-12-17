@@ -293,11 +293,11 @@ class _TapCaptureEngine:
         input_device_uids: Sequence[str] = (),
         drift_compensation_quality: DriftCompensationQuality | None = None,
     ) -> int:
-        """Create the private aggregate device for a multi-track capture."""
+        """Create the private aggregate device for a capture of these taps."""
         tap_uids = [self.resolve_tap_uid(tap_id) for tap_id in tap_ids]
         return _create_aggregate_device(
             tap_uids,
-            "catap Multitrack Recording Device",
+            "catap Recording Device",
             input_device_uids=input_device_uids,
             drift_compensation_quality=drift_compensation_quality,
         )

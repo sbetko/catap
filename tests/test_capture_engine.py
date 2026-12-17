@@ -126,6 +126,41 @@ def test_aggregate_rejects_non_enum_drift_quality(quality: object) -> None:
         )
 
 
+def test_create_aggregate_for_taps_names_the_device_and_passes_its_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, ...]] = []
+
+    def create_aggregate_device(
+        tap_uids: list[str], name: str, **options: object
+    ) -> int:
+        calls.append((tap_uids, name, options))
+        return 55
+
+    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: f"tap-{tap_id}")
+    monkeypatch.setattr(
+        capture_module, "_create_aggregate_device", create_aggregate_device
+    )
+
+    device_id = capture_module._TapCaptureEngine().create_aggregate_for_taps(
+        [11, 12],
+        input_device_uids=["microphone"],
+        drift_compensation_quality=DriftCompensationQuality.HIGH,
+    )
+
+    assert device_id == 55
+    assert calls == [
+        (
+            ["tap-11", "tap-12"],
+            "catap Recording Device",
+            {
+                "input_device_uids": ["microphone"],
+                "drift_compensation_quality": DriftCompensationQuality.HIGH,
+            },
+        )
+    ]
+
+
 def test_destroy_aggregate_device_accepts_already_destroyed_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,13 +1,13 @@
-"""Synchronized multi-track capture through one aggregate device.
+"""Capture one or more tracks through a shared aggregate device.
 
-One aggregate device combines several taps (and optionally one hardware
-input device) so every track shares a single clock. The native IOProc
-queues each callback's buffers as an atomic group tagged with a buffer
-index, and one background worker per track turns its stream into a WAV
-file or callback feed.
+A single aggregate device combines the taps (and optionally a hardware
+input device) so every track shares a clock. The native IOProc queues
+each callback's buffers as an atomic group tagged with a buffer index,
+and a background worker per track turns its stream into a WAV file or
+callback feed.
 
 Track order matches the aggregate's input stream order: the input device's
-streams first (when present), then taps in creation order.
+streams first (when present), then taps in ``tap_ids`` order.
 """
 
 from __future__ import annotations
@@ -35,7 +35,11 @@ from catap._capture_support import (
     _native_recorder_stat_errors,
     _validate_tap_stream_format,
 )
-from catap._native_coreaudio import NativeAudioChunk, NativeCoreAudioRecorder
+from catap._native_coreaudio import (
+    NativeAudioChunk,
+    NativeCoreAudioRecorder,
+    NativeCoreAudioRecorderStats,
+)
 from catap._recording_support import (
     _add_secondary_failure,
     _combine_errors,
@@ -485,9 +489,7 @@ class _CaptureCore:
             )
         frame_count = group[0].frame_count
         if frame_count <= 0:
-            raise RuntimeError(
-                "Native recorder reported a non-positive multitrack frame count"
-            )
+            raise RuntimeError("Native recorder reported a non-positive frame count")
         sample_time = group[0].input_sample_time
         if sample_time is not None and not math.isfinite(sample_time):
             raise RuntimeError(
@@ -577,17 +579,26 @@ class _CaptureCore:
             record_failure=record_failure,
         )
 
+    def _native_stat_errors(
+        self,
+        stats: NativeCoreAudioRecorderStats,
+    ) -> list[RuntimeError]:
+        """Describe nonzero native counters in terms of this capture's tracks."""
+        one_track = self.track_count == 1
+        return _native_recorder_stat_errors(
+            stats,
+            rejected_unit="audio buffer(s)" if one_track else "audio buffer group(s)",
+            drop_destination=(
+                "the background worker" if one_track else "the track workers"
+            ),
+        )
+
     def _poll_native_capture_failure(
         self,
         native_recorder: NativeCoreAudioRecorder,
     ) -> None:
         """Wake the owner when native group or ring counters turn nonzero."""
-        errors = _native_recorder_stat_errors(
-            native_recorder.stats(),
-            rejected_unit="audio buffer group(s)",
-            drop_destination="the track workers",
-        )
-        if errors:
+        if self._native_stat_errors(native_recorder.stats()):
             self._mark_capture_invalid()
 
     def _start_drain(self, native_recorder: NativeCoreAudioRecorder) -> None:
@@ -603,7 +614,7 @@ class _CaptureCore:
                 self._drain_abort_event,
                 self._drain_done_event,
             ),
-            name="catap-multitrack-drain",
+            name="catap-native-audio-drain",
             daemon=True,
         )
         self._drain_thread = thread
@@ -670,15 +681,7 @@ class _CaptureCore:
         ]
 
     def start(self) -> None:
-        """Start the multi-track capture.
-
-        Raises:
-            OSError: If Core Audio objects cannot be created or started
-            RuntimeError: If already recording or cleanup is pending
-            ValueError: If two output paths resolve to the same file
-            UnsupportedTapFormatError: If any track's stream format is not
-                a supported PCM layout
-        """
+        """Start the capture, undoing the start if Ctrl-C arrives during it."""
         self._shield.run(self._start, undo=self.undo_start)
 
     def undo_start(self) -> None:
@@ -783,20 +786,20 @@ class _CaptureCore:
                 except BaseException as cleanup_exc:
                     _add_secondary_failure(
                         exc,
-                        "Cleanup failure during multitrack startup",
+                        "Cleanup failure during recorder startup",
                         cleanup_exc,
                     )
             close_errors = self._close_capture_session()
             for cleanup_exc in close_errors:
                 _add_secondary_failure(
                     exc,
-                    "Cleanup failure during multitrack startup",
+                    "Cleanup failure during recorder startup",
                     cleanup_exc,
                 )
             for cleanup_exc in self._release_native_recorder(self._drain_is_quiesced()):
                 _add_secondary_failure(
                     exc,
-                    "Cleanup failure during multitrack startup",
+                    "Cleanup failure during recorder startup",
                     cleanup_exc,
                 )
             raise
@@ -1069,16 +1072,7 @@ class _CaptureCore:
         ]
 
     def stop(self) -> None:
-        """Stop the capture, finalizing every track's output together.
-
-        Any failure — a dropped buffer group, a tap format change, a native
-        callback rejection, a worker error — discards every track instead
-        of publishing a desynchronized or partial session.
-
-        Raises:
-            OSError: If Core Audio cleanup fails
-            RuntimeError: If not recording, or the capture must be discarded
-        """
+        """Stop the capture, finalizing every track's output together."""
         self._shield.run(self._stop)
 
     def _stop(self) -> None:
@@ -1194,11 +1188,7 @@ class _CaptureCore:
                     publish = False
                     self._mark_capture_invalid()
                 else:
-                    native_errors = _native_recorder_stat_errors(
-                        stats,
-                        rejected_unit="audio buffer group(s)",
-                        drop_destination="the track workers",
-                    )
+                    native_errors = self._native_stat_errors(stats)
                     if native_errors:
                         errors.extend(native_errors)
                         publish = False
@@ -1251,7 +1241,7 @@ class _CaptureCore:
                         self._must_discard = False
 
         if errors:
-            raise _combine_errors("Failed to stop multitrack recording cleanly", errors)
+            raise _combine_errors("Failed to stop recording cleanly", errors)
 
     @property
     def is_recording(self) -> bool:
@@ -1306,12 +1296,7 @@ class _CaptureCore:
 
     @property
     def track_captured_only_silence(self) -> tuple[bool, ...]:
-        """Per-track silence flags, in track order.
-
-        A silent tap track alongside a live microphone track usually means
-        System Audio Recording permission is missing while microphone
-        permission is granted.
-        """
+        """Per-track silence flags, in track order."""
         with self._stats_lock:
             return tuple(not has_audio for has_audio in self._track_has_audio)
 
