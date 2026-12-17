@@ -189,9 +189,13 @@ class MultitrackAudioRecorder:
     def stop(self) -> None:
         """Stop the capture, finalizing every track's output together.
 
-        Any failure — a dropped buffer group, a tap format change, a native
-        callback rejection, a worker error — discards every track instead
-        of publishing a desynchronized or partial session.
+        Any capture failure — a dropped buffer group, a tap format change, a
+        native callback rejection, a worker error — discards every track
+        instead of publishing a desynchronized or partial session.
+
+        Failing to release Core Audio objects after the capture has ended
+        discards nothing: the tracks are saved, and this method raises with
+        ``needs_cleanup`` still true. Call it again to retry the cleanup.
 
         Raises:
             OSError: If Core Audio cleanup fails
