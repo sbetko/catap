@@ -8,9 +8,12 @@ from typing import Any, cast
 
 import pytest
 
+import catap._capture_support as support_module
 import catap.bindings.process as process_module
 import catap.session as session_module
-from _fakes import CtrlC
+from _fakes import CtrlC, FakeCaptureEngine
+from catap._capture_engine import _TapCaptureSession
+from catap._multitrack import MultitrackAudioRecorder
 from catap.audio_buffer import AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.device import AudioDeviceStream
@@ -18,6 +21,7 @@ from catap.bindings.process import AmbiguousAudioProcessError, AudioProcess
 from catap.bindings.tap import AudioTap, AudioTapNotFoundError
 from catap.bindings.tap_description import TapDescription, TapMuteBehavior
 from catap.drift import DriftCompensationQuality
+from catap.recorder import AudioRecorder
 
 
 class _FakeTapDescription:
@@ -2018,6 +2022,137 @@ def test_multitrack_session_start_is_undone_before_raising_ctrl_c(
     assert session.is_recording is False
     assert backend.destroyed_tap_ids == [101, 102]
     assert session.tap_ids == []
+
+
+class _CtrlCAtDeviceStart(FakeCaptureEngine):
+    """Capture engine on which Ctrl-C arrives while the device is starting."""
+
+    def __init__(self, ctrl_c: CtrlC, track_count: int) -> None:
+        super().__init__(track_count=track_count)
+        self._ctrl_c = ctrl_c
+        self.sessions: list[_TapCaptureSession] = []
+
+    def attach_io_proc(
+        self,
+        aggregate_device_id: int,
+        callback: object,
+        client_data: object | None = None,
+    ) -> _TapCaptureSession:
+        session = super().attach_io_proc(aggregate_device_id, callback, client_data)
+        self.sessions.append(session)
+        return session
+
+    def start(self, session: _TapCaptureSession) -> None:
+        self._ctrl_c.send()
+        super().start(session)
+
+    @property
+    def released(self) -> bool:
+        """True when the device this engine opened is stopped and destroyed."""
+        (session,) = self.sessions
+        return (
+            not session.started
+            and session.io_proc_destroyed
+            and session.aggregate_device_destroyed
+        )
+
+
+class _OwnRecordersBackend:
+    """Session backend that builds catap's own recorders on one capture engine."""
+
+    def __init__(self, engine: FakeCaptureEngine) -> None:
+        self.engine = engine
+        self.live_tap_ids: list[int] = []
+        self._next_tap_id = 101
+
+    def create_process_tap(self, description: object) -> int:
+        del description
+        self.live_tap_ids.append(self._next_tap_id)
+        self._next_tap_id += 1
+        return self.live_tap_ids[-1]
+
+    def destroy_process_tap(self, tap_id: int) -> None:
+        self.live_tap_ids.remove(tap_id)
+
+    def create_recorder(
+        self, tap_id: int, output_path: Path | None, **options: Any
+    ) -> AudioRecorder:
+        recorder = AudioRecorder(tap_id, output_path, **options)
+        recorder._capture_engine = self.engine
+        return recorder
+
+    def create_multitrack_recorder(
+        self, tap_ids: list[int], output_paths: list[Path | None], **options: Any
+    ) -> MultitrackAudioRecorder:
+        recorder = MultitrackAudioRecorder(tap_ids, output_paths, **options)
+        recorder._core._capture_engine = self.engine
+        return recorder
+
+
+def _no_property_watch(*args: object) -> None:
+    del args
+    raise OSError("simulated capture registers no Core Audio listeners")
+
+
+def test_ctrl_c_during_session_start_discards_the_capture_its_recorder_started(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    monkeypatch.setattr(support_module, "AudioPropertyWatch", _no_property_watch)
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    engine = _CtrlCAtDeviceStart(ctrl_c, track_count=1)
+    backend = _OwnRecordersBackend(engine)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        output_path,
+        _backend=cast(Any, backend),
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        session.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert session.is_recording is False
+    assert session.needs_cleanup is False
+    assert engine.released
+    assert backend.live_tap_ids == []
+    # The recorder had started. Its stop() would have saved an empty recording.
+    assert output_path.read_bytes() == b"earlier recording"
+    assert [path.name for path in tmp_path.iterdir()] == ["recording.wav"]
+
+
+def test_ctrl_c_during_multitrack_session_start_discards_every_track(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    monkeypatch.setattr(support_module, "AudioPropertyWatch", _no_property_watch)
+    output_paths = [tmp_path / "track-0.wav", tmp_path / "track-1.wav"]
+    for path in output_paths:
+        path.write_bytes(b"earlier recording")
+    engine = _CtrlCAtDeviceStart(ctrl_c, track_count=2)
+    backend = _OwnRecordersBackend(engine)
+    session = session_module.MultitrackRecordingSession(
+        [
+            cast(TapDescription, _FakeTapDescription([11])),
+            cast(TapDescription, _FakeTapDescription([12])),
+        ],
+        output_paths,
+        _backend=cast(Any, backend),
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        session.start()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert session.is_recording is False
+    assert session.needs_cleanup is False
+    assert engine.released
+    assert backend.live_tap_ids == []
+    # The recorder had started. Its stop() would have saved two empty tracks.
+    assert [path.read_bytes() for path in output_paths] == [b"earlier recording"] * 2
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "track-0.wav",
+        "track-1.wav",
+    ]
 
 
 @pytest.mark.parametrize("call", ["stop", "close"])
