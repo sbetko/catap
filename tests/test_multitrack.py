@@ -457,7 +457,7 @@ def test_failed_start_leaves_an_aggregate_it_cannot_destroy_to_stop(
 
     assert engine.destroy_calls == [55]
     [note] = raised.value.__notes__
-    assert note.startswith("Cleanup failure during multitrack startup:\n")
+    assert note.startswith("Cleanup failure during recorder startup:\n")
     assert note.endswith("OSError: aggregate destroy failed")
     assert recorder.needs_cleanup is True
 

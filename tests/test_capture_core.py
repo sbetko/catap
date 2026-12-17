@@ -44,7 +44,7 @@ _MONO = _TapStreamFormat(
 _STEREO = _TapStreamFormat(
     48_000.0, 2, 16, False, bytes_per_frame=4, is_signed_integer=True
 )
-_STOP_SUMMARY = "Failed to stop multitrack recording cleanly"
+_STOP_SUMMARY = "Failed to stop recording cleanly"
 _RETAINED = (
     "Retained native recorder state because cleanup did not confirm both "
     "IOProc destruction and drain quiescence."
@@ -398,7 +398,7 @@ def test_failed_start_keeps_native_state_alive_when_the_io_proc_is_not_destroyed
 
     [session] = rig.engine.sessions
     first_note, second_note = raised.value.__notes__
-    assert first_note.startswith("Cleanup failure during multitrack startup:\n")
+    assert first_note.startswith("Cleanup failure during recorder startup:\n")
     assert first_note.endswith("OSError: IOProc cleanup failed")
     assert _RETAINED in second_note
     assert rig.native.abandoned
@@ -455,24 +455,48 @@ def test_native_recorder_is_sized_for_its_tracks_and_attached_as_the_io_proc(
 
 
 @pytest.mark.parametrize(
-    ("counter", "message"),
+    ("formats", "counter", "message"),
     [
         (
+            [_MONO],
+            "callback_failures",
+            "Native CoreAudio callback rejected 2 audio buffer(s); last error "
+            "UNSUPPORTED_AUDIO_LAYOUT (-3).",
+        ),
+        (
+            [_MONO],
+            "dropped_chunks",
+            "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
+            "the background worker.",
+        ),
+        (
+            [_MONO, _MONO],
             "callback_failures",
             "Native CoreAudio callback rejected 2 audio buffer group(s); last "
             "error UNSUPPORTED_AUDIO_LAYOUT (-3).",
         ),
         (
+            [_MONO, _MONO],
             "dropped_chunks",
             "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
             "the track workers.",
         ),
     ],
+    ids=[
+        "one track, rejected",
+        "one track, dropped",
+        "two tracks, rejected",
+        "two tracks, dropped",
+    ],
 )
 def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
-    build: _Build, tmp_path: Path, counter: str, message: str
+    build: _Build,
+    tmp_path: Path,
+    formats: list[_TapStreamFormat],
+    counter: str,
+    message: str,
 ) -> None:
-    rig = build()
+    rig = build(formats)
     rig.core.start()
 
     setattr(rig.native, counter, 2)
@@ -485,6 +509,17 @@ def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
     assert raised.value.__notes__ == [_STOP_SUMMARY]
     assert rig.core.needs_cleanup is False
     assert _names(tmp_path) == []
+
+
+def test_drain_thread_has_the_name_that_thread_dumps_show(build: _Build) -> None:
+    rig = build()
+    rig.core.start()
+
+    drain_thread = rig.core._drain_thread
+
+    assert drain_thread is not None
+    assert drain_thread.name == "catap-native-audio-drain"
+    rig.core.stop()
 
 
 def test_stop_is_refused_inside_on_track_buffer(build: _Build) -> None:
