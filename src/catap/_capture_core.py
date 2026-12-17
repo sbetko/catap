@@ -1145,9 +1145,12 @@ class _CaptureCore:
             # per-track format property to listen on; re-read the aggregate's
             # stream layout before it is destroyed so a mid-capture change
             # (for example a microphone sample-rate switch) discards the
-            # session instead of publishing silently drifted tracks.
+            # session instead of publishing silently drifted tracks. Only the
+            # stop() that ends the capture checks here. A retry is only
+            # finishing earlier cleanup, and the aggregate may have changed.
             if (
                 publish
+                and capture_was_started
                 and self._aggregate_device_id is not None
                 and self._stream_formats
             ):
@@ -1194,16 +1197,11 @@ class _CaptureCore:
                         publish = False
                         self._mark_capture_invalid()
 
-            capture_close_errors = self._close_capture_session()
-            if capture_close_errors:
-                errors.extend(capture_close_errors)
-                publish = False
-                self._mark_capture_invalid()
-            native_release_errors = self._release_native_recorder(drain_quiesced)
-            if native_release_errors:
-                errors.extend(native_release_errors)
-                publish = False
-                self._mark_capture_invalid()
+            # Failing to close the capture does not discard the recording. If
+            # it is still worth publishing here, the device has stopped and
+            # every track already holds all of its audio.
+            errors.extend(self._close_capture_session())
+            errors.extend(self._release_native_recorder(drain_quiesced))
 
             worker_errors: list[BaseException] = []
             for worker in self._workers:

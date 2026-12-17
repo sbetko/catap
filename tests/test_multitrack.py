@@ -1430,6 +1430,166 @@ def test_stop_finishes_a_failed_start_after_the_taps_are_gone(
     assert list(tmp_path.iterdir()) == []
 
 
+def _start_with_one_frame_per_track(
+    monkeypatch: pytest.MonkeyPatch, output_paths: list[Path]
+) -> tuple[MultitrackAudioRecorder, _VanishingTapEngine]:
+    """Start a simulated two-track capture and give each track one frame."""
+    monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", [])
+    recorder = _simulated_recorder(monkeypatch, output_paths)
+    engine = _VanishingTapEngine()
+    recorder._core._capture_engine = engine
+    recorder.start()
+    for index, worker in enumerate(recorder._core._workers):
+        assert worker.enqueue_audio_bytes(bytes([index + 1, 0]), 1)
+    return recorder, engine
+
+
+def _saved_frames(output_paths: list[Path]) -> list[bytes]:
+    frames: list[bytes] = []
+    for path in output_paths:
+        with wave.open(str(path), "rb") as wav_file:
+            frames.append(wav_file.readframes(wav_file.getnframes()))
+    return frames
+
+
+def _file_identity(path: Path) -> tuple[int, int, bytes]:
+    """Return what changes if a file is replaced or rewritten."""
+    path_stat = path.stat()
+    return path_stat.st_ino, path_stat.st_mtime_ns, path.read_bytes()
+
+
+def test_stop_that_cannot_close_the_capture_saves_every_track(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    failure = OSError("close failed")
+    engine.close_error = failure
+
+    with pytest.raises(OSError, match="close failed") as raised:
+        recorder.stop()
+
+    assert raised.value is failure
+    assert failure.__notes__[0] == "Failed to stop recording cleanly"
+    # The IOProc may still run, so the native recorder had to be kept alive.
+    assert any("Retained native recorder state" in note for note in failure.__notes__)
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is True
+    assert recorder.capture_failed is False
+    assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == output_paths
+
+
+@pytest.mark.parametrize("finish", ["stop", "close"])
+def test_cleanup_after_a_failed_capture_close_leaves_the_saved_tracks_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, finish: str
+) -> None:
+    def fail_layout_read(device_id: int) -> list[capture_module._TapStreamFormat]:
+        del device_id
+        raise OSError("aggregate is gone")
+
+    output_paths = _paths(tmp_path, 2)
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    engine.close_error = OSError("close failed")
+    with pytest.raises(OSError, match="close failed"):
+        recorder.stop()
+    saved = [_file_identity(path) for path in output_paths]
+
+    # The capture ended with the first call, and the aggregate may no longer
+    # answer by the second.
+    engine.close_error = None
+    monkeypatch.setattr(engine, "describe_aggregate_input_streams", fail_layout_read)
+    getattr(recorder, finish)()
+
+    assert recorder.needs_cleanup is False
+    assert recorder.capture_failed is False
+    assert [_file_identity(path) for path in output_paths] == saved
+    assert sorted(tmp_path.iterdir()) == output_paths
+
+
+def test_stop_discards_every_track_when_the_device_does_not_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_stop(session: capture_module._TapCaptureSession) -> None:
+        del session
+        raise OSError("device stop failed")
+
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, _paths(tmp_path, 2))
+    monkeypatch.setattr(engine, "stop", fail_stop)
+
+    with pytest.raises(OSError, match="device stop failed"):
+        recorder.stop()
+
+    assert recorder.capture_failed is True
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stop_discards_every_track_when_the_aggregate_layout_changed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, _paths(tmp_path, 2))
+    # An input device track has no tap to watch, so only the aggregate shows
+    # that its format changed.
+    monkeypatch.setattr(
+        engine,
+        "describe_aggregate_input_streams",
+        lambda device_id: [_stream_format(), _stream_format(44_100.0)],
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Aggregate input streams changed during capture \(started as .*, "
+        r"now .*\); discarding output",
+    ):
+        recorder.stop()
+
+    assert recorder.capture_failed is True
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stop_discards_every_track_when_it_cannot_read_the_aggregate_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_layout_read(device_id: int) -> list[capture_module._TapStreamFormat]:
+        del device_id
+        raise OSError("stream query failed")
+
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, _paths(tmp_path, 2))
+    monkeypatch.setattr(engine, "describe_aggregate_input_streams", fail_layout_read)
+
+    with pytest.raises(
+        OSError,
+        match=r"^Could not verify the aggregate stream layout at stop; discarding "
+        r"output: stream query failed",
+    ):
+        recorder.stop()
+
+    assert recorder.capture_failed is True
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stop_discards_every_track_when_their_frame_totals_differ(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, _paths(tmp_path, 2))
+    # Buffers are admitted as whole groups, so only a bug makes the totals differ.
+    recorder._core._accepted_frames[1] += 1
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Multitrack workers accepted unequal frame totals \(1, 2\); "
+        r"discarding output",
+    ):
+        recorder.stop()
+
+    assert recorder.capture_failed is True
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_native_recorder_is_retained_when_io_proc_is_not_destroyed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

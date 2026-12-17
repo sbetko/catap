@@ -51,6 +51,12 @@ All notable changes to this project will be documented in this file.
   drain thread (which reads captured audio from the native ring) could not be
   started. `start()` now releases everything it created before raising, so the
   recorder can be started again without calling `stop()` first.
+- Fixed `MultitrackAudioRecorder.stop()` discarding every track when it
+  couldn't release the IOProc or aggregate device after the capture ended. The
+  tracks are now saved, matching `AudioRecorder`: `stop()` still raises,
+  `needs_cleanup` stays `True`, and calling `stop()` or `close()` again
+  finishes cleanup. Capture failures (dropped buffers, a vanished tap, or a
+  format change) still discard every track.
 
 ## [0.6.3] - 2026-12-09
 
