@@ -370,6 +370,7 @@ def test_failed_start_destroys_the_aggregate_once(
         def __init__(self) -> None:
             super().__init__(_stream_format(), track_count=2)
             self.destroy_calls: list[int] = []
+            self.attach_attempts = 0
 
         def destroy_aggregate_device(self, device_id: int) -> None:
             self.destroy_calls.append(device_id)
@@ -398,6 +399,7 @@ def test_failed_start_destroys_the_aggregate_once(
             callback: object,
             client_data: object | None = None,
         ) -> capture_module._TapCaptureSession:
+            self.attach_attempts += 1
             if failing_step == "attach_io_proc":
                 raise OSError("Failed to create IO proc: status 1")
             return super().attach_io_proc(aggregate_device_id, callback, client_data)
@@ -420,8 +422,10 @@ def test_failed_start_destroys_the_aggregate_once(
         recorder.start()
 
     assert engine.destroy_calls == [55]
+    assert engine.attach_attempts == (1 if failing_step == "attach_io_proc" else 0)
     assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_failed_start_leaves_an_aggregate_it_cannot_destroy_to_stop(
