@@ -94,12 +94,13 @@ class _PropertyWatch:
 
 
 class _SimulatedTap(FakeCaptureEngine):
-    """Capture engine that plays the tap, its device and Core Audio's callbacks.
+    """Capture engine that simulates the tap, device, and Core Audio callbacks.
 
-    ``before`` maps a step (``"describe"``, ``"open"``, ``"start"``,
-    ``"stop"`` or ``"close"``) to a function the engine calls before it does
-    that step. A test uses it to fail the step, hold it, or act in the middle
-    of start() or stop().
+    ``before`` maps a step (``"describe"``, ``"streams"``, ``"open"``,
+    ``"start"``, ``"stop"``, or ``"close"``) to a hook called before that
+    step runs. Tests use it to fail or pause a step, or to act mid-call.
+    ``"describe"`` reads the tap format and ``"streams"`` reads the device's
+    input streams.
     """
 
     def __init__(self, stream_format: _TapStreamFormat | None = None) -> None:
@@ -121,6 +122,12 @@ class _SimulatedTap(FakeCaptureEngine):
     def describe_tap_stream(self, tap_id: int) -> _TapStreamFormat:
         self._before("describe")
         return super().describe_tap_stream(tap_id)
+
+    def describe_aggregate_input_streams(
+        self, device_id: int
+    ) -> list[_TapStreamFormat]:
+        self._before("streams")
+        return super().describe_aggregate_input_streams(device_id)
 
     def open_tap_capture(
         self,
@@ -1541,6 +1548,22 @@ def test_stop_reads_the_tap_format_after_the_device_has_stopped(
 
     assert running_at_each_read == [False]
     assert output_path.exists()
+
+
+def test_stop_saves_the_recording_when_the_device_streams_cannot_be_read(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    # stop() checks the tap format directly and doesn't read device streams.
+    tap.before["streams"] = _raise(OSError("property read failed"))
+
+    recorder.stop()
+
+    assert recorder.capture_failed is False
+    assert _saved_frames(output_path) == 2
 
 
 def test_recording_works_when_tap_notifications_cannot_be_registered(
