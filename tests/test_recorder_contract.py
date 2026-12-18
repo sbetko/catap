@@ -112,6 +112,9 @@ class _SimulatedTap(FakeCaptureEngine):
         self.watches: list[_PropertyWatch] = []
         self.watch_error: BaseException | None = None
         self.watch_close_errors: list[BaseException] = []
+        # Aggregate devices created and not yet destroyed, with or without an
+        # IOProc attached.
+        self._devices_open = 0
         self._io_proc: Callable[..., int] | None = None
         self._client_data: ctypes.c_void_p | None = None
 
@@ -124,27 +127,33 @@ class _SimulatedTap(FakeCaptureEngine):
         self._before("describe")
         return super().describe_tap_stream(tap_id)
 
+    def create_aggregate_for_taps(
+        self,
+        tap_ids: Sequence[int],
+        *,
+        input_device_uids: Sequence[str] = (),
+        drift_compensation_quality: DriftCompensationQuality | None = None,
+    ) -> int:
+        # AudioRecorder captures one tap and no input device.
+        (tap_id,) = tap_ids
+        assert not input_device_uids
+        self.opened.append((tap_id, drift_compensation_quality))
+        self._devices_open += 1
+        return super().create_aggregate_for_taps(
+            tap_ids,
+            input_device_uids=input_device_uids,
+            drift_compensation_quality=drift_compensation_quality,
+        )
+
+    def destroy_aggregate_device(self, device_id: int) -> None:
+        super().destroy_aggregate_device(device_id)
+        self._devices_open -= 1
+
     def describe_aggregate_input_streams(
         self, device_id: int
     ) -> list[_TapStreamFormat]:
         self._before("streams")
         return super().describe_aggregate_input_streams(device_id)
-
-    def open_tap_capture(
-        self,
-        tap_id: int,
-        callback: object,
-        client_data: object | None = None,
-        *,
-        drift_compensation_quality: DriftCompensationQuality | None = None,
-    ) -> _TapCaptureSession:
-        self.opened.append((tap_id, drift_compensation_quality))
-        return super().open_tap_capture(
-            tap_id,
-            callback,
-            client_data,
-            drift_compensation_quality=drift_compensation_quality,
-        )
 
     def attach_io_proc(
         self,
@@ -173,6 +182,7 @@ class _SimulatedTap(FakeCaptureEngine):
     def close(self, session: _TapCaptureSession) -> None:
         self._before("close")
         super().close(session)
+        self._devices_open -= 1
 
     @property
     def running(self) -> bool:
@@ -182,7 +192,7 @@ class _SimulatedTap(FakeCaptureEngine):
     @property
     def released(self) -> bool:
         """True when every device and IOProc this engine opened is gone."""
-        return all(
+        return self._devices_open == 0 and all(
             not session.started
             and session.io_proc_destroyed
             and session.aggregate_device_destroyed
@@ -250,7 +260,7 @@ class _Simulator:
     ) -> tuple[AudioRecorder, _SimulatedTap]:
         recorder = AudioRecorder(_TAP_ID, output_path, on_buffer, **options)
         tap = _SimulatedTap(stream_format)
-        recorder._capture_engine = tap
+        recorder._core._capture_engine = tap
         self.created.append((recorder, tap))
         return recorder, tap
 
@@ -268,9 +278,9 @@ def simulate(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Simulator]:
     """Return a function that builds a recorder on a simulated tap.
 
     This fixture and ``_Simulator`` are the only code in this file that
-    reaches into catap: they set the recorder's ``_capture_engine`` and
-    replace ``AudioPropertyWatch`` where ``catap._capture_support`` looks it
-    up.
+    reaches into catap: they set the ``_capture_engine`` of the recorder's
+    ``_core`` and replace ``AudioPropertyWatch`` where
+    ``catap._capture_support`` looks it up.
     """
     simulator = _Simulator()
     monkeypatch.setattr(capture_support_module, "AudioPropertyWatch", simulator.watch)
@@ -295,6 +305,11 @@ _FLOAT32_STEREO = _TapStreamFormat(
     is_signed_integer=False,
 )
 _AAC = int.from_bytes(b"aac ", "big")
+# The last line of the note that reports Core Audio may still call the IOProc.
+_RETAINED_NATIVE_STATE = (
+    "RuntimeError: Retained native recorder state because cleanup did not "
+    "confirm both IOProc destruction and drain quiescence."
+)
 
 
 def _integer_pcm(
@@ -1467,7 +1482,7 @@ def test_tap_format_that_changes_is_reported_by_stop(
     # Note: the message includes the repr of a private dataclass, so only the
     # sample rates in it are pinned.
     assert re.fullmatch(
-        r"Tap (123 )?stream format changed during capture \(started as "
+        r"Tap 123 stream format changed during capture \(started as "
         r".*sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\); "
         r"discarding output",
         str(raised.value),
@@ -1489,7 +1504,7 @@ def test_tap_format_that_changes_wakes_the_owner_before_stop(
 
     assert recorder.wait_for_capture_failure(timeout=0) is True
     assert recorder.is_recording is True
-    with pytest.raises(RuntimeError, match=r"^Tap (123 )?stream format changed during"):
+    with pytest.raises(RuntimeError, match=r"^Tap 123 stream format changed during"):
         recorder.stop()
 
 
@@ -1541,9 +1556,9 @@ def test_stop_discards_the_recording_when_it_cannot_read_the_tap_format(
 
     with pytest.raises(
         OSError,
-        match=(
-            r"^Could not verify (the tap|tap 123) stream format at stop; "
-            r"discarding output: property read failed(\n|$)"
+        match=_exactly(
+            "Could not verify tap 123 stream format at stop; discarding output: "
+            "property read failed"
         ),
     ) as raised:
         recorder.stop()
@@ -1659,12 +1674,10 @@ def test_stop_that_cannot_close_the_capture_saves_the_file_and_can_be_retried(
         recorder.stop()
 
     assert raised.value is failure
-    assert failure.__notes__[0] == "Failed to stop recording cleanly"
-    assert any(
-        "Retained native recorder state because cleanup did not confirm both "
-        "IOProc destruction and drain quiescence." in note
-        for note in failure.__notes__
-    )
+    summary, retained = failure.__notes__
+    assert summary == "Failed to stop recording cleanly"
+    assert retained.startswith("Additional cleanup failure:\n")
+    assert retained.endswith(_RETAINED_NATIVE_STATE)
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is True
     assert recorder.capture_failed is False
@@ -1722,9 +1735,11 @@ def test_start_whose_cleanup_fails_is_finished_by_stop(
         recorder.start()
 
     assert raised.value is failure
-    assert failure.__notes__[0].startswith("Cleanup failure during recorder startup:\n")
-    assert failure.__notes__[0].endswith("OSError: close failed")
-    assert any("Retained native recorder state" in note for note in failure.__notes__)
+    close_failed, retained = failure.__notes__
+    assert close_failed.startswith("Cleanup failure during recorder startup:\n")
+    assert close_failed.endswith("OSError: close failed")
+    assert retained.startswith("Cleanup failure during recorder startup:\n")
+    assert retained.endswith(_RETAINED_NATIVE_STATE)
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is True
     with pytest.raises(RuntimeError) as restart:

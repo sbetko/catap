@@ -6,7 +6,6 @@ exit status, output, and saved files.
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 import threading
@@ -120,7 +119,7 @@ def test_exit_reports_a_stop_that_fails(tmp_path: Path, exit_threads: bool) -> N
     result = _run_child("single", "fail", tmp_path, exit_threads=exit_threads)
 
     assert result.returncode == 0, result.stderr
-    assert re.search(r"Tap (\d+ )?stream format changed during capture", result.stderr)
+    assert "Tap 123 stream format changed during capture" in result.stderr
     assert list(tmp_path.iterdir()) == []
 
 

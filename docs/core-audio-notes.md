@@ -58,8 +58,11 @@ description (such as a global non-mixdown tap) by returning tap ID 0, which
   delivers frames at the aggregate's nominal sample rate, but a tap stream's
   `kAudioStreamPropertyVirtualFormat` still reports the tap's own rate (a
   48 kHz tap behind a 44.1 kHz microphone reports 48 kHz; observed on macOS
-  26.4). Multitrack takes every track's rate from the aggregate's
+  26.4). Both recorders take every track's rate from the aggregate's
   `kAudioDevicePropertyNominalSampleRate`.
+- An aggregate with one tap and no input device reports the tap's own stream
+  layout and sample rate (measured on macOS 27 at 48 and 44.1 kHz for global,
+  mixdown, and device-stream taps).
 - Non-mixdown taps require a device UID and stream; a global non-mixdown
   description "succeeds" with tap ID 0.
 - `CATapDescription.processRestoreEnabled` defaults to true on macOS 26.

@@ -24,6 +24,7 @@ from _fakes import FakeCaptureEngine
 from catap._capture_core import _CaptureCore
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
+from catap._multitrack import _POLICY as _MULTITRACK_POLICY
 from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeAudioRingStats,
@@ -206,6 +207,7 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
             input_device_uid=None,
             input_stream_count=0,
             drift_compensation_quality=None,
+            policy=_MULTITRACK_POLICY,
         )
         engine = _Engine(formats)
         core._capture_engine = engine

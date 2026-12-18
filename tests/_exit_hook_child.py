@@ -37,10 +37,8 @@ from typing import Any, cast
 
 import catap._capture_core as core_module
 import catap._recording_support as support_module
-import catap.recorder as recorder_module
 from _coreaudio_structs import AudioBuffer as CoreAudioBuffer
 from _fakes import FakeCaptureEngine
-from catap._capture_core import _CaptureCore
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._multitrack import MultitrackAudioRecorder
 from catap._native_coreaudio import load_native_coreaudio
@@ -152,15 +150,7 @@ class _EqualToEverything(AudioRecorder):
         return True
 
 
-def _internals(
-    recorder: AudioRecorder | MultitrackAudioRecorder,
-) -> AudioRecorder | _CaptureCore:
-    """Return the object that holds a recorder's engine and lifecycle state."""
-    return recorder._core if isinstance(recorder, MultitrackAudioRecorder) else recorder
-
-
 def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
-    cast(Any, recorder_module)._CompositeDriftWatch = _no_drift_watch
     cast(Any, core_module)._CompositeDriftWatch = _no_drift_watch
 
     on_buffer: Callable[[AudioBuffer], None] | None = None
@@ -193,7 +183,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     if scenario == "starting":
         # Another thread is still inside start() when the script ends.
         slow_engine = _SimulatedCaptureEngine(1, slow_start=True)
-        _internals(recorders[0])._capture_engine = slow_engine
+        recorders[0]._core._capture_engine = slow_engine
         threading.Thread(target=recorders[0].start, daemon=True).start()
         if not _start_entered.wait(10.0):
             raise RuntimeError("start() never reached the capture engine")
@@ -205,7 +195,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
             recorder.track_count if isinstance(recorder, MultitrackAudioRecorder) else 1
         )
         engines.append(engine)
-        _internals(recorder)._capture_engine = engine
+        recorder._core._capture_engine = engine
         recorder.start()
         _feed(engine, frame_count)
 
@@ -239,10 +229,10 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
         )
     if scenario == "late-start":
         late = AudioRecorder(124, output_dir / "late.wav")
-        late._capture_engine = _SimulatedCaptureEngine(1)
+        late._core._capture_engine = _SimulatedCaptureEngine(1)
 
         def start_during_exit() -> None:
-            while _internals(recorders[0])._lifecycle_state != "stopping":
+            while recorders[0]._core._lifecycle_state != "stopping":
                 time.sleep(0.001)
             try:
                 late.start()
@@ -256,7 +246,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     if scenario == "stopping":
         # Another thread is still inside stop() when the script ends.
         threading.Thread(target=recorders[0].stop, daemon=True).start()
-        while _internals(recorders[0])._lifecycle_state != "stopping":
+        while recorders[0]._core._lifecycle_state != "stopping":
             time.sleep(0.001)
 
 

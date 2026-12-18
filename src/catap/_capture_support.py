@@ -1,4 +1,4 @@
-"""Shared helpers for AudioRecorder and MultitrackAudioRecorder."""
+"""Format checks, drift watches, and retained native state for ``_CaptureCore``."""
 
 from __future__ import annotations
 
@@ -157,11 +157,9 @@ class _CompositeDriftWatch:
 
     def __init__(
         self,
-        tap_ids: int | Sequence[int],
+        tap_ids: Sequence[int],
         callback: Callable[[AudioPropertyEvent], None],
     ) -> None:
-        if isinstance(tap_ids, int):
-            tap_ids = [tap_ids]
         self._watches: list[AudioPropertyWatch] = []
         try:
             for tap_id in tap_ids:
