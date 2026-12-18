@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import inspect
 import os
 import re
@@ -834,6 +835,24 @@ def test_start_refuses_an_output_path_that_is_a_directory(
     assert tap.released
     assert _names(tmp_path) == ["recording.wav"]
     assert _names(output_path) == []
+
+
+def test_start_raises_oserror_for_an_output_path_that_is_a_symlink_loop(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.symlink_to(output_path)
+    recorder, tap = simulate(output_path)
+
+    with pytest.raises(OSError, match="Too many levels of symbolic links") as raised:
+        recorder.start()
+
+    assert raised.value.errno == errno.ELOOP
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == ["recording.wav"]
+    assert output_path.is_symlink()
 
 
 def test_frames_recorded_and_duration_seconds_count_captured_audio(
