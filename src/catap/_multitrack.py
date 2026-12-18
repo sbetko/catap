@@ -6,7 +6,11 @@ import contextlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from catap._capture_core import _CaptureCore, _validate_distinct_output_paths
+from catap._capture_core import (
+    _CaptureCore,
+    _CapturePolicy,
+    _validate_distinct_output_paths,
+)
 from catap._native_coreaudio import CATAP_MAX_BUFFERS
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
@@ -17,6 +21,15 @@ from catap.bindings.tap_description import _as_sequence
 from catap.drift import (
     DriftCompensationQuality,
     _validate_drift_compensation_quality,
+)
+
+_POLICY = _CapturePolicy(
+    stop_in_callback_error=(
+        "Cannot call stop() from an on_track_buffer callback; signal the "
+        "owning thread with threading.Event and call stop() there instead"
+    ),
+    transactional_publish=True,
+    verify_aggregate_layout=True,
 )
 
 
@@ -113,6 +126,7 @@ class MultitrackAudioRecorder:
                 drift_compensation_quality
             ),
             max_pending_buffers=_validate_max_pending_buffers(max_pending_buffers),
+            policy=_POLICY,
         )
 
     # Stored on _core and read on each start() so changes between

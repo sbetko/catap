@@ -84,6 +84,11 @@ class _OutputPublishTransaction:
 
 def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
     """Reject destinations that can overwrite the same filesystem entry."""
+    # A single output path has nothing to collide with. Leaving it unresolved
+    # lets unresolvable paths raise OSError during worker setup instead of
+    # ValueError here.
+    if sum(path is not None for path in paths) < 2:
+        return
     keyed_paths: dict[str, tuple[int, Path]] = {}
     concrete_paths: list[tuple[int, Path]] = []
     for index, path in enumerate(paths):
@@ -136,6 +141,20 @@ def _anchor_output_paths(paths: Sequence[Path | None]) -> list[Path | None]:
     return anchored
 
 
+@dataclass(frozen=True, slots=True)
+class _CapturePolicy:
+    """What stop() does differently for each public recorder class."""
+
+    # The error stop() raises when a buffer callback calls it.
+    stop_in_callback_error: str
+    # True publishes every track or none, and puts back the files it replaced
+    # if a track fails. False leaves each worker to publish its own file.
+    transactional_publish: bool
+    # True re-reads the aggregate's input streams and discards the recording
+    # if they changed during the capture.
+    verify_aggregate_layout: bool
+
+
 class _CaptureCore:
     """Shared capture implementation behind the public recorder classes.
 
@@ -154,7 +173,9 @@ class _CaptureCore:
         input_device_uid: str | None,
         input_stream_count: int,
         drift_compensation_quality: DriftCompensationQuality | None,
+        policy: _CapturePolicy,
     ) -> None:
+        self._policy = policy
         self.tap_ids = tap_ids
         self.output_paths = output_paths
         self.input_device_uid = input_device_uid
@@ -1072,17 +1093,13 @@ class _CaptureCore:
         ]
 
     def stop(self) -> None:
-        """Stop the capture, finalizing every track's output together."""
+        """Stop the capture, then save its output or discard it."""
         self._shield.run(self._stop)
 
     def _stop(self) -> None:
         for worker in self._workers:
             if worker.is_worker_thread:
-                raise RuntimeError(
-                    "Cannot call stop() from an on_track_buffer callback; "
-                    "signal the owning thread with threading.Event and call "
-                    "stop() there instead"
-                )
+                raise RuntimeError(self._policy.stop_in_callback_error)
 
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
@@ -1149,7 +1166,8 @@ class _CaptureCore:
             # stop() that ends the capture checks here. A retry is only
             # finishing earlier cleanup, and the aggregate may have changed.
             if (
-                publish
+                self._policy.verify_aggregate_layout
+                and publish
                 and capture_was_started
                 and self._aggregate_device_id is not None
                 and self._stream_formats
@@ -1203,30 +1221,39 @@ class _CaptureCore:
             errors.extend(self._close_capture_session())
             errors.extend(self._release_native_recorder(drain_quiesced))
 
-            worker_errors: list[BaseException] = []
-            for worker in self._workers:
-                worker_errors.extend(worker.drain_and_collect())
-            worker_capture_invalid = any(
-                worker.capture_is_invalid for worker in self._workers
-            )
-            if worker_errors:
-                errors.extend(worker_errors)
-            if worker_errors or worker_capture_invalid:
-                publish = False
-                self._mark_capture_invalid()
-
-            frame_total_errors = self._frame_total_errors()
-            if frame_total_errors:
-                errors.extend(frame_total_errors)
-                publish = False
-                self._mark_capture_invalid()
-
-            finalize_errors = self._finalize_workers_transactionally(publish)
-            if finalize_errors:
-                errors.extend(finalize_errors)
-                transaction = self._publish_transaction
-                if transaction is None or transaction.phase != "committing":
+            if self._policy.transactional_publish:
+                worker_errors: list[BaseException] = []
+                for worker in self._workers:
+                    worker_errors.extend(worker.drain_and_collect())
+                worker_capture_invalid = any(
+                    worker.capture_is_invalid for worker in self._workers
+                )
+                if worker_errors:
+                    errors.extend(worker_errors)
+                if worker_errors or worker_capture_invalid:
+                    publish = False
                     self._mark_capture_invalid()
+
+                frame_total_errors = self._frame_total_errors()
+                if frame_total_errors:
+                    errors.extend(frame_total_errors)
+                    publish = False
+                    self._mark_capture_invalid()
+
+                finalize_errors = self._finalize_workers_transactionally(publish)
+                if finalize_errors:
+                    errors.extend(finalize_errors)
+                    transaction = self._publish_transaction
+                    if transaction is None or transaction.phase != "committing":
+                        self._mark_capture_invalid()
+            else:
+                # A worker whose stop() fails has already marked its own
+                # output as discarded, so a retried stop() cannot publish it.
+                for worker in self._workers:
+                    try:
+                        worker.stop(publish=publish)
+                    except BaseException as exc:
+                        errors.append(exc)
         finally:
             with self._lifecycle_lock:
                 still_needs_cleanup = self.needs_cleanup

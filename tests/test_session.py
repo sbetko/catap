@@ -2078,7 +2078,7 @@ class _OwnRecordersBackend:
         self, tap_id: int, output_path: Path | None, **options: Any
     ) -> AudioRecorder:
         recorder = AudioRecorder(tap_id, output_path, **options)
-        recorder._capture_engine = self.engine
+        recorder._core._capture_engine = self.engine
         return recorder
 
     def create_multitrack_recorder(
