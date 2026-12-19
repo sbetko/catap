@@ -20,8 +20,8 @@ import pytest
 
 import catap._capture_core as core_module
 import catap._recording_worker as worker_module
-from _fakes import FakeCaptureEngine
-from catap._capture_core import _CaptureCore
+from _fakes import CoreAudioTeardown, FakeCaptureEngine
+from catap._capture_core import _CaptureCore, _CapturePolicy
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
 from catap._multitrack import _POLICY as _MULTITRACK_POLICY
@@ -38,6 +38,7 @@ from catap.events import (
     kAudioHardwarePropertyTapList,
     kAudioTapPropertyFormat,
 )
+from catap.recorder import _POLICY as _RECORDER_POLICY
 
 _MONO = _TapStreamFormat(
     48_000.0, 1, 16, False, bytes_per_frame=2, is_signed_integer=True
@@ -49,6 +50,14 @@ _STOP_SUMMARY = "Failed to stop recording cleanly"
 _RETAINED = (
     "Retained native recorder state because cleanup did not confirm both "
     "IOProc destruction and drain quiescence."
+)
+# Each recorder's policy, with the tracks that recorder gives the core.
+_BOTH_RECORDERS = pytest.mark.parametrize(
+    ("policy", "formats"),
+    [
+        pytest.param(_RECORDER_POLICY, [_MONO], id="AudioRecorder"),
+        pytest.param(_MULTITRACK_POLICY, [_MONO, _MONO], id="MultitrackAudioRecorder"),
+    ],
 )
 
 
@@ -196,6 +205,7 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
         *,
         on_track_buffer: Callable[[int, AudioBuffer], None] | None = None,
         max_pending_buffers: int = 4,
+        policy: _CapturePolicy = _MULTITRACK_POLICY,
     ) -> _Rig:
         core = _CaptureCore(
             tap_ids=list(range(11, 11 + len(formats))),
@@ -207,7 +217,7 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
             input_device_uid=None,
             input_stream_count=0,
             drift_compensation_quality=None,
-            policy=_MULTITRACK_POLICY,
+            policy=policy,
         )
         engine = _Engine(formats)
         core._capture_engine = engine
@@ -385,6 +395,73 @@ def test_stop_frees_native_state_once_the_io_proc_is_destroyed(build: _Build) ->
     rig.engine.close_error = None
     rig.core.stop()
 
+    assert rig.core.needs_cleanup is False
+
+
+@_BOTH_RECORDERS
+def test_stop_leaves_nothing_to_clean_up_when_only_the_device_stop_failed(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
+    core_audio = CoreAudioTeardown(monkeypatch, rig.engine)
+    core_audio.stop_status = 10
+    rig.core.start()
+
+    with pytest.raises(
+        OSError, match="Failed to stop audio device: status 10"
+    ) as raised:
+        rig.core.stop()
+
+    # close() tried the stop again, destroyed the IOProc and the aggregate,
+    # and then raised for the stop.
+    assert core_audio.calls == ["stop", "stop", "destroy IOProc", "destroy aggregate"]
+    summary, close_failure = raised.value.__notes__
+    assert summary == _STOP_SUMMARY
+    assert close_failure.endswith("Failed to close tap capture session")
+    assert rig.native.closed
+    assert rig.retained == []
+    assert rig.core.needs_cleanup is False
+    assert rig.core._lifecycle_state == "idle"
+    assert _names(tmp_path) == []
+
+    core_audio.stop_status = 0
+    rig.core.start()
+    rig.core.stop()
+
+    assert _names(tmp_path) == [f"track-{index}.wav" for index in range(len(formats))]
+
+
+@_BOTH_RECORDERS
+def test_stop_keeps_a_capture_session_that_lost_its_aggregate_but_not_its_io_proc(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
+    core_audio = CoreAudioTeardown(monkeypatch, rig.engine)
+    core_audio.destroy_io_proc_status = 20
+    rig.core.start()
+
+    with pytest.raises(OSError, match="Failed to destroy IO proc: status 20"):
+        rig.core.stop()
+
+    [session] = rig.engine.sessions
+    assert core_audio.calls == ["stop", "destroy IOProc", "destroy aggregate"]
+    assert session.aggregate_device_destroyed
+    # Core Audio may still call the IOProc, which reads the native state.
+    assert rig.native.abandoned
+    assert rig.retained == [(session, rig.native)]
+    assert rig.core.needs_cleanup is True
+
+    core_audio.destroy_io_proc_status = 0
+    rig.core.stop()
+
+    assert core_audio.calls[3:] == ["destroy IOProc"]
     assert rig.core.needs_cleanup is False
 
 
