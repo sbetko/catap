@@ -252,6 +252,23 @@ def _add_secondary_failure(
     )
 
 
+def _close_on_exit(
+    close: Callable[[], None], block_exc: BaseException | None, summary: str
+) -> None:
+    """Call ``close`` as a ``with`` block ends.
+
+    If the block raised, its exception takes precedence over an error from
+    ``close``, which is added to it as a note under ``summary``. Ctrl-C and
+    ``SystemExit`` from ``close`` are raised either way.
+    """
+    try:
+        close()
+    except Exception as cleanup_exc:
+        if block_exc is None:
+            raise
+        _add_secondary_failure(block_exc, summary, cleanup_exc)
+
+
 def _combine_errors(
     summary: str,
     errors: Sequence[_ErrorT],

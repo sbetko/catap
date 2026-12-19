@@ -344,23 +344,27 @@ tap_desc.mute_behavior = TapMuteBehavior.UNMUTED  # or MUTED
 tap_id = create_process_tap(tap_desc)
 recorder = AudioRecorder(tap_id, "output.wav")
 try:
-    recorder.start()
-    time.sleep(5)
+    with recorder:
+        time.sleep(5)
 finally:
-    try:
-        if recorder.is_recording or recorder.needs_cleanup:
-            recorder.stop()
-    finally:
-        if not recorder.needs_cleanup:
-            destroy_process_tap(tap_id)
+    if not recorder.needs_cleanup:
+        destroy_process_tap(tap_id)
 
 print(f"Recorded {recorder.duration_seconds:.2f} seconds")
 ```
 
-If `stop()` raises and `recorder.needs_cleanup` is still `True`, the recorder
-still holds Core Audio objects it couldn't safely release. Call `stop()` again
-to retry cleanup, and only destroy the tap once `needs_cleanup` is `False` (a
-muted tap keeps its process muted until the tap is destroyed).
+The `with` block calls `recorder.start()` on entry and `recorder.close()` on
+exit. `close()` stops a running recording or retries pending cleanup, and does
+nothing otherwise, so it's safe to call more than once. You can also call
+`start()` and `stop()` directly.
+
+If `recorder.needs_cleanup` is still `True` afterwards, the recorder still
+holds resources it couldn't safely release (such as Core Audio objects or a
+temporary file). Call `close()` again to retry cleanup, and only destroy the
+tap once `needs_cleanup` is `False` (a muted tap keeps its process muted until
+the tap is destroyed). Check `needs_cleanup` even when the `with` block
+raised: an exception from the block takes precedence over an `Exception` from
+`close()`, which is attached as a note.
 `RecordingSession` handles this for you and exposes the same `needs_cleanup`
 flag: if `session.close()` fails, call it again to retry.
 

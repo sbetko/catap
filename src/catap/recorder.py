@@ -11,6 +11,7 @@ from catap._capture_support import (
 )
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
+    _close_on_exit,
     _validate_max_pending_buffers,
     _validate_recording_target,
 )
@@ -50,22 +51,24 @@ class AudioRecorder:
         tap_id = create_process_tap(tap_desc)
         recorder = AudioRecorder(tap_id, "output.wav")
         try:
-            recorder.start()
-            time.sleep(5)
+            with recorder:
+                time.sleep(5)
         finally:
-            try:
-                if recorder.is_recording or recorder.needs_cleanup:
-                    recorder.stop()
-            finally:
-                if not recorder.needs_cleanup:
-                    destroy_process_tap(tap_id)
+            if not recorder.needs_cleanup:
+                destroy_process_tap(tap_id)
 
-    If ``stop()`` raises while ``needs_cleanup`` is still true, the recorder
-    kept a Core Audio object it could not safely release or a temporary file
-    it could not delete. Call ``stop()`` again to retry the teardown, and
-    destroy the tap only once cleanup succeeds: a tap with mute enabled keeps
-    its process muted for as long as the tap exists. The higher-level
-    ``RecordingSession`` implements this retry contract automatically.
+    The ``with`` block calls ``start()`` on entry and ``close()`` on exit. If
+    the block raises and ``close()`` raises an ``Exception``, the block's
+    exception propagates with the cleanup error attached as a note, so check
+    ``needs_cleanup`` afterwards either way.
+
+    If ``needs_cleanup`` is still true after ``stop()`` or ``close()``, the
+    recorder still holds resources it could not safely release (such as a Core
+    Audio object, drain thread, or temporary file). Call ``close()`` again to
+    retry teardown, and destroy the tap only once cleanup succeeds: a tap with
+    mute enabled keeps its process muted for as long as the tap exists. The
+    higher-level ``RecordingSession`` implements this retry contract
+    automatically.
     """
 
     def __init__(
@@ -243,3 +246,14 @@ class AudioRecorder:
     def max_pending_buffers(self) -> int:
         """Maximum number of queued audio buffers before overflow."""
         return self._core.max_pending_buffers
+
+    def close(self) -> None:
+        """Stop if needed and release resources. Idempotent."""
+        self._core.close()
+
+    def __enter__(self) -> AudioRecorder:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        _close_on_exit(self.close, exc, "Cleanup failure while exiting recorder")
