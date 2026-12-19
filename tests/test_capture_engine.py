@@ -161,6 +161,47 @@ def test_create_aggregate_for_taps_names_the_device_and_passes_its_options(
     ]
 
 
+@pytest.mark.parametrize(
+    ("status", "raised_type", "message"),
+    [
+        (
+            kAudioHardwareBadObjectError,
+            AudioTapNotFoundError,
+            "Audio tap 12 is no longer",
+        ),
+        (None, OSError, "UID unavailable"),
+    ],
+    ids=["tap-is-gone", "other-error"],
+)
+def test_create_aggregate_for_taps_creates_nothing_when_a_tap_uid_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int | None,
+    raised_type: type[OSError],
+    message: str,
+) -> None:
+    error = OSError("UID unavailable")
+    error.status = status  # ty: ignore[missing-attribute]
+    created: list[object] = []
+
+    def get_tap_uid(tap_id: int) -> str:
+        if tap_id == 12:
+            raise error
+        return f"tap-{tap_id}"
+
+    monkeypatch.setattr(capture_module, "_get_tap_uid", get_tap_uid)
+    monkeypatch.setattr(
+        capture_module,
+        "_create_aggregate_device",
+        lambda *args, **options: created.append((args, options)),
+    )
+
+    with pytest.raises(raised_type, match=message) as raised:
+        capture_module._TapCaptureEngine().create_aggregate_for_taps([11, 12])
+
+    assert type(raised.value) is raised_type
+    assert created == []
+
+
 def test_destroy_aggregate_device_accepts_already_destroyed_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -259,65 +300,12 @@ def test_describe_tap_stream_raises_stale_tap_error(
         capture_module._TapCaptureEngine().describe_tap_stream(123)
 
 
-def test_open_tap_capture_creates_aggregate_device_and_io_proc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    callback = object()
-    calls: list[tuple[str, object]] = []
-
-    def create_aggregate_device(tap_uid: str, name: str, **kwargs: object) -> int:
-        calls.append(
-            ("aggregate", (tap_uid, name, kwargs["drift_compensation_quality"]))
-        )
-        return 55
-
-    def create_io_proc(
-        device_id: int,
-        callback_arg: object,
-        client_data: object,
-        io_proc_id: object,
-    ) -> int:
-        calls.append(("io-proc", (device_id, callback_arg, client_data)))
-        _set_void_p(io_proc_id, 77)
-        return 0
-
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module, "_create_aggregate_device_for_tap", create_aggregate_device
-    )
-    monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
-
-    session = capture_module._TapCaptureEngine().open_tap_capture(
-        123,
-        callback,
-        drift_compensation_quality=DriftCompensationQuality.HIGH,
-    )
-
-    assert calls == [
-        (
-            "aggregate",
-            ("tap-uid", "catap Recording Device", DriftCompensationQuality.HIGH),
-        ),
-        ("io-proc", (55, callback, None)),
-    ]
-    assert session.aggregate_device_id == 55
-    assert session.io_proc_id.value == 77
-    assert session.started is False
-
-
-def test_open_tap_capture_passes_client_data(
+def test_attach_io_proc_registers_the_callback_on_the_aggregate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     callback = ctypes.c_void_p(123)
     client_data = ctypes.c_void_p(456)
     calls: list[tuple[int, object, object]] = []
-
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
 
     def create_io_proc(
         device_id: int,
@@ -331,27 +319,24 @@ def test_open_tap_capture_passes_client_data(
 
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
 
-    session = capture_module._TapCaptureEngine().open_tap_capture(
-        123,
-        callback,
-        client_data,
+    session = capture_module._TapCaptureEngine().attach_io_proc(
+        55, callback, client_data
     )
 
     assert calls == [(55, callback, client_data)]
+    assert session.aggregate_device_id == 55
+    assert session.io_proc_id.value == 77
     assert session.io_proc_callback is callback
     assert session.client_data is client_data
+    assert session.started is False
+    assert session.io_proc_destroyed is False
+    assert session.aggregate_device_destroyed is False
 
 
-def test_open_tap_capture_destroys_aggregate_when_io_proc_creation_fails(
+def test_attach_io_proc_leaves_the_aggregate_to_its_caller_when_it_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     destroyed: list[int] = []
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
     monkeypatch.setattr(
         capture_module,
         "_AudioDeviceCreateIOProcID",
@@ -364,185 +349,37 @@ def test_open_tap_capture_destroys_aggregate_when_io_proc_creation_fails(
     )
 
     with pytest.raises(OSError, match="Failed to create IO proc: status 9"):
-        capture_module._TapCaptureEngine().open_tap_capture(123, object())
+        capture_module._TapCaptureEngine().attach_io_proc(55, object())
 
-    assert destroyed == [55]
+    assert destroyed == []
 
 
-def test_open_tap_capture_destroys_aggregate_when_session_allocation_fails(
+def test_attach_io_proc_builds_its_session_before_it_registers_the_io_proc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    destroyed: list[int] = []
+    registered: list[int] = []
 
     def fail_session_allocation(**kwargs: object) -> None:
         del kwargs
         raise MemoryError("session allocation failed")
 
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
-    monkeypatch.setattr(capture_module, "_TapCaptureSession", fail_session_allocation)
-    monkeypatch.setattr(
-        capture_module,
-        "_destroy_aggregate_device",
-        lambda device_id: destroyed.append(device_id),
-    )
-
-    engine = capture_module._TapCaptureEngine()
-    with pytest.raises(MemoryError, match="session allocation failed"):
-        engine.open_tap_capture(123, object())
-
-    assert destroyed == [55]
-    assert engine.failed_capture_session is None
-
-
-def test_open_tap_capture_notes_cleanup_failure_when_unwind_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def destroy_aggregate_device(device_id: int) -> None:
-        raise OSError(f"destroy failed for {device_id}")
-
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
-    monkeypatch.setattr(
-        capture_module,
-        "_AudioDeviceCreateIOProcID",
-        lambda device_id, callback, client_data, io_proc_id: 9,
-    )
-    monkeypatch.setattr(
-        capture_module, "_destroy_aggregate_device", destroy_aggregate_device
-    )
-
-    with pytest.raises(OSError, match="Failed to create IO proc") as exc_info:
-        capture_module._TapCaptureEngine().open_tap_capture(123, object())
-
-    assert any(
-        "Cleanup failure while opening capture engine" in note
-        and "destroy failed for 55" in note
-        for note in exc_info.value.__notes__
-    )
-
-
-def test_open_tap_capture_unwinds_registered_io_proc_when_interrupted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[str] = []
-
     def create_io_proc(
         device_id: int,
         callback: object,
         client_data: object,
         io_proc_id: object,
     ) -> int:
-        del callback, client_data
-        _set_void_p(io_proc_id, 77)
-        calls.append(f"create-io:{device_id}")
-        raise KeyboardInterrupt("interrupted after registration")
-
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
-    monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
-    monkeypatch.setattr(
-        capture_module,
-        "_destroy_io_proc",
-        lambda device_id, io_proc_id: calls.append(
-            f"destroy-io:{device_id}:{io_proc_id.value}"
-        ),
-    )
-    monkeypatch.setattr(
-        capture_module,
-        "_destroy_aggregate_device",
-        lambda device_id: calls.append(f"destroy-device:{device_id}"),
-    )
-
-    with pytest.raises(KeyboardInterrupt, match="interrupted after registration"):
-        capture_module._TapCaptureEngine().open_tap_capture(123, object())
-
-    assert calls == ["create-io:55", "destroy-io:55:77", "destroy-device:55"]
-
-
-def test_open_tap_capture_preserves_session_when_io_proc_unwind_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def create_io_proc(
-        device_id: int,
-        callback: object,
-        client_data: object,
-        io_proc_id: object,
-    ) -> int:
-        del device_id, callback, client_data
-        _set_void_p(io_proc_id, 77)
-        raise KeyboardInterrupt("interrupted after registration")
-
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
-    monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
-    monkeypatch.setattr(
-        capture_module,
-        "_destroy_io_proc",
-        lambda device_id, io_proc_id: (_ for _ in ()).throw(
-            OSError("destroy io failed")
-        ),
-    )
-    monkeypatch.setattr(
-        capture_module,
-        "_destroy_aggregate_device",
-        lambda device_id: None,
-    )
-    engine = capture_module._TapCaptureEngine()
-
-    with pytest.raises(KeyboardInterrupt) as exc_info:
-        engine.open_tap_capture(123, object())
-
-    assert engine.failed_capture_session is not None
-    assert engine.failed_capture_session.io_proc_id.value == 77
-    assert engine.failed_capture_session.io_proc_destroyed is False
-    assert engine.failed_capture_session.aggregate_device_destroyed is True
-    assert any("destroy io failed" in note for note in exc_info.value.__notes__)
-
-
-def test_open_tap_capture_publishes_ownership_until_caller_acknowledges(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def create_io_proc(
-        device_id: int,
-        callback: object,
-        client_data: object,
-        io_proc_id: object,
-    ) -> int:
-        del device_id, callback, client_data
-        _set_void_p(io_proc_id, 77)
+        del callback, client_data, io_proc_id
+        registered.append(device_id)
         return 0
 
-    monkeypatch.setattr(capture_module, "_get_tap_uid", lambda tap_id: "tap-uid")
-    monkeypatch.setattr(
-        capture_module,
-        "_create_aggregate_device_for_tap",
-        lambda tap_uid, name, **kwargs: 55,
-    )
+    monkeypatch.setattr(capture_module, "_TapCaptureSession", fail_session_allocation)
     monkeypatch.setattr(capture_module, "_AudioDeviceCreateIOProcID", create_io_proc)
-    engine = capture_module._TapCaptureEngine()
 
-    session = engine.open_tap_capture(123, object())
+    with pytest.raises(MemoryError, match="session allocation failed"):
+        capture_module._TapCaptureEngine().attach_io_proc(55, object())
 
-    assert engine.failed_capture_session is session
-    engine.acknowledge_capture_session(session)
-    assert engine.failed_capture_session is None
+    assert registered == []
 
 
 def test_start_marks_session_started_only_after_core_audio_success(
