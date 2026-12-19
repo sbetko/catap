@@ -12,6 +12,7 @@ streams first (when present), then taps in ``tap_ids`` order.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import shutil
@@ -64,6 +65,7 @@ class _OutputPublishEntry:
 
     track_index: int
     final_path: Path
+    staged_path: Path
     original_existed: bool | None = None
     original_signature: tuple[int, int, int, int] | None = None
     backup_path: Path | None = None
@@ -80,6 +82,9 @@ class _OutputPublishTransaction:
     phase: str = "preparing"
     attempted_tracks: set[int] = field(default_factory=set)
     published_tracks: set[int] = field(default_factory=set)
+    # Error that halted publication. Every stop() that runs rollback
+    # re-raises it wrapped with each track's current file path.
+    failure: BaseException | None = None
 
 
 def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
@@ -973,7 +978,12 @@ class _CaptureCore:
         self,
         transaction: _OutputPublishTransaction,
     ) -> list[BaseException]:
-        """Restore every original destination and discard all staged tracks."""
+        """Restore each original output path and keep every staged track.
+
+        Returns the unsaved-recording error first, followed by any rollback
+        errors. A retry that finishes the rollback still returns the first
+        error so the final exception lists each track's current file path.
+        """
         errors: list[BaseException] = []
         for entry in transaction.entries:
             if entry.restored:
@@ -990,7 +1000,12 @@ class _CaptureCore:
 
             try:
                 if published and not entry.published_removed:
-                    entry.final_path.unlink(missing_ok=True)
+                    # Move the new recording back to its staged name instead
+                    # of deleting it. If something else has removed it,
+                    # there is nothing to move back, and raising here would
+                    # make every retry fail the same way.
+                    with contextlib.suppress(FileNotFoundError):
+                        entry.final_path.replace(entry.staged_path)
                     entry.published_removed = True
 
                 backup_path = entry.backup_path
@@ -1016,12 +1031,40 @@ class _CaptureCore:
 
         for worker in self._workers:
             try:
-                worker.finalize(publish=False)
+                worker.keep_staged_output()
             except BaseException as exc:
                 errors.append(exc)
         if not errors and all(entry.restored for entry in transaction.entries):
             self._publish_transaction = None
-        return errors
+        return [self._unsaved_recording_error(transaction), *errors]
+
+    @staticmethod
+    def _unsaved_recording_error(
+        transaction: _OutputPublishTransaction,
+    ) -> Exception:
+        """Build the OSError for a failed publication, naming each track's file.
+
+        Lists each track's staged path, or its output path if rollback hasn't
+        moved it back yet. Omits tracks missing from both locations.
+        """
+        cause = transaction.failure
+        assert cause is not None
+        kept: list[str] = []
+        for entry in transaction.entries:
+            if os.path.lexists(entry.staged_path):
+                path = entry.staged_path
+            elif (
+                entry.track_index in transaction.published_tracks
+                and not entry.published_removed
+            ):
+                path = entry.final_path
+            else:
+                continue
+            kept.append(f"{path} (track {entry.track_index})")
+        message = f"Failed to save the recording: {cause}"
+        if kept:
+            message += f". The recorded audio was kept in {', '.join(kept)}"
+        return _translate_exception(OSError, message, cause)
 
     def _finalize_workers_transactionally(
         self,
@@ -1046,15 +1089,13 @@ class _CaptureCore:
         if transaction is None:
             # Use each worker's resolved path from start() rather than
             # output_paths, so a later chdir doesn't redirect publication.
-            transaction = _OutputPublishTransaction(
-                entries=[
-                    _OutputPublishEntry(index, path)
-                    for index, path in enumerate(
-                        worker.final_output_path for worker in self._workers
-                    )
-                    if path is not None
-                ]
-            )
+            entries: list[_OutputPublishEntry] = []
+            for index, worker in enumerate(self._workers):
+                final_path = worker.final_output_path
+                staged_path = worker.staged_output_path
+                if final_path is not None and staged_path is not None:
+                    entries.append(_OutputPublishEntry(index, final_path, staged_path))
+            transaction = _OutputPublishTransaction(entries)
             self._publish_transaction = transaction
 
         try:
@@ -1074,7 +1115,8 @@ class _CaptureCore:
         except BaseException as exc:
             self._mark_capture_invalid()
             transaction.phase = "rolling_back"
-            return [exc, *self._rollback_publication(transaction)]
+            transaction.failure = exc
+            return self._rollback_publication(transaction)
 
         transaction.phase = "committing"
         return self._commit_publication(transaction)
@@ -1248,7 +1290,8 @@ class _CaptureCore:
                         self._mark_capture_invalid()
             else:
                 # A worker whose stop() fails has already marked its own
-                # output as discarded, so a retried stop() cannot publish it.
+                # output as discarded or left its staged file to the user, so
+                # a retried stop() cannot publish it.
                 for worker in self._workers:
                     try:
                         worker.stop(publish=publish)

@@ -251,9 +251,14 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
   reserves header space for the RF64 `ds64` chunk, audio data starts at byte
   80 rather than 44, so use a WAV parser instead of skipping a fixed 44-byte
   header.
-- **Publication:** Audio is written to a hidden temporary file beside the
-  destination and moved into place when the recording stops cleanly. A failed
-  capture leaves any existing file at the destination untouched.
+- **Saving:** Audio is written to a hidden temporary file beside the output
+  path and moved into place when the recording stops cleanly. A failed capture
+  deletes the temporary file and leaves any existing output file untouched.
+- **Save failures:** If the capture succeeded but the temporary file can't be
+  moved to the output path, `stop()` raises `OSError` and leaves the temporary
+  file on disk. The error gives its path. It's a complete WAV file that you
+  can rename yourself. Multitrack recordings keep every track's temporary file
+  and restore any files already replaced.
 - **Paths:** A relative `output_path` is resolved when recording starts, so a
   later change of working directory does not move the destination.
 - **Forgotten `stop()`:** If the program exits while a recording is still

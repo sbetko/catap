@@ -173,9 +173,13 @@ class AudioRecorder:
         If this method raises while ``needs_cleanup`` is still true, call it
         again to retry the failed teardown.
 
+        If the recording cannot be moved to ``output_path``, its temporary
+        file stays beside ``output_path`` and the error gives its path.
+
         Raises:
-            OSError: If Core Audio cleanup fails
-            RuntimeError: If not recording
+            OSError: If Core Audio cleanup fails or the recording cannot be
+                moved to ``output_path``
+            RuntimeError: If not recording, or the capture must be discarded
         """
         self._core.stop()
 

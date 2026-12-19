@@ -145,6 +145,12 @@ class _AudioWorker:
         return None if state is None else state.final_output_path
 
     @property
+    def staged_output_path(self) -> Path | None:
+        """The temporary file that holds the output until it is published."""
+        state = self._state
+        return None if state is None else state.temporary_output_path
+
+    @property
     def output_was_published(self) -> bool:
         """True when the staged output reached its final path.
 
@@ -228,21 +234,21 @@ class _AudioWorker:
                 self._mark_capture_invalid(state)
                 self._discard_temporary_output_into(state, worker_errors)
             else:
+                staged_path = state.temporary_output_path
+                final_path = state.final_output_path
+                assert final_path is not None
                 try:
-                    assert state.final_output_path is not None
-                    state.temporary_output_path.replace(state.final_output_path)
+                    staged_path.replace(final_path)
                 except OSError as exc:
                     self._mark_capture_invalid(state)
-                    worker_errors.append(
-                        _translate_exception(
-                            OSError,
-                            f"Failed to publish WAV file: {exc}",
-                            exc,
-                        )
-                    )
-                    self._discard_temporary_output_into(state, worker_errors)
-                else:
-                    state.temporary_output_path = None
+                    message = f"Failed to save the recording to {final_path}: {exc}"
+                    if os.path.lexists(staged_path):
+                        message += f". The recorded audio was kept in {staged_path}"
+                    worker_errors.append(_translate_exception(OSError, message, exc))
+                # The staged file is now the saved recording, or it stays on
+                # disk for the user. Either way it is no longer this worker's
+                # to delete.
+                state.temporary_output_path = None
 
         worker_error = (
             _combine_errors("Failed to finalize audio worker", worker_errors)
@@ -343,8 +349,8 @@ class _AudioWorker:
 
         Keeping the worker state alive lets the multitrack coordinator roll
         every already-published track back if a later track fails. The caller
-        must finish with either ``complete_published_output`` or
-        ``finalize(publish=False)``.
+        must finish with ``complete_published_output``, or with
+        ``keep_staged_output`` once it has rolled the publication back.
         """
         state = self._state
         if state is None:
@@ -394,6 +400,19 @@ class _AudioWorker:
             raise RuntimeError("Audio worker still owns staged WAV output")
         if state.final_output_path is not None and not state.output_published:
             raise RuntimeError("Audio worker output was not published")
+        self._state = None
+
+    def keep_staged_output(self) -> None:
+        """Release drained worker state and leave any staged file on disk.
+
+        For a recording that could not be published: the staged file still
+        holds its audio, and it belongs to the user from here on.
+        """
+        state = self._state
+        if state is None:
+            return
+        if state.thread is not None:
+            raise RuntimeError("Audio worker must be drained before keeping output")
         self._state = None
 
     def _discard_temporary_output_into(
@@ -491,8 +510,7 @@ class _AudioWorker:
                     final_output_path = config.output_path.absolute()
                     if final_output_path.is_dir():
                         # os.replace() can't overwrite a directory; fail at
-                        # start() instead of discarding the whole recording at
-                        # stop().
+                        # start() instead of failing to save at stop().
                         raise IsADirectoryError(
                             errno.EISDIR,
                             os.strerror(errno.EISDIR),

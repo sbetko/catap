@@ -901,38 +901,6 @@ def test_failed_capture_remains_unpublishable_across_cleanup_retry(
     assert recorder.needs_cleanup is False
 
 
-def test_publication_failure_restores_every_preexisting_destination(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output_paths = _paths(tmp_path, 2)
-    original_contents = [b"original-one", b"original-two"]
-    for path, content in zip(output_paths, original_contents, strict=True):
-        path.write_bytes(content)
-
-    recorder = MultitrackAudioRecorder([11, 12], output_paths)
-    _start_test_workers(recorder)
-    for worker, data in zip(
-        recorder._core._workers,
-        (b"\x01\x00", b"\x02\x00"),
-        strict=True,
-    ):
-        assert worker.enqueue_audio_bytes(data, 1)
-
-    monkeypatch.setattr(
-        recorder._core._workers[1],
-        "publish_staged_output",
-        lambda: (_ for _ in ()).throw(OSError("second publish failed")),
-    )
-
-    with pytest.raises(OSError, match="second publish failed"):
-        recorder.stop()
-
-    assert [path.read_bytes() for path in output_paths] == original_contents
-    assert list(tmp_path.glob("*.catap-backup")) == []
-    assert recorder.needs_cleanup is False
-
-
 def test_successful_publication_commits_every_track_and_removes_backups(
     tmp_path: Path,
 ) -> None:
@@ -1163,14 +1131,14 @@ def test_rollback_restores_anchored_destinations_after_chdir(
         "publish_staged_output",
         fail_second_publish,
     )
+    kept_paths = _staged_paths([start_directory / path for path in relative_paths])
     monkeypatch.chdir(later_directory)
 
     with pytest.raises(OSError, match="second publish failed"):
         recorder.stop()
 
-    assert {
-        path: path.read_bytes() for path in start_directory.iterdir()
-    } == start_contents
+    assert {path: path.read_bytes() for path in start_contents} == start_contents
+    assert sorted(start_directory.iterdir()) == sorted([*start_contents, *kept_paths])
     assert {
         path: (path.read_bytes(), path.stat().st_ino)
         for path in later_directory.iterdir()
@@ -1215,22 +1183,32 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
                 raise OSError("backup restore failed")
         return real_replace(source, target)
 
+    kept_paths = _staged_paths(output_paths)
     monkeypatch.setattr(Path, "replace", fail_first_restore)
 
-    with pytest.raises(OSError, match="second publish failed"):
+    with pytest.raises(OSError, match="second publish failed") as raised:
         recorder.stop()
 
+    assert str(raised.value) == (
+        f"Failed to save the recording: second publish failed. {_kept_in(kept_paths)}"
+    )
     assert recorder.needs_cleanup
     assert output_paths[0].exists() is False
     assert output_paths[1].read_bytes() == original_contents[1]
     assert list(tmp_path.glob("*.catap-backup"))
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
 
-    recorder.stop()
+    # The retry finishes the rollback and reports the unsaved recording again.
+    with pytest.raises(OSError, match="second publish failed") as retried:
+        recorder.stop()
 
+    assert str(retried.value) == str(raised.value)
+    assert retried.value.__notes__ == ["Failed to stop recording cleanly"]
     assert [path.read_bytes() for path in output_paths] == original_contents
-    assert list(tmp_path.glob("*.catap-backup")) == []
     assert restore_attempts == 2
     assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *output_paths])
 
 
 def test_commit_retries_backup_unlink_without_rolling_back_published_wavs(
@@ -1534,6 +1512,211 @@ def test_cleanup_after_a_failed_capture_close_leaves_the_saved_tracks_alone(
     assert recorder.capture_failed is False
     assert [_file_identity(path) for path in output_paths] == saved
     assert sorted(tmp_path.iterdir()) == output_paths
+
+
+def _staged_paths(output_paths: list[Path]) -> list[Path]:
+    """Return the file each track is being written to before it is published."""
+    staged_paths: list[Path] = []
+    for path in output_paths:
+        (staged_path,) = path.parent.glob(f".{path.name}.*.tmp")
+        staged_paths.append(staged_path)
+    return staged_paths
+
+
+def _kept_in(staged_paths: list[Path]) -> str:
+    """Return the sentence that tells the user where each track's audio is."""
+    files = ", ".join(
+        f"{path} (track {index})" for index, path in enumerate(staged_paths)
+    )
+    return f"The recorded audio was kept in {files}"
+
+
+@pytest.mark.parametrize(
+    "earlier", [None, b"earlier recording"], ids=["new-files", "replaced-files"]
+)
+def test_stop_that_cannot_save_one_track_keeps_every_track_and_names_its_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, earlier: bytes | None
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    if earlier is not None:
+        for path in output_paths:
+            path.write_bytes(earlier)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    real_replace = Path.replace
+
+    def fail_onto_the_second_track(source: Path, target: Path) -> Path:
+        if target == output_paths[1]:
+            raise PermissionError("publish denied")
+        return real_replace(source, target)
+
+    # The first track is already in place when the second cannot be moved.
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_onto_the_second_track)
+        with pytest.raises(OSError, match="publish denied") as raised:
+            recorder.stop()
+
+    assert str(raised.value) == (
+        f"Failed to save the recording: publish denied. {_kept_in(kept_paths)}"
+    )
+    assert isinstance(raised.value.__cause__, PermissionError)
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    if earlier is None:
+        assert sorted(tmp_path.iterdir()) == sorted(kept_paths)
+    else:
+        assert [path.read_bytes() for path in output_paths] == [earlier, earlier]
+        assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *output_paths])
+
+    # The kept files are the user's from here on. The next recording does not
+    # delete or reuse them.
+    recorder.start()
+    recorder.stop()
+
+    assert _saved_frames(output_paths) == [b"", b""]
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+
+
+def test_stop_that_cannot_back_up_a_destination_keeps_every_track(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_copy(source: Path, target: Path) -> None:
+        del source, target
+        raise OSError("backup failed")
+
+    output_paths = _paths(tmp_path, 2)
+    for path in output_paths:
+        path.write_bytes(b"earlier recording")
+    earlier = [_file_identity(path) for path in output_paths]
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    monkeypatch.setattr(core_module.shutil, "copy2", fail_copy)
+
+    with pytest.raises(OSError, match="backup failed") as raised:
+        recorder.stop()
+
+    assert str(raised.value) == (
+        f"Failed to save the recording: backup failed. {_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert [_file_identity(path) for path in output_paths] == earlier
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *output_paths])
+
+
+def test_stop_keeps_every_track_when_a_destination_appears_while_it_saves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    first_worker = recorder._core._workers[0]
+    publish_first_track = first_worker.publish_staged_output
+
+    def publish_then_let_someone_write_the_second() -> None:
+        publish_first_track()
+        output_paths[1].write_bytes(b"written by someone else")
+
+    monkeypatch.setattr(
+        first_worker, "publish_staged_output", publish_then_let_someone_write_the_second
+    )
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording: ") as raised:
+        recorder.stop()
+
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert str(raised.value) == (
+        "Failed to save the recording: Multitrack output destination appeared "
+        f"while recording was being published: {output_paths[1]}. "
+        f"{_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert not output_paths[0].exists()
+    assert output_paths[1].read_bytes() == b"written by someone else"
+
+
+def test_a_track_that_cannot_be_moved_back_is_named_where_it_is_until_a_retry_moves_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    real_replace = Path.replace
+    moves_back = 0
+
+    def fail_the_second_track_and_the_first_move_back(
+        source: Path, target: Path
+    ) -> Path:
+        nonlocal moves_back
+        if target == output_paths[1]:
+            raise PermissionError("publish denied")
+        if source == output_paths[0]:
+            moves_back += 1
+            if moves_back == 1:
+                raise PermissionError("move back failed")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_the_second_track_and_the_first_move_back)
+
+    with pytest.raises(OSError, match="publish denied") as raised:
+        recorder.stop()
+
+    # The first track is still at its output path.
+    assert str(raised.value) == (
+        "Failed to save the recording: publish denied. The recorded audio was "
+        f"kept in {output_paths[0]} (track 0), {kept_paths[1]} (track 1)"
+    )
+    assert "move back failed" in raised.value.__notes__[1]
+    assert recorder.needs_cleanup is True
+    assert sorted(tmp_path.iterdir()) == sorted([output_paths[0], kept_paths[1]])
+
+    # The retry moves it back and says where it is now.
+    with pytest.raises(OSError, match="publish denied") as retried:
+        recorder.stop()
+
+    assert str(retried.value) == (
+        f"Failed to save the recording: publish denied. {_kept_in(kept_paths)}"
+    )
+    assert retried.value.__cause__ is raised.value.__cause__
+    assert retried.value.__notes__ == ["Failed to stop recording cleanly"]
+    assert moves_back == 2
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == sorted(kept_paths)
+    with pytest.raises(RuntimeError, match="Not recording"):
+        recorder.stop()
+
+
+def test_stop_finishes_its_rollback_when_a_published_track_has_been_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+
+    def fail_after_someone_removes_the_first_track() -> None:
+        output_paths[0].unlink()
+        raise PermissionError("publish denied")
+
+    monkeypatch.setattr(
+        recorder._core._workers[1],
+        "publish_staged_output",
+        fail_after_someone_removes_the_first_track,
+    )
+
+    with pytest.raises(OSError, match="publish denied") as raised:
+        recorder.stop()
+
+    assert str(raised.value) == (
+        "Failed to save the recording: publish denied. "
+        f"The recorded audio was kept in {kept_paths[1]} (track 1)"
+    )
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
+    # There is nothing to move back, so nothing is left for a retry.
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == [kept_paths[1]]
 
 
 def test_stop_discards_every_track_when_the_device_does_not_stop(

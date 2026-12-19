@@ -287,8 +287,8 @@ def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
 
 
 def test_worker_start_rejects_directory_destination(tmp_path) -> None:
-    # The staging file cannot be renamed over a directory, so without this
-    # check the failure comes at stop() and discards the whole recording.
+    # The staging file can't be renamed over a directory, so without this
+    # check the failure wouldn't surface until stop().
     output_path = tmp_path / "recording.wav"
     output_path.mkdir()
     worker = _make_worker()
@@ -502,6 +502,30 @@ def test_finalize_before_drain_rejects_live_worker(tmp_path) -> None:
     assert worker.drain_and_collect() == []
     worker.finalize(publish=False)
     assert worker.needs_cleanup is False
+
+
+def test_keep_staged_output_releases_the_worker_and_leaves_its_file(tmp_path) -> None:
+    output_path = tmp_path / "recording.wav"
+    worker = _make_worker()
+    worker.start(
+        _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
+    )
+    data = struct.pack("<3h", 100, -200, 300)
+    assert worker.enqueue_audio_bytes(data, 3) is True
+    staged_path = worker.staged_output_path
+    assert staged_path is not None
+
+    with pytest.raises(RuntimeError, match="must be drained before keeping"):
+        worker.keep_staged_output()
+
+    assert worker.drain_and_collect() == []
+    worker.keep_staged_output()
+
+    assert worker.needs_cleanup is False
+    assert worker.staged_output_path is None
+    assert list(tmp_path.iterdir()) == [staged_path]
+    with wave.open(str(staged_path), "rb") as wav_file:
+        assert wav_file.readframes(3) == data
 
 
 def test_start_worker_failure_closes_resources_without_join(
@@ -754,14 +778,18 @@ def test_stop_preserves_write_failure_cause(
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
 
 
-def test_publish_failure_discards_temp_and_preserves_existing_output(
+def test_publish_failure_keeps_the_staged_file_and_the_existing_output(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output_path = tmp_path / "recording.wav"
     output_path.write_bytes(b"existing audio")
     worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path))
+    worker.start(
+        _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
+    )
+    data = struct.pack("<3h", 100, -200, 300)
+    assert worker.enqueue_audio_bytes(data, 3) is True
 
     def _fail_replace(source: Path, destination: Path) -> Path:
         del source, destination
@@ -769,15 +797,41 @@ def test_publish_failure_discards_temp_and_preserves_existing_output(
 
     monkeypatch.setattr(Path, "replace", _fail_replace)
 
-    with pytest.raises(
-        OSError,
-        match="Failed to publish WAV file: publish denied",
-    ) as exc_info:
+    with pytest.raises(OSError, match="publish denied") as exc_info:
         worker.stop()
 
+    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
+    assert str(exc_info.value) == (
+        f"Failed to save the recording to {output_path}: publish denied. "
+        f"The recorded audio was kept in {staged_path}"
+    )
     assert isinstance(exc_info.value.__cause__, PermissionError)
+    assert worker.needs_cleanup is False
     assert output_path.read_bytes() == b"existing audio"
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    with wave.open(str(staged_path), "rb") as wav_file:
+        assert wav_file.readframes(3) == data
+
+
+def test_publish_failure_does_not_claim_a_staged_file_that_is_gone(tmp_path) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"existing audio")
+    worker = _make_worker()
+    worker.start(_make_worker_config(output_path=output_path))
+    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
+    staged_path.unlink()
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording to ") as exc_info:
+        worker.stop()
+
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, FileNotFoundError)
+    assert cause.filename == str(staged_path)
+    assert str(exc_info.value) == (
+        f"Failed to save the recording to {output_path}: {cause}"
+    )
+    assert worker.needs_cleanup is False
+    assert output_path.read_bytes() == b"existing audio"
+    assert list(tmp_path.iterdir()) == [output_path]
 
 
 def test_temp_discard_failure_does_not_mask_callback_failure(
