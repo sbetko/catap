@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import threading
 import time
 import wave
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -1456,6 +1458,21 @@ def _file_identity(path: Path) -> tuple[int, int, bytes]:
     """Return what changes if a file is replaced or rewritten."""
     path_stat = path.stat()
     return path_stat.st_ino, path_stat.st_mtime_ns, path.read_bytes()
+
+
+def test_a_stopped_recorder_is_collected_once_the_program_drops_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 1))
+    recorder.start()
+    recorder.stop()
+    core = weakref.ref(recorder._core)
+
+    del recorder
+    gc.collect()
+
+    # The registry of recorders to stop at exit holds it only weakly.
+    assert core() is None
 
 
 def test_stop_that_cannot_close_the_capture_saves_every_track(

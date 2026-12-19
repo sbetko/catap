@@ -96,11 +96,9 @@ def _is_live(recorder: _ExitStoppable) -> bool:
     return recorder._lifecycle_state != "idle" or recorder.needs_cleanup
 
 
-# Weakly track started recorders by id() so subclasses with custom __eq__
-# (or unhashable subclasses) still work.
-_EXIT_STOP_RECORDERS: weakref.WeakValueDictionary[int, _ExitStoppable] = (
-    weakref.WeakValueDictionary()
-)
+# Every capture that has been started. The references are weak so that the
+# registry does not keep an idle recorder alive after the program drops it.
+_EXIT_STOP_RECORDERS: weakref.WeakSet[_ExitStoppable] = weakref.WeakSet()
 _EXIT_STOP_LOCK = threading.Lock()
 _exit_stop_begun = False
 
@@ -119,7 +117,7 @@ def _exit_stop_registered(recorder: _ExitStoppable) -> Generator[None]:
             raise RuntimeError(
                 "Cannot start recording while the interpreter is exiting"
             )
-        _EXIT_STOP_RECORDERS[id(recorder)] = recorder
+        _EXIT_STOP_RECORDERS.add(recorder)
         yield
 
 
@@ -156,7 +154,7 @@ def _stop_live_recorders_at_exit() -> None:
     with _EXIT_STOP_LOCK:
         _exit_stop_begun = True
         recorders = [
-            recorder for recorder in _EXIT_STOP_RECORDERS.values() if _is_live(recorder)
+            recorder for recorder in _EXIT_STOP_RECORDERS if _is_live(recorder)
         ]
 
     threads: list[threading.Thread] = []

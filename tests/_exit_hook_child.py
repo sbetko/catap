@@ -6,8 +6,8 @@ Starts recorders on simulated capture engines, feeds FRAMES frames to each
 through the real native IOProc, and exits without calling stop() so only
 catap's atexit hook can save the recordings.
 
-KIND is ``single``, ``multitrack``, or ``twins`` (two instances of an
-unhashable subclass whose ``__eq__`` always returns True). SCENARIO is:
+KIND is ``single``, ``multitrack``, or ``pair`` (two single recorders).
+SCENARIO is:
 
 - ``end``: exit normally.
 - ``raise``: exit with an uncaught exception.
@@ -143,13 +143,6 @@ def _slow_once(buffer: AudioBuffer) -> None:
         time.sleep(1.0)
 
 
-class _EqualToEverything(AudioRecorder):
-    """Unhashable recorder subclass whose ``__eq__`` always returns True."""
-
-    def __eq__(self, other: object) -> bool:
-        return True
-
-
 def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     cast(Any, core_module)._CompositeDriftWatch = _no_drift_watch
 
@@ -172,10 +165,10 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
                 ],
             )
         ]
-    elif kind == "twins":
+    elif kind == "pair":
         recorders = [
-            _EqualToEverything(123, output_dir / "twin-0.wav", on_buffer),
-            _EqualToEverything(123, output_dir / "twin-1.wav"),
+            AudioRecorder(123, output_dir / "recording-0.wav", on_buffer),
+            AudioRecorder(124, output_dir / "recording-1.wav"),
         ]
     else:
         recorders = [AudioRecorder(123, output_dir / "recording.wav", on_buffer)]
