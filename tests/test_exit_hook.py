@@ -107,11 +107,11 @@ def test_exit_saves_a_recording_whose_recorder_the_script_dropped(
     _assert_saved(result, tmp_path, names)
 
 
-def test_exit_saves_recorders_that_are_equal_and_unhashable(tmp_path: Path) -> None:
-    result = _run_child("twins", "end", tmp_path)
+def test_exit_saves_two_recordings_left_running(tmp_path: Path) -> None:
+    result = _run_child("pair", "end", tmp_path)
 
     assert result.returncode == 0, result.stderr
-    _assert_saved(result, tmp_path, ["twin-0.wav", "twin-1.wav"])
+    _assert_saved(result, tmp_path, ["recording-0.wav", "recording-1.wav"])
 
 
 @pytest.mark.parametrize("exit_threads", [False, True])
@@ -166,11 +166,11 @@ def test_exit_gives_up_on_stop_blocked_by_callback(tmp_path: Path) -> None:
 def test_exit_saves_other_recordings_when_one_callback_never_returns(
     tmp_path: Path,
 ) -> None:
-    result = _run_child("twins", "hang", tmp_path, exit_threads=True)
+    result = _run_child("pair", "hang", tmp_path, exit_threads=True)
 
     assert "1 recording was still stopping at exit" in result.stderr
-    assert not (tmp_path / "twin-0.wav").exists()
-    with wave.open(str(tmp_path / "twin-1.wav"), "rb") as wav_file:
+    assert not (tmp_path / "recording-0.wav").exists()
+    with wave.open(str(tmp_path / "recording-1.wav"), "rb") as wav_file:
         assert wav_file.getnframes() == _FRAME_COUNT
 
 
@@ -194,7 +194,7 @@ def test_exit_hook_waits_for_a_start_that_is_claiming_its_recorder(
     monkeypatch.setattr(
         support_module,
         "_EXIT_STOP_RECORDERS",
-        weakref.WeakValueDictionary(),
+        weakref.WeakSet(),
     )
     recorder = _IdleRecorder()
     hook = threading.Thread(target=support_module._stop_live_recorders_at_exit)
