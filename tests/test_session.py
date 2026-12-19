@@ -11,7 +11,7 @@ import pytest
 import catap._capture_support as support_module
 import catap.bindings.process as process_module
 import catap.session as session_module
-from _fakes import CtrlC, FakeCaptureEngine
+from _fakes import CoreAudioTeardown, CtrlC, FakeCaptureEngine
 from catap._capture_engine import _TapCaptureSession
 from catap._multitrack import MultitrackAudioRecorder
 from catap.audio_buffer import AudioStreamFormat
@@ -2153,6 +2153,31 @@ def test_ctrl_c_during_multitrack_session_start_discards_every_track(
         "track-0.wav",
         "track-1.wav",
     ]
+
+
+def test_session_stop_destroys_its_tap_when_only_the_device_stop_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(support_module, "AudioPropertyWatch", _no_property_watch)
+    engine = FakeCaptureEngine(track_count=1)
+    core_audio = CoreAudioTeardown(monkeypatch, engine)
+    core_audio.stop_status = 10
+    backend = _OwnRecordersBackend(engine)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        tmp_path / "recording.wav",
+        _backend=cast(Any, backend),
+    )
+    session.start()
+
+    with pytest.raises(OSError, match="Failed to stop audio device: status 10"):
+        session.stop()
+
+    # The recorder released everything it held, so the tap must not outlive
+    # stop(): a muted tap keeps its process muted for as long as it exists.
+    assert core_audio.calls == ["stop", "stop", "destroy IOProc", "destroy aggregate"]
+    assert session.needs_cleanup is False
+    assert backend.live_tap_ids == []
 
 
 @pytest.mark.parametrize("call", ["stop", "close"])

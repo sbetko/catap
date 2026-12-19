@@ -7,8 +7,12 @@ import signal
 import threading
 import time
 from collections.abc import Sequence
+from functools import partial
 from types import FrameType
 
+import pytest
+
+import catap._capture_engine as capture_engine
 from catap._capture_engine import (
     _TapCaptureEngine,
     _TapCaptureSession,
@@ -93,6 +97,50 @@ class FakeCaptureEngine(_TapCaptureEngine):
         session.started = False
         session.io_proc_destroyed = True
         session.aggregate_device_destroyed = True
+
+
+class CoreAudioTeardown:
+    """Makes a fake engine stop and close with ``_TapCaptureEngine``'s own code.
+
+    That code then calls this object in place of Core Audio: stopping the
+    device returns ``stop_status``, destroying the IOProc returns
+    ``destroy_io_proc_status``, destroying the aggregate succeeds, and
+    ``calls`` lists the calls in order. Use it for a teardown that fails
+    partway, which ``FakeCaptureEngine`` cannot do.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, engine: FakeCaptureEngine
+    ) -> None:
+        self.stop_status = 0
+        self.destroy_io_proc_status = 0
+        self.calls: list[str] = []
+        monkeypatch.setattr(capture_engine, "_AudioDeviceStop", self._stop_device)
+        monkeypatch.setattr(
+            capture_engine, "_AudioDeviceDestroyIOProcID", self._destroy_io_proc
+        )
+        monkeypatch.setattr(
+            capture_engine,
+            "_AudioHardwareDestroyAggregateDevice",
+            self._destroy_aggregate_device,
+        )
+        monkeypatch.setattr(engine, "stop", partial(_TapCaptureEngine.stop, engine))
+        monkeypatch.setattr(engine, "close", partial(_TapCaptureEngine.close, engine))
+
+    def _stop_device(self, device_id: int, io_proc_id: object) -> int:
+        del device_id, io_proc_id
+        self.calls.append("stop")
+        return self.stop_status
+
+    def _destroy_io_proc(self, device_id: int, io_proc_id: object) -> int:
+        del device_id, io_proc_id
+        self.calls.append("destroy IOProc")
+        return self.destroy_io_proc_status
+
+    def _destroy_aggregate_device(self, device_id: int) -> int:
+        del device_id
+        self.calls.append("destroy aggregate")
+        return 0
 
 
 class CtrlC:

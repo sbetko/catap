@@ -867,16 +867,24 @@ class _CaptureCore:
         """
         capture_session = self._capture_session
         aggregate_id = self._aggregate_device_id
+        errors: list[BaseException] = []
         try:
             if capture_session is not None:
                 self._capture_engine.close(capture_session)
             elif aggregate_id is not None:
                 self._capture_engine.destroy_aggregate_device(aggregate_id)
         except BaseException as exc:
-            return [exc]
+            errors.append(exc)
+            # When stopping the device fails, engine close() still destroys
+            # the IOProc and aggregate before raising. Nothing remains to retry.
+            if capture_session is None or not (
+                capture_session.io_proc_destroyed
+                and capture_session.aggregate_device_destroyed
+            ):
+                return errors
         self._capture_session = None
         self._aggregate_device_id = None
-        return []
+        return errors
 
     @staticmethod
     def _path_exists_including_symlink(path: Path) -> bool:

@@ -84,6 +84,12 @@ All notable changes to this project will be documented in this file.
   it were the new track. `stop()` now raises `OSError` naming the missing
   temporary file, keeps the other tracks' temporary files, and leaves existing
   files untouched.
+- Fixed `MultitrackAudioRecorder.stop()` leaving `needs_cleanup` `True` when
+  the audio device could not be stopped but the recorder had released
+  everything it held. `start()` was refused, and `MultitrackRecordingSession`
+  kept its taps, so an app it had muted stayed muted, until `stop()` or
+  `close()` was called again. `stop()` still raises the error and discards
+  the tracks, and now leaves nothing to retry.
 
 ## [0.6.3] - 2026-12-09
 
