@@ -57,6 +57,13 @@ All notable changes to this project will be documented in this file.
   `needs_cleanup` stays `True`, and calling `stop()` or `close()` again
   finishes cleanup. Capture failures (dropped buffers, a vanished tap, or a
   format change) still discard every track.
+- Added `AudioRecorder.close()` and context-manager support (`with
+  AudioRecorder(...)`), matching `MultitrackAudioRecorder`. `close()` stops a
+  running recording or retries pending cleanup from a failed `start()`,
+  `stop()`, or `close()`, and does nothing otherwise. The `with` block calls
+  `start()` on entry and `close()` on exit. If the block raises and `close()`
+  raises an `Exception`, the block's exception propagates with the cleanup
+  error attached as a note.
 
 ## [0.6.3] - 2026-12-09
 

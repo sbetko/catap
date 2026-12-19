@@ -389,6 +389,7 @@ def test_public_names() -> None:
     assert [name for name in dir(recorder) if not name.startswith("_")] == [
         "capture_failed",
         "captured_only_silence",
+        "close",
         "drift_compensation_quality",
         "duration_seconds",
         "frames_recorded",
@@ -402,9 +403,6 @@ def test_public_names() -> None:
         "tap_id",
         "wait_for_capture_failure",
     ]
-    # Unlike MultitrackAudioRecorder, it has no close() and is not a context
-    # manager.
-    assert not hasattr(recorder, "__enter__")
 
 
 @pytest.mark.parametrize("output_path", [None, ""])
@@ -1779,6 +1777,202 @@ def test_stop_finishes_a_failed_start_after_the_tap_is_gone(
     assert _names(tmp_path) == []
 
 
+def test_close_stops_the_recording_and_saves_it(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+
+    recorder.close()
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_close_does_nothing_when_there_is_nothing_to_stop(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+
+    recorder.close()
+
+    assert tap.opened == []
+    assert _names(tmp_path) == []
+
+    recorder.start()
+    tap.deliver(_silence(2))
+    recorder.close()
+    recorder.close()
+
+    assert _saved_frames(output_path) == 2
+    # close() does not retire the recorder. The next start() records as usual.
+    recorder.start()
+    tap.deliver(_silence(3))
+    recorder.stop()
+    assert _saved_frames(output_path) == 3
+
+
+def test_close_raises_what_stop_would_raise_and_can_be_retried(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    failure = OSError("close failed")
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    tap.before["close"] = _raise(failure)
+
+    with pytest.raises(OSError, match="close failed") as raised:
+        recorder.close()
+
+    assert raised.value is failure
+    assert failure.__notes__[0] == "Failed to stop recording cleanly"
+    assert recorder.needs_cleanup is True
+    assert _saved_frames(output_path) == 2
+
+    del tap.before["close"]
+    recorder.close()
+
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_close_is_refused_inside_on_buffer(simulate: _Simulator) -> None:
+    refusals: list[str] = []
+    recorder: AudioRecorder
+
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        try:
+            recorder.close()
+        except RuntimeError as exc:
+            refusals.append(str(exc))
+
+    recorder, tap = simulate(on_buffer=on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+    _wait_until(lambda: len(refusals) == 1)
+
+    # Note: the message names stop() even though on_buffer called close().
+    assert refusals == [
+        "Cannot call AudioRecorder.stop() from an on_buffer callback; signal "
+        "the owning thread with threading.Event and call stop() there instead"
+    ]
+    assert recorder.is_recording is True
+    assert recorder.capture_failed is False
+    recorder.close()
+
+
+def test_with_statement_records_for_as_long_as_its_block_runs(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+
+    with recorder as entered:
+        assert entered is recorder
+        assert recorder.is_recording is True
+        tap.deliver(_silence(2))
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def _record_in_a_block_that_raises(
+    recorder: AudioRecorder, tap: _SimulatedTap, error: BaseException
+) -> None:
+    with recorder:
+        tap.deliver(_silence(2))
+        raise error
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
+def test_with_statement_saves_the_recording_when_its_block_raises(
+    simulate: _Simulator,
+    tmp_path: Path,
+    error_type: type[BaseException],
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    error = error_type("block failed")
+    recorder, tap = simulate(output_path)
+
+    with pytest.raises(error_type) as raised:
+        _record_in_a_block_that_raises(recorder, tap, error)
+
+    assert raised.value is error
+    assert not hasattr(error, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_with_statement_raises_the_error_from_its_block_when_close_also_fails(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    error = ValueError("block failed")
+    recorder, tap = simulate(output_path)
+    tap.before["close"] = _raise(OSError("close failed"))
+
+    with pytest.raises(ValueError, match="block failed") as raised:
+        _record_in_a_block_that_raises(recorder, tap, error)
+
+    assert raised.value is error
+    (note,) = error.__notes__
+    assert note.startswith("Cleanup failure while exiting recorder:\n")
+    assert "OSError: close failed\nFailed to stop recording cleanly" in note
+    assert recorder.needs_cleanup is True
+
+    del tap.before["close"]
+    recorder.close()
+
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_with_statement_raises_the_error_from_close_when_its_block_succeeds(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    failure = OSError("device stop failed")
+    recorder, tap = simulate(tmp_path / "recording.wav")
+
+    with pytest.raises(OSError, match="device stop failed") as raised, recorder:
+        tap.before["stop"] = _raise(failure)
+
+    assert raised.value is failure
+    assert failure.__notes__ == ["Failed to stop recording cleanly"]
+    assert recorder.needs_cleanup is False
+    assert _names(tmp_path) == []
+
+
+def test_with_statement_does_not_run_its_block_when_start_fails(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    failure = OSError("device start failed")
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    tap.before["start"] = _raise(failure)
+    block_ran = False
+
+    with pytest.raises(OSError, match="device start failed") as raised, recorder:
+        block_ran = True
+
+    assert raised.value is failure
+    assert block_ran is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _names(tmp_path) == []
+
+
 def test_start_and_stop_work_off_the_main_thread(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
@@ -2021,6 +2215,46 @@ def test_ctrl_c_during_stop_saves_the_recording_before_it_is_raised(
 
     assert not hasattr(raised.value, "__notes__")
     assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_ctrl_c_during_close_saves_the_recording_before_it_is_raised(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    tap.before["stop"] = ctrl_c.send
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.close()
+
+    assert not hasattr(raised.value, "__notes__")
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert _saved_frames(output_path) == 2
+
+
+def test_with_statement_raises_ctrl_c_from_close_although_its_block_raised(
+    simulate: _Simulator,
+    tmp_path: Path,
+    ctrl_c: CtrlC,
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    error = ValueError("block failed")
+    recorder, tap = simulate(output_path)
+    tap.before["stop"] = ctrl_c.send
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        _record_in_a_block_that_raises(recorder, tap, error)
+
+    assert raised.value.__context__ is error
+    assert not hasattr(error, "__notes__")
     assert recorder.needs_cleanup is False
     assert tap.released
     assert _saved_frames(output_path) == 2
