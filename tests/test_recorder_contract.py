@@ -1323,6 +1323,35 @@ def test_stop_that_cannot_save_the_file_keeps_the_audio_and_names_its_file(
     assert _names(tmp_path) == sorted([kept_path.name, "recording.wav"])
 
 
+def test_stop_does_not_take_an_older_file_for_a_recording_whose_staged_file_is_gone(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"older recording")
+    older_inode = output_path.stat().st_ino
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    tap.deliver(_silence(2))
+    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
+    staged_path.unlink()
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording to ") as raised:
+        recorder.stop()
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, FileNotFoundError)
+    assert cause.filename == str(staged_path)
+    assert str(raised.value) == (
+        f"Failed to save the recording to {output_path}: {cause}"
+    )
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert tap.released
+    assert output_path.read_bytes() == b"older recording"
+    assert output_path.stat().st_ino == older_inode
+    assert _names(tmp_path) == ["recording.wav"]
+
+
 def test_stop_saves_the_buffer_the_device_delivers_while_it_stops(
     simulate: _Simulator, tmp_path: Path
 ) -> None:

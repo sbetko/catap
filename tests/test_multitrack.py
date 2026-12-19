@@ -1719,6 +1719,165 @@ def test_stop_finishes_its_rollback_when_a_published_track_has_been_removed(
     assert list(tmp_path.iterdir()) == [kept_paths[1]]
 
 
+@pytest.mark.parametrize("missing", [0, 1])
+def test_stop_does_not_take_an_older_file_for_a_track_whose_staged_file_is_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: int
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    for path in output_paths:
+        path.write_bytes(b"older recording")
+    older = _file_identity(output_paths[missing])
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    staged_paths = _staged_paths(output_paths)
+    staged_paths[missing].unlink()
+    kept = 1 - missing
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording: ") as raised:
+        recorder.stop()
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, FileNotFoundError)
+    assert cause.filename == str(staged_paths[missing])
+    assert str(raised.value) == (
+        f"Failed to save the recording: {cause}. "
+        f"The recorded audio was kept in {staged_paths[kept]} (track {kept})"
+    )
+    assert recorder.needs_cleanup is False
+    # Nothing replaced, moved, or restored the file at the lost track's
+    # output path.
+    assert _file_identity(output_paths[missing]) == older
+    assert output_paths[kept].read_bytes() == b"older recording"
+    assert _saved_frames([staged_paths[kept]]) == [bytes([kept + 1, 0])]
+    assert sorted(tmp_path.iterdir()) == sorted([staged_paths[kept], *output_paths])
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_stop_saves_no_track_when_one_staged_file_is_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: int
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    staged_paths = _staged_paths(output_paths)
+    staged_paths[missing].unlink()
+    kept = 1 - missing
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording: ") as raised:
+        recorder.stop()
+
+    assert isinstance(raised.value.__cause__, FileNotFoundError)
+    assert str(raised.value).endswith(
+        f"The recorded audio was kept in {staged_paths[kept]} (track {kept})"
+    )
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == [staged_paths[kept]]
+
+
+def test_stop_leaves_a_file_that_appears_where_a_lost_track_was_to_go(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    kept_paths[1].unlink()
+    first_worker = recorder._core._workers[0]
+    publish_first_track = first_worker.publish_staged_output
+
+    def publish_then_let_someone_write_the_second() -> None:
+        publish_first_track()
+        output_paths[1].write_bytes(b"written by someone else")
+
+    monkeypatch.setattr(
+        first_worker, "publish_staged_output", publish_then_let_someone_write_the_second
+    )
+
+    with pytest.raises(OSError, match="destination appeared") as raised:
+        recorder.stop()
+
+    # The second track's rename was never called, so the file at its
+    # output path is not that track.
+    assert str(raised.value).endswith(
+        f"The recorded audio was kept in {kept_paths[0]} (track 0)"
+    )
+    assert recorder.needs_cleanup is False
+    assert output_paths[1].read_bytes() == b"written by someone else"
+    assert sorted(tmp_path.iterdir()) == sorted([kept_paths[0], output_paths[1]])
+
+
+def test_stop_keeps_a_staged_track_when_another_file_lands_at_its_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    real_replace = Path.replace
+
+    def fail_as_someone_writes_the_destination(source: Path, target: Path) -> Path:
+        if source != kept_paths[0]:
+            return real_replace(source, target)
+        target.write_bytes(b"written by someone else")
+        raise PermissionError("publish denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_as_someone_writes_the_destination)
+        with pytest.raises(OSError, match="publish denied") as raised:
+            recorder.stop()
+
+    # The first track's staged file is still there, so the file at its
+    # output path is not that track and must not be moved over it.
+    assert str(raised.value) == (
+        f"Failed to save the recording: publish denied. {_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert output_paths[0].read_bytes() == b"written by someone else"
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, output_paths[0]])
+
+
+@pytest.mark.parametrize(
+    "older", [b"older recording", None], ids=["over-an-older-file", "at-an-empty-path"]
+)
+def test_stop_moves_a_track_back_when_its_rename_took_effect_but_raised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, older: bytes | None
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    replaced = [] if older is None else output_paths
+    if older is not None:
+        for path in output_paths:
+            path.write_bytes(older)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    real_replace = Path.replace
+
+    def lose_the_reply_for_the_first_track(source: Path, target: Path) -> Path:
+        if source != kept_paths[0]:
+            return real_replace(source, target)
+        # Put a copy at the output path so it doesn't have the inode number
+        # the staged file was created with. On FAT32 and exFAT that number
+        # changes once the file holds data.
+        copy = tmp_path / "copy"
+        copy.write_bytes(source.read_bytes())
+        source.unlink()
+        real_replace(copy, target)
+        raise TimeoutError("no reply from the file server")
+
+    # The first track is at its output path, but its worker was told that the
+    # rename failed.
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", lose_the_reply_for_the_first_track)
+        with pytest.raises(OSError, match="no reply from the file server") as raised:
+            recorder.stop()
+
+    assert str(raised.value) == (
+        "Failed to save the recording: no reply from the file server. "
+        f"{_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert [path.read_bytes() for path in replaced] == [older] * len(replaced)
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *replaced])
+
+
 def test_stop_discards_every_track_when_the_device_does_not_stop(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

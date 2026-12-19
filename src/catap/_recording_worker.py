@@ -151,33 +151,6 @@ class _AudioWorker:
         return None if state is None else state.temporary_output_path
 
     @property
-    def output_was_published(self) -> bool:
-        """True when the staged output reached its final path.
-
-        The filesystem check closes the interruption window after
-        ``Path.replace`` succeeds but before Python records the transition.
-        This property is used only by the multitrack publication transaction,
-        while the worker is drained and no other code mutates its paths.
-        """
-        state = self._state
-        if state is None:
-            return False
-        if state.output_published:
-            return True
-        temporary_path = state.temporary_output_path
-        final_path = state.final_output_path
-        if (
-            temporary_path is not None
-            and not temporary_path.exists()
-            and final_path is not None
-            and final_path.exists()
-        ):
-            state.temporary_output_path = None
-            state.output_published = True
-            return True
-        return False
-
-    @property
     def capture_is_invalid(self) -> bool:
         """True once a sink/drop failure makes this worker unpublishable."""
         state = self._state
@@ -365,26 +338,13 @@ class _AudioWorker:
             return
 
         final_path = state.final_output_path
-        temporary_path = state.temporary_output_path
-        if final_path is None:
-            state.output_published = True
-            return
-        if temporary_path is None:
-            if final_path.exists():
-                state.output_published = True
-                return
-            raise RuntimeError("Staged WAV output disappeared before publication")
-        if not temporary_path.exists():
-            if final_path.exists():
-                # ``replace`` completed before an interruption prevented the
-                # in-memory state transition below.
-                state.temporary_output_path = None
-                state.output_published = True
-                return
-            raise RuntimeError("Staged WAV output disappeared before publication")
-
-        temporary_path.replace(final_path)
-        state.temporary_output_path = None
+        if final_path is not None:
+            staged_path = state.temporary_output_path
+            assert staged_path is not None
+            # If the staged file is gone, replace() raises FileNotFoundError.
+            # Whatever is at final_path then is not this recording.
+            staged_path.replace(final_path)
+            state.temporary_output_path = None
         state.output_published = True
 
     def complete_published_output(self) -> None:
