@@ -1432,17 +1432,29 @@ def test_stop_finishes_a_failed_start_after_the_taps_are_gone(
     assert list(tmp_path.iterdir()) == []
 
 
-def _start_with_one_frame_per_track(
+def _two_track_recorder(
     monkeypatch: pytest.MonkeyPatch, output_paths: list[Path]
 ) -> tuple[MultitrackAudioRecorder, _VanishingTapEngine]:
-    """Start a simulated two-track capture and give each track one frame."""
+    """Return a simulated two-track recorder that has not been started."""
     monkeypatch.setattr(core_module, "_ABANDONED_NATIVE_CAPTURES", [])
     recorder = _simulated_recorder(monkeypatch, output_paths)
     engine = _VanishingTapEngine()
     recorder._core._capture_engine = engine
-    recorder.start()
+    return recorder, engine
+
+
+def _give_each_track_one_frame(recorder: MultitrackAudioRecorder) -> None:
     for index, worker in enumerate(recorder._core._workers):
         assert worker.enqueue_audio_bytes(bytes([index + 1, 0]), 1)
+
+
+def _start_with_one_frame_per_track(
+    monkeypatch: pytest.MonkeyPatch, output_paths: list[Path]
+) -> tuple[MultitrackAudioRecorder, _VanishingTapEngine]:
+    """Start a simulated two-track capture and give each track one frame."""
+    recorder, engine = _two_track_recorder(monkeypatch, output_paths)
+    recorder.start()
+    _give_each_track_one_frame(recorder)
     return recorder, engine
 
 
@@ -1717,3 +1729,114 @@ def test_stop_publishes_every_track_before_raising_ctrl_c(
     assert all(path.exists() for path in output_paths)
     assert recorder._core._lifecycle_state == "idle"
     assert recorder.needs_cleanup is False
+
+
+def test_with_statement_records_for_as_long_as_its_block_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _two_track_recorder(monkeypatch, output_paths)
+
+    with recorder as entered:
+        assert entered is recorder
+        assert recorder.is_recording is True
+        _give_each_track_one_frame(recorder)
+
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert sorted(tmp_path.iterdir()) == output_paths
+
+
+def _record_in_a_block_that_raises(
+    recorder: MultitrackAudioRecorder, error: BaseException
+) -> None:
+    with recorder:
+        _give_each_track_one_frame(recorder)
+        raise error
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
+def test_with_statement_saves_every_track_when_its_block_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error_type: type[BaseException],
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    error = error_type("block failed")
+    recorder, _ = _two_track_recorder(monkeypatch, output_paths)
+
+    with pytest.raises(error_type) as raised:
+        _record_in_a_block_that_raises(recorder, error)
+
+    assert raised.value is error
+    assert not hasattr(error, "__notes__")
+    assert recorder.is_recording is False
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
+
+
+def test_with_statement_raises_the_error_from_its_block_when_close_also_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    error = ValueError("block failed")
+    recorder, engine = _two_track_recorder(monkeypatch, output_paths)
+    engine.close_error = OSError("close failed")
+
+    with pytest.raises(ValueError, match="block failed") as raised:
+        _record_in_a_block_that_raises(recorder, error)
+
+    assert raised.value is error
+    # Nothing reports that close() failed. needs_cleanup is the only sign of
+    # it.
+    assert not hasattr(error, "__notes__")
+    assert recorder.needs_cleanup is True
+
+    engine.close_error = None
+    recorder.close()
+
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
+
+
+def test_with_statement_raises_the_error_from_close_when_its_block_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    failure = OSError("device stop failed")
+
+    def fail_stop(session: capture_module._TapCaptureSession) -> None:
+        del session
+        raise failure
+
+    recorder, engine = _two_track_recorder(monkeypatch, _paths(tmp_path, 2))
+
+    with pytest.raises(OSError, match="device stop failed") as raised, recorder:
+        monkeypatch.setattr(engine, "stop", fail_stop)
+
+    assert raised.value is failure
+    assert failure.__notes__ == ["Failed to stop recording cleanly"]
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_with_statement_does_not_run_its_block_when_start_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    failure = OSError("device start failed")
+
+    def fail_start(session: capture_module._TapCaptureSession) -> None:
+        del session
+        raise failure
+
+    recorder, engine = _two_track_recorder(monkeypatch, _paths(tmp_path, 2))
+    monkeypatch.setattr(engine, "start", fail_start)
+    block_ran = False
+
+    with pytest.raises(OSError, match="device start failed") as raised, recorder:
+        block_ran = True
+
+    assert raised.value is failure
+    assert block_ran is False
+    assert recorder.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
