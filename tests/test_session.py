@@ -2181,6 +2181,36 @@ def test_recording_session_finishes_before_raising_ctrl_c(
 
 
 @pytest.mark.parametrize("call", ["stop", "close"])
+def test_multitrack_session_destroys_its_taps_when_the_last_recorder_stop_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, call: str
+) -> None:
+    class _UnsavedRecorder(_FakeMultitrackRecorder):
+        """Finishes its cleanup and then reports that nothing was saved."""
+
+        def stop(self) -> None:
+            super().stop()
+            raise OSError("Failed to save the recording: publish denied")
+
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _SequentialTapBackend(
+        process_lookup={"Music": music, "Zoom": zoom},
+        multitrack_recorder_cls=_UnsavedRecorder,
+    )
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_multitrack(["Music", "Zoom"], output_dir=tmp_path)
+    session.start()
+
+    with pytest.raises(OSError, match="publish denied") as raised:
+        getattr(session, call)()
+
+    assert raised.value.__notes__ == ["Failed to stop multitrack recording session"]
+    assert session.needs_cleanup is False
+    assert backend.destroyed_tap_ids == [101, 102]
+    assert session.tap_ids == []
+
+
+@pytest.mark.parametrize("call", ["stop", "close"])
 def test_multitrack_session_finishes_before_raising_ctrl_c(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC, call: str
 ) -> None:

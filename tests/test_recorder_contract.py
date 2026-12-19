@@ -1278,7 +1278,7 @@ def test_relative_output_path_is_resolved_when_recording_starts(
     assert _names(later_directory) == []
 
 
-def test_stop_that_cannot_save_the_file_leaves_nothing_behind(
+def test_stop_that_cannot_save_the_file_keeps_the_audio_and_names_its_file(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     output_path = tmp_path / "recording.wav"
@@ -1288,16 +1288,39 @@ def test_stop_that_cannot_save_the_file_leaves_nothing_behind(
     # A file can't be renamed over a directory, so stop() fails to save.
     output_path.mkdir()
 
-    with pytest.raises(OSError, match=r"^Failed to publish WAV file: ") as raised:
+    with pytest.raises(OSError, match=r"^Failed to save the recording to ") as raised:
         recorder.stop()
 
-    assert isinstance(raised.value.__cause__, IsADirectoryError)
-    assert "Failed to stop recording cleanly" in raised.value.__notes__
+    (kept_path,) = (path for path in tmp_path.iterdir() if path != output_path)
+    cause = raised.value.__cause__
+    assert isinstance(cause, IsADirectoryError)
+    assert str(raised.value) == (
+        f"Failed to save the recording to {output_path}: {cause}. "
+        f"The recorded audio was kept in {kept_path}"
+    )
+    assert raised.value.__notes__ == [
+        "Failed to finalize audio worker",
+        "Failed to stop recording cleanly",
+    ]
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is False
+    # Note: capture_failed is true even though capture succeeded and the audio
+    # was kept.
+    assert recorder.capture_failed is True
     assert tap.released
-    assert _names(tmp_path) == ["recording.wav"]
+    assert _saved_frames(kept_path) == 2
     assert _names(output_path) == []
+
+    # The kept file is the user's from here on. The next recording does not
+    # delete or reuse it.
+    output_path.rmdir()
+    recorder.start()
+    tap.deliver(_silence(3))
+    recorder.stop()
+
+    assert _saved_frames(output_path) == 3
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == sorted([kept_path.name, "recording.wav"])
 
 
 def test_stop_saves_the_buffer_the_device_delivers_while_it_stops(

@@ -64,6 +64,20 @@ All notable changes to this project will be documented in this file.
   `start()` on entry and `close()` on exit. If the block raises and `close()`
   raises an `Exception`, the block's exception propagates with the cleanup
   error attached as a note.
+- Fixed `stop()` deleting captured audio when it can't move the temporary WAV
+  file to the output path (for example, if the output path became a
+  directory). The temporary WAV file now stays beside the output path, and
+  `stop()` raises `OSError` naming it (`Failed to save the recording to
+  <path>: <reason>. The recorded audio was kept in <file>` for
+  `AudioRecorder`, or `Failed to save the recording: <reason>. The recorded
+  audio was kept in ...` for `MultitrackAudioRecorder`). For any failed save,
+  `MultitrackAudioRecorder` now raises a plain `OSError` (never a subclass
+  such as `PermissionError`) with the original exception as `__cause__`.
+  Previously it raised `RuntimeError` when an output path changed or appeared
+  mid-save, and the filesystem's own exception otherwise. Code that caught an
+  `OSError` subclass must now catch `OSError`. It keeps every track's
+  temporary file and restores any files already replaced. Failed captures are
+  still discarded.
 
 ## [0.6.3] - 2026-12-09
 
