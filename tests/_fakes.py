@@ -83,17 +83,6 @@ class FakeCaptureEngine(_TapCaptureEngine):
             client_data=client_data,
         )
 
-    def open_tap_capture(
-        self,
-        tap_id: int,
-        callback: object,
-        client_data: object | None = None,
-        *,
-        drift_compensation_quality: DriftCompensationQuality | None = None,
-    ) -> _TapCaptureSession:
-        del tap_id, drift_compensation_quality
-        return self.attach_io_proc(55, callback, client_data)
-
     def start(self, session: _TapCaptureSession) -> None:
         session.started = True
 
