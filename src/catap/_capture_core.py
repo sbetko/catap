@@ -945,6 +945,23 @@ class _CaptureCore:
                 f"being published: {entry.final_path}"
             )
 
+    def _rename_took_effect(self, entry: _OutputPublishEntry) -> bool:
+        """True when a track's replace() raised after moving the staged file.
+
+        A rename can take effect and still raise, as on a network volume that
+        loses the server's reply. The staged file is then gone, and the
+        output path holds a file that wasn't there before publication. A
+        staged file that vanished during recording leaves the output path
+        unchanged.
+        """
+        if self._path_exists_including_symlink(entry.staged_path):
+            return False
+        try:
+            signature = self._path_signature(entry.final_path)
+        except FileNotFoundError:
+            return False
+        return not entry.original_existed or signature != entry.original_signature
+
     def _commit_publication(
         self,
         transaction: _OutputPublishTransaction,
@@ -988,17 +1005,18 @@ class _CaptureCore:
         for entry in transaction.entries:
             if entry.restored:
                 continue
-            worker = self._workers[entry.track_index]
             published = entry.track_index in transaction.published_tracks
-            if (
-                not published
-                and entry.track_index in transaction.attempted_tracks
-                and worker.output_was_published
-            ):
-                transaction.published_tracks.add(entry.track_index)
-                published = True
-
             try:
+                # If publish_staged_output() wasn't called, any file at this
+                # track's output path isn't ours even if its staged file is gone.
+                if (
+                    not published
+                    and entry.track_index in transaction.attempted_tracks
+                    and self._rename_took_effect(entry)
+                ):
+                    transaction.published_tracks.add(entry.track_index)
+                    published = True
+
                 if published and not entry.published_removed:
                     # Move the new recording back to its staged name instead
                     # of deleting it. If something else has removed it,

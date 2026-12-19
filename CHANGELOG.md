@@ -78,6 +78,12 @@ All notable changes to this project will be documented in this file.
   `OSError` subclass must now catch `OSError`. It keeps every track's
   temporary file and restores any files already replaced. Failed captures are
   still discarded.
+- Fixed `MultitrackAudioRecorder.stop()` reporting success when a track's
+  temporary file was deleted during recording and an older file already
+  existed at that track's output path. The older file was left in place as if
+  it were the new track. `stop()` now raises `OSError` naming the missing
+  temporary file, keeps the other tracks' temporary files, and leaves existing
+  files untouched.
 
 ## [0.6.3] - 2026-12-09
 

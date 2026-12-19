@@ -528,6 +528,33 @@ def test_keep_staged_output_releases_the_worker_and_leaves_its_file(tmp_path) ->
         assert wav_file.readframes(3) == data
 
 
+@pytest.mark.parametrize(
+    "older", [None, b"older recording"], ids=["no-file", "older-file"]
+)
+def test_publish_staged_output_raises_when_the_staged_file_is_gone(
+    tmp_path, older: bytes | None
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    if older is not None:
+        output_path.write_bytes(older)
+    worker = _make_worker()
+    worker.start(_make_worker_config(output_path=output_path))
+    assert worker.drain_and_collect() == []
+    staged_path = worker.staged_output_path
+    assert staged_path is not None
+    staged_path.unlink()
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        worker.publish_staged_output()
+
+    assert exc_info.value.filename == str(staged_path)
+    worker.keep_staged_output()
+    assert worker.needs_cleanup is False
+    assert [path.read_bytes() for path in tmp_path.iterdir()] == (
+        [] if older is None else [older]
+    )
+
+
 def test_start_worker_failure_closes_resources_without_join(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
