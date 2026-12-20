@@ -100,6 +100,24 @@ All notable changes to this project will be documented in this file.
   when its block had raised. The block's exception is still the one raised,
   and the error from `close()` is now added to it as a note. A Ctrl-C pressed
   while `close()` was running was dropped the same way and is now raised.
+- `AudioRecorder` and `MultitrackAudioRecorder` now share an implementation,
+  with five caller-visible changes:
+  - `AudioRecorder` now reads its stream format from the aggregate device
+    rather than the tap, matching `MultitrackAudioRecorder`. A single-tap
+    aggregate reports the tap's own layout and sample rate, so the WAV header
+    and `stream_format` are expected to stay the same.
+  - `AudioRecorder` errors for a tap format that changed or couldn't be read
+    now include the tap ID (for example, `Tap 123 stream format changed during
+    capture`).
+  - `MultitrackAudioRecorder` error notes now use `AudioRecorder`'s wording
+    (`Failed to stop recording cleanly` and `Cleanup failure during recorder
+    startup`), without the word "multitrack".
+  - `AudioRecorder.stop()` now waits at most 30 seconds for the drain thread,
+    matching `MultitrackAudioRecorder.stop()`. If the thread hasn't exited by
+    then, `stop()` raises `RuntimeError`, discards the recording, and leaves
+    `needs_cleanup` `True`. Call `stop()` or `close()` again to retry cleanup.
+  - Recordings still running at interpreter exit are stopped and saved as
+    before, but a `stop()` override on a recorder subclass is no longer called.
 
 ## [0.6.3] - 2026-12-09
 
