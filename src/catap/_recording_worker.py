@@ -185,8 +185,6 @@ class _AudioWorker:
             state.work_queue.put(None)
             state.thread.join()
 
-        if state.failures:
-            publish_output = False
         # Each failure is reported once, so that a retried stop() raises only
         # what still fails.
         worker_errors: list[BaseException] = list(state.failures)
@@ -194,7 +192,6 @@ class _AudioWorker:
         dropped_buffers, dropped_frames = self._consume_dropped_stats()
         if dropped_buffers > 0:
             self._mark_capture_invalid(state)
-            publish_output = False
             worker_errors.append(
                 RuntimeError(
                     "Dropped "
