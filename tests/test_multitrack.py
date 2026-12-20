@@ -2151,14 +2151,37 @@ def test_with_statement_raises_the_error_from_its_block_when_close_also_fails(
         _record_in_a_block_that_raises(recorder, error)
 
     assert raised.value is error
-    # Nothing reports that close() failed. needs_cleanup is the only sign of
-    # it.
-    assert not hasattr(error, "__notes__")
+    (note,) = error.__notes__
+    assert note.startswith("Cleanup failure while exiting recorder:\n")
+    assert "OSError: close failed\nFailed to stop recording cleanly" in note
     assert recorder.needs_cleanup is True
 
     engine.close_error = None
     recorder.close()
 
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
+
+
+def test_with_statement_raises_ctrl_c_from_close_although_its_block_raised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctrl_c: CtrlC
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    error = ValueError("block failed")
+    recorder, engine = _two_track_recorder(monkeypatch, output_paths)
+    stop_device = engine.stop
+
+    def stop_device_after_ctrl_c(session: capture_module._TapCaptureSession) -> None:
+        ctrl_c.send()
+        stop_device(session)
+
+    monkeypatch.setattr(engine, "stop", stop_device_after_ctrl_c)
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        _record_in_a_block_that_raises(recorder, error)
+
+    assert raised.value.__context__ is error
+    assert not hasattr(error, "__notes__")
     assert recorder.needs_cleanup is False
     assert _saved_frames(output_paths) == [b"\x01\x00", b"\x02\x00"]
 
