@@ -100,6 +100,10 @@ All notable changes to this project will be documented in this file.
   when its block had raised. The block's exception is still the one raised,
   and the error from `close()` is now added to it as a note. A Ctrl-C pressed
   while `close()` was running was dropped the same way and is now raised.
+- Fixed `with RecordingSession(...)` and `with MultitrackRecordingSession(...)`
+  not raising a Ctrl-C pressed while `close()` was running when the block had
+  raised. `KeyboardInterrupt` was added to the block's exception as a note,
+  and is now raised.
 - `AudioRecorder` and `MultitrackAudioRecorder` now share an implementation,
   with five caller-visible changes:
   - `AudioRecorder` now reads its stream format from the aggregate device

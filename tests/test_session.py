@@ -1242,6 +1242,37 @@ def test_context_manager_attaches_cleanup_failure_to_body_exception(
     assert session.tap_id is None
 
 
+def test_context_manager_raises_ctrl_c_from_close_although_its_block_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])),
+        output_path="recording.wav",
+    )
+    error = ValueError("body boom")
+    interrupt = KeyboardInterrupt()
+
+    def _stop_then_ctrl_c() -> None:
+        backend.created_recorders[0].is_recording = False
+        raise interrupt
+
+    def _block_that_raises() -> None:
+        with session:
+            recorder = backend.created_recorders[0]
+            monkeypatch.setattr(recorder, "stop", _stop_then_ctrl_c)
+            raise error
+
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        _block_that_raises()
+
+    assert exc_info.value is interrupt
+    assert interrupt.__context__ is error
+    assert not hasattr(error, "__notes__")
+    assert session.tap_id is None
+
+
 def test_from_processes_builds_single_tap_for_several_apps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1831,6 +1862,37 @@ def test_multitrack_stop_keeps_undestroyed_taps_for_retried_close(
     assert session.tap_ids == []
     assert session.needs_cleanup is False
     assert backend.destroyed_tap_ids == [101, 102, 101, 102]
+
+
+def test_multitrack_context_manager_raises_ctrl_c_from_close_although_its_block_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _SequentialTapBackend(process_lookup={"Music": music, "Zoom": zoom})
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_multitrack(["Music", "Zoom"], output_dir=tmp_path)
+    error = ValueError("body boom")
+    interrupt = KeyboardInterrupt()
+
+    def _stop_then_ctrl_c() -> None:
+        backend.created_multitrack_recorders[0].is_recording = False
+        raise interrupt
+
+    def _block_that_raises() -> None:
+        with session:
+            recorder = backend.created_multitrack_recorders[0]
+            monkeypatch.setattr(recorder, "stop", _stop_then_ctrl_c)
+            raise error
+
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        _block_that_raises()
+
+    assert exc_info.value is interrupt
+    assert interrupt.__context__ is error
+    assert not hasattr(error, "__notes__")
+    assert session.tap_ids == []
 
 
 def test_multitrack_close_retries_only_taps_that_failed_to_destroy(
