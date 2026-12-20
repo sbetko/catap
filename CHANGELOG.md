@@ -96,6 +96,10 @@ All notable changes to this project will be documented in this file.
   with the counters when `start()` begins. `AudioRecorder` does the same with
   `stream_format` and its counters, where a `start()` that failed early used
   to leave the previous recording's values.
+- Fixed `with MultitrackAudioRecorder(...)` dropping an error from `close()`
+  when its block had raised. The block's exception is still the one raised,
+  and the error from `close()` is now added to it as a note. A Ctrl-C pressed
+  while `close()` was running was dropped the same way and is now raised.
 
 ## [0.6.3] - 2026-12-09
 

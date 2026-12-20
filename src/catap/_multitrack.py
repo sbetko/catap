@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -14,6 +13,7 @@ from catap._capture_core import (
 from catap._native_coreaudio import CATAP_MAX_BUFFERS
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
+    _close_on_exit,
     _validate_max_pending_buffers,
 )
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat
@@ -287,9 +287,5 @@ class MultitrackAudioRecorder:
         self.start()
         return self
 
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if exc is None:
-            self.close()
-            return
-        with contextlib.suppress(BaseException):
-            self.close()
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        _close_on_exit(self.close, exc, "Cleanup failure while exiting recorder")
