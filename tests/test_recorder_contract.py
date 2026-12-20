@@ -1710,6 +1710,26 @@ def test_stop_discards_the_recording_when_the_device_does_not_stop(
     assert _names(tmp_path) == []
 
 
+def test_start_that_fails_shows_nothing_of_the_previous_recording(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    recorder, tap = simulate(tmp_path / "recording.wav")
+    recorder.start()
+    tap.deliver(_floats(0.5, 0.5))
+    recorder.stop()
+    assert recorder.frames_recorded == 1
+    assert recorder.stream_format is not None
+    tap.before["describe"] = _raise(OSError("describe failed"))
+
+    with pytest.raises(OSError, match="describe failed"):
+        recorder.start()
+
+    assert recorder.frames_recorded == 0
+    assert recorder.duration_seconds == 0.0
+    assert recorder.captured_only_silence is True
+    assert recorder.stream_format is None
+
+
 def test_retried_stop_raises_nothing_once_it_has_deleted_the_temporary_file(
     simulate: _Simulator, tmp_path: Path
 ) -> None:

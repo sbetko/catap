@@ -739,6 +739,10 @@ class _CaptureCore:
             # Keep the previous capture's failure query sticky until a new
             # start has successfully claimed the idle lifecycle.
             self._capture_failure_event.clear()
+            # Clear previous formats alongside the counters so a failed
+            # start() can't leave stale stream formats behind.
+            self._stream_formats = []
+            self._public_formats = []
             with self._stats_lock:
                 track_count = self.track_count
                 self._accepted_frames = [0] * track_count

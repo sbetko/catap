@@ -90,6 +90,12 @@ All notable changes to this project will be documented in this file.
   kept its taps, so an app it had muted stayed muted, until `stop()` or
   `close()` was called again. `stop()` still raises the error and discards
   the tracks, and now leaves nothing to retry.
+- Fixed `MultitrackAudioRecorder.stream_formats` still describing the previous
+  recording after a `start()` that failed, although `frames_recorded` and the
+  other counters had been reset. `stream_formats` is now cleared together
+  with the counters when `start()` begins. `AudioRecorder` does the same with
+  `stream_format` and its counters, where a `start()` that failed early used
+  to leave the previous recording's values.
 
 ## [0.6.3] - 2026-12-09
 
