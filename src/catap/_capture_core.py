@@ -34,6 +34,7 @@ from catap._capture_support import (
     _NATIVE_SLOT_FRAME_CAPACITY,
     _CompositeDriftWatch,
     _native_recorder_stat_errors,
+    _packed_bytes_per_frame,
     _validate_tap_stream_format,
 )
 from catap._native_coreaudio import (
@@ -460,15 +461,9 @@ class _CaptureCore:
                 )
         return errors
 
-    @staticmethod
-    def _stream_bytes_per_frame(stream_format: _TapStreamFormat) -> int:
-        return stream_format.bytes_per_frame or (
-            stream_format.num_channels * (stream_format.bits_per_sample // 8)
-        )
-
     def _create_native_recorder(self) -> NativeCoreAudioRecorder:
         frame_sizes = [
-            self._stream_bytes_per_frame(stream_format)
+            _packed_bytes_per_frame(stream_format)
             for stream_format in self._stream_formats
         ]
         return NativeCoreAudioRecorder(
@@ -538,7 +533,7 @@ class _CaptureCore:
                 raise RuntimeError(
                     "Native audio buffer group reported inconsistent input sample times"
                 )
-            expected_byte_count = frame_count * self._stream_bytes_per_frame(
+            expected_byte_count = frame_count * _packed_bytes_per_frame(
                 self._stream_formats[track_index]
             )
             if len(chunk.data) != expected_byte_count:

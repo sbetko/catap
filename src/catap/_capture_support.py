@@ -41,8 +41,8 @@ class UnsupportedTapFormatError(ValueError):
     __module__ = "catap.recorder"
 
 
-def _packed_bytes_per_frame(num_channels: int, bits_per_sample: int) -> int:
-    return num_channels * (bits_per_sample // 8)
+def _packed_bytes_per_frame(stream_format: _TapStreamFormat) -> int:
+    return stream_format.num_channels * (stream_format.bits_per_sample // 8)
 
 
 def _native_recorder_stat_errors(
@@ -133,17 +133,11 @@ def _validate_tap_stream_format(stream_format: _TapStreamFormat) -> None:
             "currently supported"
         )
 
+    expected_bytes_per_frame = _packed_bytes_per_frame(stream_format)
     bytes_per_frame = (
         stream_format.bytes_per_frame
         if stream_format.bytes_per_frame is not None
-        else _packed_bytes_per_frame(
-            stream_format.num_channels,
-            stream_format.bits_per_sample,
-        )
-    )
-    expected_bytes_per_frame = _packed_bytes_per_frame(
-        stream_format.num_channels,
-        stream_format.bits_per_sample,
+        else expected_bytes_per_frame
     )
     if bytes_per_frame != expected_bytes_per_frame:
         raise UnsupportedTapFormatError(
