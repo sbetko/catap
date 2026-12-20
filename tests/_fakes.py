@@ -18,6 +18,7 @@ from catap._capture_engine import (
     _TapCaptureSession,
     _TapStreamFormat,
 )
+from catap._recording_worker import _AudioWorker
 from catap._shield import _LifecycleShield
 from catap.drift import DriftCompensationQuality
 
@@ -102,6 +103,23 @@ class FakeCaptureEngine(_TapCaptureEngine):
         session.started = False
         session.io_proc_destroyed = True
         session.aggregate_device_destroyed = True
+
+
+def enqueue_audio(
+    worker: _AudioWorker,
+    data: bytes,
+    num_frames: int,
+    input_sample_time: float | None = None,
+) -> bool:
+    """Feed ``worker`` a buffer the way ``_CaptureCore`` does for a track.
+
+    Returns False when the worker's queue was full and the buffer was dropped.
+    """
+    if not worker.try_reserve_audio_slot():
+        worker.record_dropped_audio_buffer(num_frames)
+        return False
+    worker.enqueue_reserved_audio_bytes(data, num_frames, input_sample_time)
+    return True
 
 
 class CoreAudioTeardown:

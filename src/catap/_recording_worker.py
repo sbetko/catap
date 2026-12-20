@@ -357,32 +357,6 @@ class _AudioWorker:
             raise RuntimeError("Audio worker must be drained before keeping output")
         self._state = None
 
-    def enqueue_audio_bytes(
-        self,
-        data: bytes,
-        num_frames: int,
-        input_sample_time: float | None = None,
-    ) -> bool:
-        """Queue owned audio bytes from a non-real-time producer."""
-        state = self._state
-        if state is None:
-            return True
-
-        if not self.try_reserve_audio_slot():
-            self._latch_capture_invalid(state)
-            try:
-                self._record_dropped_frames(num_frames)
-            finally:
-                self._signal_capture_failure()
-            return False
-
-        self.enqueue_reserved_audio_bytes(
-            data,
-            num_frames,
-            input_sample_time,
-        )
-        return True
-
     def try_reserve_audio_slot(self) -> bool:
         """Reserve one queue slot without recording a per-track drop."""
         state = self._state

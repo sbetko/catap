@@ -196,27 +196,18 @@ class NativeCoreAudioRecorder:
         *,
         slot_count: int,
         slot_capacity: int,
-        expected_channel_count: int | Sequence[int],
-        bytes_per_frame: int | Sequence[int],
+        expected_channel_count: Sequence[int],
+        bytes_per_frame: Sequence[int],
         library: NativeCoreAudioLibrary | None = None,
     ) -> None:
         """Create the native recorder.
 
-        ``expected_channel_count`` and ``bytes_per_frame`` accept either one
-        value for the classic single-buffer capture, or equal-length
+        ``expected_channel_count`` and ``bytes_per_frame`` are equal-length
         sequences describing every buffer of the aggregate device's input
         AudioBufferList in buffer order.
         """
-        channel_counts = (
-            [expected_channel_count]
-            if isinstance(expected_channel_count, int)
-            else list(expected_channel_count)
-        )
-        frame_sizes = (
-            [bytes_per_frame]
-            if isinstance(bytes_per_frame, int)
-            else list(bytes_per_frame)
-        )
+        channel_counts = list(expected_channel_count)
+        frame_sizes = list(bytes_per_frame)
         if len(channel_counts) != len(frame_sizes):
             raise ValueError(
                 "expected_channel_count and bytes_per_frame must describe "
