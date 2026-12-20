@@ -45,6 +45,9 @@ class FakeCaptureEngine(_TapCaptureEngine):
             is_signed_integer=False,
         )
         self.track_count = track_count
+        # The aggregate device's sample rate, when a test needs it to
+        # differ from the tap's.
+        self.aggregate_sample_rate: float | None = None
 
     def describe_tap_stream(self, tap_id: int) -> _TapStreamFormat:
         del tap_id
@@ -72,6 +75,8 @@ class FakeCaptureEngine(_TapCaptureEngine):
 
     def describe_aggregate_sample_rate(self, device_id: int) -> float:
         del device_id
+        if self.aggregate_sample_rate is not None:
+            return self.aggregate_sample_rate
         return self.stream_format.sample_rate
 
     def attach_io_proc(

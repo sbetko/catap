@@ -298,8 +298,14 @@ def _names(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.iterdir())
 
 
-def test_stop_reports_a_drain_that_failed(build: _Build, tmp_path: Path) -> None:
-    rig = build()
+@_BOTH_RECORDERS
+def test_stop_reports_a_drain_that_failed(
+    build: _Build,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
     rig.core.start()
     # SystemExit, because the drain thread must report whatever ends it.
     failure = SystemExit("native read exited")
@@ -318,10 +324,14 @@ def test_stop_reports_a_drain_that_failed(build: _Build, tmp_path: Path) -> None
     assert _names(tmp_path) == []
 
 
+@_BOTH_RECORDERS
 def test_stop_gives_up_on_a_drain_thread_that_does_not_stop(
-    build: _Build, tmp_path: Path
+    build: _Build,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
 ) -> None:
-    rig = build()
+    rig = build(formats, policy=policy)
     rig.core.start()
     drain_thread = rig.core._drain_thread
     assert drain_thread is not None
@@ -350,10 +360,13 @@ def test_stop_gives_up_on_a_drain_thread_that_does_not_stop(
     assert _names(tmp_path) == []
 
 
+@_BOTH_RECORDERS
 def test_stop_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
     build: _Build,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
 ) -> None:
-    rig = build()
+    rig = build(formats, policy=policy)
     rig.core.start()
     rig.engine.close_error = OSError("IOProc cleanup failed")
 
@@ -376,8 +389,13 @@ def test_stop_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
     assert rig.retained == [(session, rig.native)]
 
 
-def test_stop_frees_native_state_once_the_io_proc_is_destroyed(build: _Build) -> None:
-    rig = build()
+@_BOTH_RECORDERS
+def test_stop_frees_native_state_once_the_io_proc_is_destroyed(
+    build: _Build,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
     rig.core.start()
     rig.engine.close_error = OSError("aggregate destroy failed")
     rig.engine.failed_close_destroys_io_proc = True
@@ -533,49 +551,74 @@ def test_native_recorder_is_sized_for_its_tracks_and_attached_as_the_io_proc(
     assert not rig.native.abandoned
 
 
+_ONE_TRACK_REJECTED = (
+    "Native CoreAudio callback rejected 2 audio buffer(s); last error "
+    "UNSUPPORTED_AUDIO_LAYOUT (-3)."
+)
+_ONE_TRACK_DROPPED = (
+    "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
+    "the background worker."
+)
+
+
 @pytest.mark.parametrize(
-    ("formats", "counter", "message"),
+    ("policy", "formats", "counter", "message"),
     [
-        (
+        pytest.param(
+            _RECORDER_POLICY,
             [_MONO],
             "callback_failures",
-            "Native CoreAudio callback rejected 2 audio buffer(s); last error "
-            "UNSUPPORTED_AUDIO_LAYOUT (-3).",
+            _ONE_TRACK_REJECTED,
+            id="AudioRecorder, rejected",
         ),
-        (
+        pytest.param(
+            _RECORDER_POLICY,
             [_MONO],
             "dropped_chunks",
-            "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
-            "the background worker.",
+            _ONE_TRACK_DROPPED,
+            id="AudioRecorder, dropped",
         ),
-        (
+        pytest.param(
+            _MULTITRACK_POLICY,
+            [_MONO],
+            "callback_failures",
+            _ONE_TRACK_REJECTED,
+            id="one track, rejected",
+        ),
+        pytest.param(
+            _MULTITRACK_POLICY,
+            [_MONO],
+            "dropped_chunks",
+            _ONE_TRACK_DROPPED,
+            id="one track, dropped",
+        ),
+        pytest.param(
+            _MULTITRACK_POLICY,
             [_MONO, _MONO],
             "callback_failures",
             "Native CoreAudio callback rejected 2 audio buffer group(s); last "
             "error UNSUPPORTED_AUDIO_LAYOUT (-3).",
+            id="two tracks, rejected",
         ),
-        (
+        pytest.param(
+            _MULTITRACK_POLICY,
             [_MONO, _MONO],
             "dropped_chunks",
             "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
             "the track workers.",
+            id="two tracks, dropped",
         ),
-    ],
-    ids=[
-        "one track, rejected",
-        "one track, dropped",
-        "two tracks, rejected",
-        "two tracks, dropped",
     ],
 )
 def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
     build: _Build,
     tmp_path: Path,
+    policy: _CapturePolicy,
     formats: list[_TapStreamFormat],
     counter: str,
     message: str,
 ) -> None:
-    rig = build(formats)
+    rig = build(formats, policy=policy)
     rig.core.start()
 
     setattr(rig.native, counter, 2)
@@ -588,6 +631,33 @@ def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
     assert raised.value.__notes__ == [_STOP_SUMMARY]
     assert rig.core.needs_cleanup is False
     assert _names(tmp_path) == []
+
+
+def test_drain_that_is_aborted_ends_without_reading_the_native_ring(
+    build: _Build,
+) -> None:
+    rig = build([_MONO], policy=_RECORDER_POLICY)
+    native = _FakeNativeRecorder()
+    native.read_error = AssertionError("the native ring was read after the abort")
+    stop = threading.Event()
+    abort = threading.Event()
+    abort.set()
+    done = threading.Event()
+    drain = threading.Thread(
+        target=rig.core._drain_loop, args=(native, stop, abort, done)
+    )
+
+    drain.start()
+    drain.join(timeout=5)
+    ended_on_abort = not drain.is_alive()
+    # Let a drain that ignored the abort end too.
+    stop.set()
+    drain.join(timeout=5)
+
+    assert ended_on_abort
+    assert done.is_set()
+    assert rig.core._drain_failures == []
+    assert rig.core.capture_failed is False
 
 
 def test_drain_thread_has_the_name_that_thread_dumps_show(build: _Build) -> None:
@@ -627,10 +697,14 @@ def test_stop_is_refused_inside_on_track_buffer(build: _Build) -> None:
     assert rig.core.needs_cleanup is False
 
 
+@_BOTH_RECORDERS
 def test_stop_that_raises_unexpectedly_can_be_retried(
-    build: _Build, monkeypatch: pytest.MonkeyPatch
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
 ) -> None:
-    rig = build()
+    rig = build(formats, policy=policy)
     rig.core.start()
 
     with monkeypatch.context() as patch:
@@ -648,10 +722,15 @@ def test_stop_that_raises_unexpectedly_can_be_retried(
     assert rig.core._lifecycle_state == "idle"
 
 
+@_BOTH_RECORDERS
 def test_stop_finishes_a_start_that_left_a_temporary_file(
-    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
 ) -> None:
-    rig = build()
+    rig = build(formats, policy=policy)
 
     with monkeypatch.context() as patch:
         patch.setattr(worker_module, "threading", _ThreadingWithoutNewThreads())
