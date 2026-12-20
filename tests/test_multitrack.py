@@ -1878,6 +1878,27 @@ def test_stop_moves_a_track_back_when_its_rename_took_effect_but_raised(
     assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *replaced])
 
 
+def test_start_that_fails_shows_nothing_of_the_previous_recording(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_describe(tap_id: int) -> capture_module._TapStreamFormat:
+        del tap_id
+        raise OSError("describe failed")
+
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, _paths(tmp_path, 2))
+    recorder.stop()
+    assert recorder.frames_recorded == 1
+    assert len(recorder.stream_formats) == 2
+    monkeypatch.setattr(engine, "describe_tap_stream", fail_describe)
+
+    with pytest.raises(OSError, match="describe failed"):
+        recorder.start()
+
+    assert recorder.frames_recorded == 0
+    assert recorder.duration_seconds == 0.0
+    assert recorder.stream_formats == []
+
+
 def test_stop_discards_every_track_when_the_device_does_not_stop(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
