@@ -689,7 +689,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
             for error in worker.drain_and_collect()
         ]
         for worker in recorder._core._workers:
-            worker.finalize(publish=False)
+            worker.discard_output()
 
     assert len(worker_errors) == 2
     assert all("Dropped 1 audio buffer" in str(error) for error in worker_errors)
@@ -778,7 +778,7 @@ def test_drain_delivers_group_landing_after_empty_read() -> None:
             for error in worker.drain_and_collect()
         ]
         for worker in recorder._core._workers:
-            worker.finalize(publish=False)
+            worker.discard_output()
 
     assert done_event.is_set()
     assert recorder._core._drain_failures == []

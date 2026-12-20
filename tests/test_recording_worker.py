@@ -431,7 +431,7 @@ def test_stop_reports_dropped_audio_when_worker_queue_overflows() -> None:
     assert config.max_pending_buffers == 1
 
 
-def test_drain_and_finalize_publish_writes_wav(tmp_path) -> None:
+def test_drain_then_publish_writes_wav(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     worker.start(
@@ -449,7 +449,8 @@ def test_drain_and_finalize_publish_writes_wav(tmp_path) -> None:
     assert worker.thread is None
     assert worker.needs_cleanup is True
 
-    worker.finalize(publish=True)
+    worker.publish_staged_output()
+    worker.complete_published_output()
 
     assert worker.needs_cleanup is False
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
@@ -458,18 +459,47 @@ def test_drain_and_finalize_publish_writes_wav(tmp_path) -> None:
     assert samples == (100, -200, 300)
 
 
-def test_finalize_discard_removes_temporary_output(tmp_path) -> None:
+def test_discard_output_removes_the_temporary_file(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     worker.start(_make_worker_config(output_path=output_path))
     assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1) is True
 
     assert worker.drain_and_collect() == []
-    worker.finalize(publish=False)
+    worker.discard_output()
 
     assert worker.needs_cleanup is False
     assert not output_path.exists()
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+
+
+def test_output_that_could_not_be_discarded_cannot_be_published(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_unlink(path: Path) -> None:
+        del path
+        raise PermissionError("unlink denied")
+
+    worker = _make_worker()
+    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
+    assert worker.drain_and_collect() == []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_unlink_path", _fail_unlink)
+        with pytest.raises(OSError, match="unlink denied") as exc_info:
+            worker.discard_output()
+
+    assert str(exc_info.value) == "Failed to discard temporary WAV file: unlink denied"
+    assert exc_info.value.__notes__ == ["Failed to finalize audio worker"]
+    assert worker.needs_cleanup is True
+    with pytest.raises(RuntimeError, match="Cannot publish audio worker output"):
+        worker.publish_staged_output()
+
+    worker.discard_output()
+
+    assert worker.needs_cleanup is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_drain_and_collect_reports_dropped_buffers(tmp_path) -> None:
@@ -483,24 +513,21 @@ def test_drain_and_collect_reports_dropped_buffers(tmp_path) -> None:
     assert "Dropped 2 audio buffer(s)" in str(errors[0])
     assert "5 frame(s)" in str(errors[0])
 
-    worker.finalize(publish=False)
+    worker.discard_output()
     assert worker.needs_cleanup is False
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
 
 
-def test_finalize_before_drain_rejects_live_worker(tmp_path) -> None:
+def test_discard_output_is_refused_before_the_worker_is_drained(tmp_path) -> None:
     worker = _make_worker()
     worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
 
-    with pytest.raises(
-        RuntimeError,
-        match="must be drained before finalizing",
-    ):
-        worker.finalize(publish=True)
+    with pytest.raises(RuntimeError, match="must be drained before discarding"):
+        worker.discard_output()
 
     assert worker.needs_cleanup is True
     assert worker.drain_and_collect() == []
-    worker.finalize(publish=False)
+    worker.discard_output()
     assert worker.needs_cleanup is False
 
 
