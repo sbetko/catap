@@ -1111,7 +1111,7 @@ class _CaptureCore:
             errors: list[BaseException] = []
             for worker in self._workers:
                 try:
-                    worker.finalize(publish=False)
+                    worker.discard_output()
                 except BaseException as exc:
                     errors.append(exc)
             return errors

@@ -208,7 +208,9 @@ class _AudioWorker:
         if state.temporary_output_path is not None:
             if worker_errors or not publish_output:
                 self._mark_capture_invalid(state)
-                self._discard_temporary_output_into(state, worker_errors)
+                discard_error = self._discard_temporary_output(state)
+                if discard_error is not None:
+                    worker_errors.append(discard_error)
             else:
                 staged_path = state.temporary_output_path
                 final_path = state.final_output_path
@@ -243,8 +245,8 @@ class _AudioWorker:
 
         The temporary WAV file stays on disk so a multi-track owner can
         decide to publish or discard every track together once all workers
-        have drained. Call ``finalize`` afterwards, even when this returns
-        errors.
+        have drained. Call ``discard_output`` or ``publish_staged_output``
+        afterwards, even when this returns errors.
         """
         state = self._state
         if state is None:
@@ -278,8 +280,8 @@ class _AudioWorker:
             )
         return errors
 
-    def finalize(self, publish: bool) -> None:
-        """Publish or discard drained output and release worker state.
+    def discard_output(self) -> None:
+        """Delete drained output and release worker state.
 
         Only valid after ``drain_and_collect`` has stopped the worker
         thread.
@@ -288,37 +290,14 @@ class _AudioWorker:
         if state is None:
             return
         if state.thread is not None:
-            raise RuntimeError("Audio worker must be drained before finalizing output")
+            raise RuntimeError("Audio worker must be drained before discarding output")
 
-        errors: list[BaseException] = []
-        if not publish:
-            self._mark_capture_invalid(state)
-        if state.temporary_output_path is not None:
-            if publish and state.capture_invalid:
-                errors.append(
-                    RuntimeError(
-                        "Cannot publish audio worker output after a capture failure"
-                    )
-                )
-                self._discard_temporary_output_into(state, errors)
-            elif publish:
-                try:
-                    assert state.final_output_path is not None
-                    state.temporary_output_path.replace(state.final_output_path)
-                except BaseException as exc:
-                    errors.append(exc)
-                    self._discard_temporary_output_into(state, errors)
-                else:
-                    state.temporary_output_path = None
-            else:
-                self._discard_temporary_output_into(state, errors)
-
-        if state.temporary_output_path is None:
-            self._state = None
-        elif not errors:
-            errors.append(RuntimeError("Failed to finalize temporary WAV output"))
-        if errors:
-            raise _combine_errors("Failed to finalize audio worker", errors)
+        # If the delete fails, a later call must not publish this output.
+        self._mark_capture_invalid(state)
+        discard_error = self._discard_temporary_output(state)
+        if discard_error is not None:
+            raise _combine_errors("Failed to finalize audio worker", [discard_error])
+        self._state = None
 
     def publish_staged_output(self) -> None:
         """Move a drained output to its final path without releasing state.
@@ -377,16 +356,6 @@ class _AudioWorker:
         if state.thread is not None:
             raise RuntimeError("Audio worker must be drained before keeping output")
         self._state = None
-
-    def _discard_temporary_output_into(
-        self,
-        state: _WorkerState,
-        errors: list[BaseException],
-    ) -> None:
-        """Remove the temporary output file, appending any error to ``errors``."""
-        discard_error = self._discard_temporary_output(state)
-        if discard_error is not None:
-            errors.append(discard_error)
 
     def enqueue_audio_bytes(
         self,
