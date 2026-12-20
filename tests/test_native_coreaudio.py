@@ -275,8 +275,8 @@ def test_native_recorder_io_proc_copies_core_audio_buffer(
     with NativeCoreAudioRecorder(
         slot_count=2,
         slot_capacity=16,
-        expected_channel_count=2,
-        bytes_per_frame=4,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
         library=native_library,
     ) as recorder:
         input_data, keepalive = _audio_buffer_list_pointer((b"abcdefgh", 2))
@@ -304,8 +304,8 @@ def test_native_recorder_io_proc_records_layout_failures(
     with NativeCoreAudioRecorder(
         slot_count=2,
         slot_capacity=16,
-        expected_channel_count=2,
-        bytes_per_frame=4,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
         library=native_library,
     ) as recorder:
         input_data, keepalive = _audio_buffer_list_pointer((b"abcd", 1))
@@ -422,8 +422,8 @@ def test_native_recorder_io_proc_counts_a_buffer_larger_than_a_slot(
     with NativeCoreAudioRecorder(
         slot_count=2,
         slot_capacity=4,
-        expected_channel_count=2,
-        bytes_per_frame=4,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
         library=native_library,
     ) as recorder:
         input_data, keepalive = _audio_buffer_list_pointer((b"abcdefgh", 2))
@@ -444,8 +444,8 @@ def test_native_recorder_io_proc_drops_when_ring_is_full(
     with NativeCoreAudioRecorder(
         slot_count=1,
         slot_capacity=16,
-        expected_channel_count=2,
-        bytes_per_frame=4,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
         library=native_library,
     ) as recorder:
         first_input_data, first_keepalive = _audio_buffer_list_pointer((b"abcd", 2))

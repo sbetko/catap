@@ -16,7 +16,7 @@ import pytest
 
 import catap._capture_core as core_module
 import catap._capture_engine as capture_module
-from _fakes import CtrlC, FakeCaptureEngine
+from _fakes import CtrlC, FakeCaptureEngine, enqueue_audio
 from catap._capture_core import _anchor_output_paths
 from catap._multitrack import MultitrackAudioRecorder
 from catap._native_coreaudio import (
@@ -877,7 +877,7 @@ def test_failed_capture_remains_unpublishable_across_cleanup_retry(
     )
     _start_test_workers(recorder)
     for worker in recorder._core._workers:
-        assert worker.enqueue_audio_bytes(b"\x01\x00", 1)
+        assert enqueue_audio(worker, b"\x01\x00", 1)
 
     first_worker = recorder._core._workers[0]
     real_discard = first_worker._discard_temporary_output
@@ -915,7 +915,7 @@ def test_successful_publication_commits_every_track_and_removes_backups(
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
-        assert worker.enqueue_audio_bytes(data, 1)
+        assert enqueue_audio(worker, data, 1)
 
     recorder.stop()
 
@@ -956,7 +956,7 @@ def test_relative_output_paths_are_anchored_when_recording_starts(
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
-        assert worker.enqueue_audio_bytes(data, 1)
+        assert enqueue_audio(worker, data, 1)
 
     monkeypatch.chdir(later_directory)
     recorder.stop()
@@ -999,7 +999,7 @@ def test_tracks_use_the_aggregate_sample_rate(
 
     recorder.start()
     for worker in recorder._core._workers:
-        assert worker.enqueue_audio_bytes(b"\x01\x00" * 441, 441)
+        assert enqueue_audio(worker, b"\x01\x00" * 441, 441)
     recorder.stop()
 
     assert [f.sample_rate for f in recorder.stream_formats] == [44_100.0, 44_100.0]
@@ -1121,7 +1121,7 @@ def test_rollback_restores_anchored_destinations_after_chdir(
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
-        assert worker.enqueue_audio_bytes(data, 1)
+        assert enqueue_audio(worker, data, 1)
 
     def fail_second_publish() -> None:
         raise OSError("second publish failed")
@@ -1162,7 +1162,7 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
-        assert worker.enqueue_audio_bytes(data, 1)
+        assert enqueue_audio(worker, data, 1)
 
     def fail_second_publish() -> None:
         raise OSError("second publish failed")
@@ -1226,7 +1226,7 @@ def test_commit_retries_backup_unlink_without_rolling_back_published_wavs(
         (b"\x01\x00", b"\x02\x00"),
         strict=True,
     ):
-        assert worker.enqueue_audio_bytes(data, 1)
+        assert enqueue_audio(worker, data, 1)
 
     real_unlink = Path.unlink
     backup_unlink_attempts = 0
@@ -1423,7 +1423,7 @@ def _two_track_recorder(
 
 def _give_each_track_one_frame(recorder: MultitrackAudioRecorder) -> None:
     for index, worker in enumerate(recorder._core._workers):
-        assert worker.enqueue_audio_bytes(bytes([index + 1, 0]), 1)
+        assert enqueue_audio(worker, bytes([index + 1, 0]), 1)
 
 
 def _start_with_one_frame_per_track(

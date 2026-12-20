@@ -13,6 +13,7 @@ from typing import Any, BinaryIO, cast
 import pytest
 
 import catap._recording_worker as worker_module
+from _fakes import enqueue_audio
 from catap._wav_writer import _WavWriter
 from catap.audio_buffer import AudioStreamFormat
 
@@ -291,7 +292,7 @@ def test_worker_publishes_recording_past_4_gib(
     chunk = bytes(1 << 25)
     chunk_count = 128
     for _ in range(chunk_count):
-        assert worker.enqueue_audio_bytes(chunk, len(chunk) // 4)
+        assert enqueue_audio(worker, chunk, len(chunk) // 4)
 
     worker.stop()
 

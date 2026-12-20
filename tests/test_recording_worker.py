@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 import catap._recording_worker as worker_module
+from _fakes import enqueue_audio
 from catap.audio_buffer import (
     AudioBuffer as PublicAudioBuffer,
     AudioStreamFormat,
@@ -110,7 +111,7 @@ def test_writer_streams_float_audio_to_wav(tmp_path) -> None:
 
     worker.start(config)
     data = struct.pack("<4f", 0.5, -0.5, 1.0, -1.0)
-    assert worker.enqueue_audio_bytes(data, 2) is True
+    assert enqueue_audio(worker, data, 2) is True
     worker.stop()
 
     with wave.open(str(output_path), "rb") as wav_file:
@@ -134,7 +135,7 @@ def test_writer_preserves_int16_audio(tmp_path) -> None:
 
     worker.start(config)
     data = struct.pack("<3h", 100, -200, 300)
-    assert worker.enqueue_audio_bytes(data, 3) is True
+    assert enqueue_audio(worker, data, 3) is True
     worker.stop()
 
     with wave.open(str(output_path), "rb") as wav_file:
@@ -152,7 +153,7 @@ def test_worker_queues_owned_audio_bytes_for_non_realtime_producers() -> None:
     config = _make_worker_config(on_buffer=lambda buffer: seen.append(buffer))
     worker.start(config)
 
-    assert worker.enqueue_audio_bytes(b"\x01\x02\x03\x04", 2, 123.5) is True
+    assert enqueue_audio(worker, b"\x01\x02\x03\x04", 2, 123.5) is True
 
     worker.stop()
 
@@ -195,7 +196,7 @@ def test_worker_invokes_callback_off_thread() -> None:
     config = _make_worker_config(on_buffer=on_buffer)
     worker.start(config)
 
-    assert worker.enqueue_audio_bytes(b"\x01\x02", 1) is True
+    assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert callback_event.wait(timeout=1)
 
     worker.stop()
@@ -223,7 +224,7 @@ def test_worker_exposes_input_sample_time_and_reuses_stream_format() -> None:
     worker.start(config)
 
     for payload in (b"\x01\x02\x03\x04", b"\x05\x06\x07\x08"):
-        assert worker.enqueue_audio_bytes(payload, 1, 200.5) is True
+        assert enqueue_audio(worker, payload, 1, 200.5) is True
 
     assert callback_event.wait(timeout=1)
     worker.stop()
@@ -327,7 +328,7 @@ def test_worker_rejects_stop_from_callback_without_poisoning_state() -> None:
     config = _make_worker_config(on_buffer=on_buffer)
     worker.start(config)
 
-    assert worker.enqueue_audio_bytes(b"\x00\x01", 1)
+    assert enqueue_audio(worker, b"\x00\x01", 1)
     assert callback_finished.wait(timeout=1)
     assert len(stop_errors) == 1
     assert "signal the owning thread" in str(stop_errors[0])
@@ -346,7 +347,7 @@ def test_worker_cleanup_rejection_cannot_publish_on_retry(
     output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     worker.start(_make_worker_config(output_path=output_path))
-    assert worker.enqueue_audio_bytes(b"\x00\x01", 1)
+    assert enqueue_audio(worker, b"\x00\x01", 1)
     real_discard = worker._discard_temporary_output
     monkeypatch.setattr(
         worker,
@@ -376,7 +377,7 @@ def test_worker_drop_rejection_cannot_publish_on_retry(
     dropped_stats = [(1, 2), (0, 0)]
     worker = _make_worker(consume_dropped_stats=lambda: dropped_stats.pop(0))
     worker.start(_make_worker_config(output_path=output_path))
-    assert worker.enqueue_audio_bytes(b"\x00\x01", 1)
+    assert enqueue_audio(worker, b"\x00\x01", 1)
     real_discard = worker._discard_temporary_output
     monkeypatch.setattr(
         worker,
@@ -417,9 +418,9 @@ def test_stop_reports_dropped_audio_when_worker_queue_overflows() -> None:
     config = _make_worker_config(on_buffer=on_buffer, max_pending_buffers=1)
     worker.start(config)
 
-    assert worker.enqueue_audio_bytes(b"\x00\x01", 1)
+    assert enqueue_audio(worker, b"\x00\x01", 1)
     assert callback_started.wait(timeout=1)
-    assert not worker.enqueue_audio_bytes(b"\x02\x03", 2)
+    assert not enqueue_audio(worker, b"\x02\x03", 2)
     assert capture_failure.is_set()
 
     allow_callback_to_finish.set()
@@ -443,7 +444,7 @@ def test_drain_then_publish_writes_wav(tmp_path) -> None:
         )
     )
     data = struct.pack("<3h", 100, -200, 300)
-    assert worker.enqueue_audio_bytes(data, 3) is True
+    assert enqueue_audio(worker, data, 3) is True
 
     assert worker.drain_and_collect() == []
     assert worker.thread is None
@@ -463,7 +464,7 @@ def test_discard_output_removes_the_temporary_file(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     worker.start(_make_worker_config(output_path=output_path))
-    assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1) is True
+    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1) is True
 
     assert worker.drain_and_collect() == []
     worker.discard_output()
@@ -538,7 +539,7 @@ def test_keep_staged_output_releases_the_worker_and_leaves_its_file(tmp_path) ->
         _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
     )
     data = struct.pack("<3h", 100, -200, 300)
-    assert worker.enqueue_audio_bytes(data, 3) is True
+    assert enqueue_audio(worker, data, 3) is True
     staged_path = worker.staged_output_path
     assert staged_path is not None
 
@@ -689,7 +690,7 @@ def test_worker_records_system_exit_from_callback_and_discards_output(
     worker = _make_worker()
     worker.start(_make_worker_config(output_path=output_path, on_buffer=on_buffer))
 
-    assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1)
+    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
     assert callback_seen.wait(timeout=1)
 
     with pytest.raises(
@@ -726,7 +727,7 @@ def test_worker_records_keyboard_interrupt_from_converter_and_discards_output(
         raise KeyboardInterrupt("conversion interrupted")
 
     monkeypatch.setattr(converter, "convert", _interrupt_conversion)
-    assert worker.enqueue_audio_bytes(struct.pack("<2f", 0.5, -0.5), 1)
+    assert enqueue_audio(worker, struct.pack("<2f", 0.5, -0.5), 1)
 
     with pytest.raises(
         OSError,
@@ -752,7 +753,7 @@ def test_stop_preserves_callback_failure_cause() -> None:
     config = _make_worker_config(on_buffer=on_buffer)
     worker.start(config)
 
-    assert worker.enqueue_audio_bytes(b"\x01\x02", 1) is True
+    assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert callback_seen.wait(timeout=1)
     assert capture_failure.wait(timeout=1)
 
@@ -781,7 +782,7 @@ def test_unexpected_worker_failure_wakes_owner_and_is_retained() -> None:
     )
     worker.start(_make_worker_config(on_buffer=lambda buffer: None))
 
-    assert worker.enqueue_audio_bytes(b"\x01\x02", 1) is True
+    assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert capture_failure.wait(timeout=1)
 
     with pytest.raises(RuntimeError, match="Audio worker failed") as exc_info:
@@ -815,7 +816,7 @@ def test_stop_preserves_write_failure_cause(
     monkeypatch.setattr(worker.wav_file, "writeframesraw", _fail_write)
 
     data = struct.pack("<4f", 0.5, -0.5, 1.0, -1.0)
-    assert worker.enqueue_audio_bytes(data, 2) is True
+    assert enqueue_audio(worker, data, 2) is True
     assert capture_failure.wait(timeout=1)
 
     with pytest.raises(
@@ -843,7 +844,7 @@ def test_publish_failure_keeps_the_staged_file_and_the_existing_output(
         _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
     )
     data = struct.pack("<3h", 100, -200, 300)
-    assert worker.enqueue_audio_bytes(data, 3) is True
+    assert enqueue_audio(worker, data, 3) is True
 
     def _fail_replace(source: Path, destination: Path) -> Path:
         del source, destination
@@ -912,7 +913,7 @@ def test_temp_discard_failure_does_not_mask_callback_failure(
         raise PermissionError("unlink denied")
 
     monkeypatch.setattr(worker, "_unlink_path", _fail_unlink)
-    assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1)
+    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
     assert callback_seen.wait(timeout=1)
 
     with pytest.raises(
@@ -951,7 +952,7 @@ def test_retried_stop_raises_nothing_once_it_has_discarded_the_temporary_file(
     worker.start(
         _make_worker_config(output_path=tmp_path / "recording.wav", on_buffer=on_buffer)
     )
-    assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1)
+    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
     assert callback_seen.wait(timeout=1)
 
     with monkeypatch.context() as patch:
