@@ -1710,6 +1710,37 @@ def test_stop_discards_the_recording_when_the_device_does_not_stop(
     assert _names(tmp_path) == []
 
 
+def test_retried_stop_raises_nothing_once_it_has_deleted_the_temporary_file(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    def on_buffer(buffer: AudioBuffer) -> None:
+        del buffer
+        raise ValueError("boom")
+
+    recorder, tap = simulate(tmp_path / "recording.wav", on_buffer)
+    recorder.start()
+    tap.deliver(_silence(2))
+    assert recorder.wait_for_capture_failure(timeout=5) is True
+    # stop() cannot delete a file from a directory it may not write to.
+    tmp_path.chmod(0o500)
+    try:
+        with pytest.raises(RuntimeError, match="callback failed: boom") as raised:
+            recorder.stop()
+    finally:
+        tmp_path.chmod(0o700)
+    notes = list(raised.value.__notes__)
+    assert recorder.needs_cleanup is True
+    assert len(_names(tmp_path)) == 1
+
+    # The first stop() reported what on_buffer raised. This one has only the
+    # temporary file to delete.
+    recorder.stop()
+
+    assert recorder.needs_cleanup is False
+    assert raised.value.__notes__ == notes
+    assert _names(tmp_path) == []
+
+
 def test_stop_that_cannot_close_the_capture_saves_the_file_and_can_be_retried(
     simulate: _Simulator, tmp_path: Path
 ) -> None:

@@ -905,6 +905,44 @@ def test_temp_discard_failure_does_not_mask_callback_failure(
     temporary_files[0].unlink()
 
 
+def test_retried_stop_raises_nothing_once_it_has_discarded_the_temporary_file(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback_seen = threading.Event()
+
+    def on_buffer(buffer: PublicAudioBuffer) -> None:
+        del buffer
+        callback_seen.set()
+        raise ValueError("callback boom")
+
+    def _fail_unlink(path: Path) -> None:
+        del path
+        raise PermissionError("unlink denied")
+
+    worker = _make_worker()
+    worker.start(
+        _make_worker_config(output_path=tmp_path / "recording.wav", on_buffer=on_buffer)
+    )
+    assert worker.enqueue_audio_bytes(b"\x00\x01\x02\x03", 1)
+    assert callback_seen.wait(timeout=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_unlink_path", _fail_unlink)
+        with pytest.raises(RuntimeError, match="callback boom") as exc_info:
+            worker.stop()
+    notes = list(exc_info.value.__notes__)
+    assert worker.needs_cleanup is True
+
+    # The first stop() reported the callback's failure. This one has only the
+    # temporary file to delete.
+    worker.stop()
+
+    assert worker.needs_cleanup is False
+    assert exc_info.value.__notes__ == notes
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_stop_preserves_finalize_failure_cause(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
