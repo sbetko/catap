@@ -1172,6 +1172,30 @@ def test_stop_saves_a_wav_file(
     assert _names(tmp_path) == ["recording.wav"]
 
 
+def test_recording_has_the_sample_rate_of_the_aggregate_device(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    rates: list[float] = []
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(
+        output_path, lambda buffer: rates.append(buffer.format.sample_rate)
+    )
+    # The tap reports 48 kHz, but its frames arrive on the aggregate's clock.
+    tap.aggregate_sample_rate = 44_100.0
+
+    recorder.start()
+    tap.deliver(_silence(441))
+    recorder.stop()
+
+    stream_format = recorder.stream_format
+    assert stream_format is not None
+    assert stream_format.sample_rate == 44_100.0
+    assert rates == [44_100.0]
+    assert recorder.duration_seconds == pytest.approx(0.01)
+    with wave.open(str(output_path), "rb") as wav_file:
+        assert wav_file.getframerate() == 44_100
+
+
 def test_recording_without_audio_saves_an_empty_wav_file(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
