@@ -11,6 +11,7 @@ from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _add_secondary_failure,
     _caseless_key,
+    _close_on_exit,
     _combine_errors,
     _output_path_key,
     _validate_max_pending_buffers,
@@ -873,21 +874,10 @@ class RecordingSession:
         exc: BaseException | None,
         traceback: object | None,
     ) -> bool:
-        """Always close the session when leaving a context manager.
-
-        If the ``with`` block raised, we suppress close() errors so the
-        original exception isn't masked.
-        """
-        try:
-            self.close()
-        except BaseException as cleanup_exc:
-            if exc is None:
-                raise
-            _add_secondary_failure(
-                exc,
-                "Cleanup failure while exiting recording session",
-                cleanup_exc,
-            )
+        """Close the session as the ``with`` block ends."""
+        _close_on_exit(
+            self.close, exc, "Cleanup failure while exiting recording session"
+        )
         return False
 
 
@@ -1385,16 +1375,9 @@ class MultitrackRecordingSession:
         exc: BaseException | None,
         traceback: object | None,
     ) -> bool:
-        try:
-            self.close()
-        except BaseException as cleanup_exc:
-            if exc is None:
-                raise
-            _add_secondary_failure(
-                exc,
-                "Cleanup failure while exiting multitrack session",
-                cleanup_exc,
-            )
+        _close_on_exit(
+            self.close, exc, "Cleanup failure while exiting multitrack session"
+        )
         return False
 
 
