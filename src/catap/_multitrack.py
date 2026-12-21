@@ -40,7 +40,7 @@ class MultitrackAudioRecorder:
     This recorder reads all tracks through a single private aggregate device
     so they share a clock. It can write a WAV file per track, pass buffers to
     an ``on_track_buffer`` callback, or both. A failure on any track discards
-    every track's output rather than publishing a desynchronized session.
+    every track's output rather than saving a desynchronized session.
     """
 
     def __init__(
@@ -204,7 +204,7 @@ class MultitrackAudioRecorder:
         """Stop the capture, finalizing every track's output together.
 
         Any capture failure (a dropped buffer group, a tap format change, a
-        native callback rejection, or a worker error) discards every track
+        native callback rejection, or a worker thread error) discards every track
         instead of saving a desynchronized or partial session.
 
         If closing the capture session (destroying the IOProc or aggregate
@@ -246,7 +246,7 @@ class MultitrackAudioRecorder:
 
     @property
     def frames_recorded(self) -> int:
-        """Frames delivered to the first track's worker so far."""
+        """Frames delivered to the first track's worker thread so far."""
         return self._core.frames_recorded
 
     @property

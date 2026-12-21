@@ -37,7 +37,7 @@ All notable changes to this project will be documented in this file.
   created are destroyed before `KeyboardInterrupt` is raised. Previously,
   an interrupted `stop()` often lost the recording and could leave taps
   alive until the process exited. A second Ctrl-C is raised immediately,
-  and the call finishes on a background thread.
+  and the call finishes on a helper thread.
 - Pressing Ctrl-C during `start()` on the main thread now rolls back startup
   before `KeyboardInterrupt` is raised. The capture is stopped without writing
   to disk, and any taps the session created are destroyed. Previously, an

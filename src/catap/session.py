@@ -238,10 +238,10 @@ class RecordingSession:
             output_path: Path to write a WAV file, or None for streaming mode
             on_buffer: Optional callback invoked with an ``AudioBuffer`` for
                 each captured buffer. The buffer's data is safe to retain.
-                Runs on catap's background worker thread, not on Core Audio's
-                real-time callback thread.
+                Runs on catap's worker thread, not on Core Audio's real-time
+                callback thread.
             max_pending_buffers: Maximum number of audio buffers to queue for
-                the background worker before new buffers are dropped and the
+                the worker thread before new buffers are dropped and the
                 capture fails on stop. Higher values trade memory for tolerance
                 of slow disk writes or ``on_buffer`` callbacks.
             drift_compensation_quality: Optional aggregate-device resampling
@@ -297,7 +297,7 @@ class RecordingSession:
                 private to this process
             on_buffer: Optional streaming callback. See ``RecordingSession`` for
                 buffer format and threading details.
-            max_pending_buffers: Queue bound for the background worker. See
+            max_pending_buffers: Queue bound for the worker thread. See
                 ``RecordingSession`` for details.
             drift_compensation_quality: Optional aggregate-device resampling
                 quality. ``None`` preserves Core Audio's default.
@@ -392,7 +392,7 @@ class RecordingSession:
                 private to this process
             on_buffer: Optional streaming callback. See ``RecordingSession`` for
                 buffer format and threading details.
-            max_pending_buffers: Queue bound for the background worker. See
+            max_pending_buffers: Queue bound for the worker thread. See
                 ``RecordingSession`` for details.
 
         Raises:
@@ -450,7 +450,7 @@ class RecordingSession:
             visible: Make the tap visible to other audio clients
             on_buffer: Optional streaming callback. See ``RecordingSession``
                 for buffer format and threading details.
-            max_pending_buffers: Queue bound for the background worker
+            max_pending_buffers: Queue bound for the worker thread
 
         Raises:
             AudioDeviceNotFoundError: If a named device cannot be found
@@ -515,7 +515,7 @@ class RecordingSession:
             visible: Make the tap visible to other audio clients
             on_buffer: Optional streaming callback. See ``RecordingSession``
                 for buffer format and threading details.
-            max_pending_buffers: Queue bound for the background worker
+            max_pending_buffers: Queue bound for the worker thread
 
         Raises:
             RuntimeError: On macOS versions before 26, which lack bundle-ID
@@ -894,7 +894,7 @@ def _normalize_track_output_paths(
     *,
     on_track_buffer: Callable[[int, AudioBuffer], None] | None,
 ) -> list[Path | None]:
-    """Normalize multitrack destinations and reject unsafe aliases."""
+    """Normalize multitrack output paths and reject unsafe aliases."""
     normalized: list[Path | None] = []
     destinations: dict[str, tuple[int, Path]] = {}
     missing: list[int] = []
@@ -962,7 +962,7 @@ class MultitrackRecordingSession:
     tracks first, then taps.
 
     Any track's failure — a dropped buffer group, a vanished tap, a format
-    change — discards every track's output rather than publishing a
+    change — discards every track's output rather than saving a
     desynchronized session.
     """
 
@@ -1063,8 +1063,7 @@ class MultitrackRecordingSession:
             mono: Mix each app's track down to mono instead of stereo
             on_track_buffer: Optional callback receiving
                 ``(track_index, AudioBuffer)`` per captured buffer
-            max_pending_buffers: Per-track queue bound for the background
-                workers
+            max_pending_buffers: Per-track queue bound for the worker threads
             drift_compensation_quality: Optional aggregate-device resampling
                 quality applied to every tap. ``None`` preserves Core Audio's
                 default.
@@ -1397,7 +1396,7 @@ def record_process(
 
     The session owns tap creation, recorder startup, shutdown, and tap cleanup.
     Pass ``max_pending_buffers`` to tune how much audio can be queued while the
-    background worker catches up.
+    worker thread catches up.
     """
     return RecordingSession.from_process(
         process,
@@ -1455,7 +1454,7 @@ def record_system_audio(
 
     The session owns tap creation, recorder startup, shutdown, and tap cleanup.
     Pass ``max_pending_buffers`` to tune how much audio can be queued while the
-    background worker catches up.
+    worker thread catches up.
     """
     return RecordingSession.from_system_audio(
         output_path=output_path,
@@ -1575,7 +1574,7 @@ def record_tap(
 
     The tap was created elsewhere, so the session will not destroy it when
     recording stops. If the tap's owner destroys it mid-capture, ``stop()``
-    fails and discards the output instead of publishing a truncated file.
+    fails and discards the output instead of saving a truncated file.
     """
     return RecordingSession.from_tap(
         tap,

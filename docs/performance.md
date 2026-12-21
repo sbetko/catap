@@ -8,10 +8,11 @@ byte size, and group frame alignment, then copies the audio into a
 preallocated single-producer/single-consumer ring (one chunk per single-track
 callback, or an atomic group for multitrack), updates its counters, and
 returns. It never runs Python, allocates memory, writes files, invokes user
-callbacks, or waits on a worker.
+callbacks, or waits on a worker thread.
 
-A Python drain thread reads the native ring and routes chunks to one worker per
-track. WAV writing and callbacks run outside the Core Audio real-time path.
+A Python drain thread reads the native ring and routes chunks to one worker
+thread per track. WAV writing and callbacks run outside the Core Audio
+real-time path.
 
 If the native ring fills, `catap` drops the incoming buffer or callback group
 and fails the capture. `max_pending_buffers` controls native and worker queue

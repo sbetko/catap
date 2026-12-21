@@ -209,7 +209,7 @@ def _caseless_key(text: str) -> str:
 
 
 def _output_path_key(path: Path) -> str:
-    """Return a key that matches for output paths pointing to the same destination.
+    """Return a key that matches for output paths pointing to the same output file.
 
     ``resolve(strict=False)`` collapses relative components and existing
     symlinked parents. Paths differing only in case always produce the same
