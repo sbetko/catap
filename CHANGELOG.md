@@ -122,6 +122,12 @@ All notable changes to this project will be documented in this file.
     `needs_cleanup` `True`. Call `stop()` or `close()` again to retry cleanup.
   - Recordings still running at interpreter exit are stopped and saved as
     before, but a `stop()` override on a recorder subclass is no longer called.
+- Reworded multitrack output-path error messages to use "output path",
+  "output file", and "saving" consistently instead of "destination" and
+  "published": duplicate-path `ValueError` messages now say `refer to the same
+  output file`, and failed-save errors from `MultitrackAudioRecorder.stop()`
+  now say `Output path is not a regular file`, `Output file changed while
+  saving`, and `A file appeared at the output path while saving`.
 
 ## [0.6.3] - 2026-12-09
 

@@ -1626,7 +1626,7 @@ def test_multitrack_session_rejects_aliased_output_paths(
         cast(TapDescription, _FakeTapDescription([12])),
     ]
 
-    with pytest.raises(ValueError, match="refer to the same destination"):
+    with pytest.raises(ValueError, match="refer to the same output file"):
         session_module.MultitrackRecordingSession(
             descriptions,
             [tmp_path / first, tmp_path / second],

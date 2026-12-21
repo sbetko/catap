@@ -49,7 +49,7 @@ def _native_recorder_stat_errors(
     stats: NativeCoreAudioRecorderStats,
     *,
     rejected_unit: str,
-    drop_destination: str,
+    consumer: str,
 ) -> list[RuntimeError]:
     """Turn native recorder counters into capture-failure errors."""
     errors: list[RuntimeError] = []
@@ -67,7 +67,7 @@ def _native_recorder_stat_errors(
             "Dropped "
             f"{stats.ring.dropped_chunks} native audio buffer(s) "
             f"({stats.ring.dropped_frames} frame(s)) before they reached "
-            f"{drop_destination}."
+            f"{consumer}."
         )
         if stats.ring.oversized_chunks:
             message += (

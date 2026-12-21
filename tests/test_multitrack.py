@@ -545,7 +545,7 @@ def test_rejects_aliased_output_paths(
     tmp_path: Path,
     paths: tuple[str, str],
 ) -> None:
-    with pytest.raises(ValueError, match="same destination"):
+    with pytest.raises(ValueError, match="same output file"):
         MultitrackAudioRecorder(
             [11, 12],
             [tmp_path / paths[0], tmp_path / paths[1]],
@@ -571,7 +571,7 @@ def test_rejects_existing_hardlinked_output_paths(tmp_path: Path) -> None:
     first.write_bytes(b"existing")
     second.hardlink_to(first)
 
-    with pytest.raises(ValueError, match="same destination"):
+    with pytest.raises(ValueError, match="same output file"):
         MultitrackAudioRecorder([11, 12], [first, second])
 
 
@@ -1099,7 +1099,7 @@ def test_start_interrupted_right_after_its_claim_returns_to_idle(
     assert recorder.needs_cleanup is False
 
 
-def test_rollback_restores_anchored_destinations_after_chdir(
+def test_rollback_restores_output_files_after_chdir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1578,7 +1578,7 @@ def test_stop_that_cannot_save_one_track_keeps_every_track_and_names_its_file(
     assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
 
 
-def test_stop_that_cannot_back_up_a_destination_keeps_every_track(
+def test_stop_that_cannot_back_up_an_output_file_keeps_every_track(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def fail_copy(source: Path, target: Path) -> None:
@@ -1605,7 +1605,7 @@ def test_stop_that_cannot_back_up_a_destination_keeps_every_track(
     assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *output_paths])
 
 
-def test_stop_keeps_every_track_when_a_destination_appears_while_it_saves(
+def test_stop_keeps_every_track_when_an_output_file_appears_while_it_saves(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     output_paths = _paths(tmp_path, 2)
@@ -1627,8 +1627,8 @@ def test_stop_keeps_every_track_when_a_destination_appears_while_it_saves(
 
     assert isinstance(raised.value.__cause__, RuntimeError)
     assert str(raised.value) == (
-        "Failed to save the recording: Multitrack output destination appeared "
-        f"while recording was being published: {output_paths[1]}. "
+        "Failed to save the recording: A file appeared at the output path "
+        f"while saving: {output_paths[1]}. "
         f"{_kept_in(kept_paths)}"
     )
     assert recorder.needs_cleanup is False
@@ -1791,7 +1791,7 @@ def test_stop_leaves_a_file_that_appears_where_a_lost_track_was_to_go(
         first_worker, "publish_staged_output", publish_then_let_someone_write_the_second
     )
 
-    with pytest.raises(OSError, match="destination appeared") as raised:
+    with pytest.raises(OSError, match="appeared at the output path") as raised:
         recorder.stop()
 
     # The second track's rename was never called, so the file at its
@@ -1804,7 +1804,7 @@ def test_stop_leaves_a_file_that_appears_where_a_lost_track_was_to_go(
     assert sorted(tmp_path.iterdir()) == sorted([kept_paths[0], output_paths[1]])
 
 
-def test_stop_keeps_a_staged_track_when_another_file_lands_at_its_destination(
+def test_stop_keeps_a_staged_track_when_another_file_lands_at_its_output_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     output_paths = _paths(tmp_path, 2)
@@ -1812,14 +1812,14 @@ def test_stop_keeps_a_staged_track_when_another_file_lands_at_its_destination(
     kept_paths = _staged_paths(output_paths)
     real_replace = Path.replace
 
-    def fail_as_someone_writes_the_destination(source: Path, target: Path) -> Path:
+    def fail_as_someone_writes_the_output_file(source: Path, target: Path) -> Path:
         if source != kept_paths[0]:
             return real_replace(source, target)
         target.write_bytes(b"written by someone else")
         raise PermissionError("publish denied")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "replace", fail_as_someone_writes_the_destination)
+        patch.setattr(Path, "replace", fail_as_someone_writes_the_output_file)
         with pytest.raises(OSError, match="publish denied") as raised:
             recorder.stop()
 
