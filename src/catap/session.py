@@ -896,7 +896,7 @@ def _normalize_track_output_paths(
 ) -> list[Path | None]:
     """Normalize multitrack output paths and reject unsafe aliases."""
     normalized: list[Path | None] = []
-    destinations: dict[str, tuple[int, Path]] = {}
+    keyed_paths: dict[str, tuple[int, Path]] = {}
     missing: list[int] = []
 
     for index, raw_path in enumerate(output_paths):
@@ -909,15 +909,15 @@ def _normalize_track_output_paths(
 
         path = Path(raw_path)
         key = _output_path_key(path)
-        prior = destinations.get(key)
+        prior = keyed_paths.get(key)
         if prior is not None:
             prior_index, prior_path = prior
             raise ValueError(
                 f"output_paths[{prior_index}] ({prior_path}) and "
                 f"output_paths[{index}] ({path}) refer to the same "
-                "destination"
+                "output file"
             )
-        destinations[key] = (index, path)
+        keyed_paths[key] = (index, path)
         normalized.append(path)
 
     if missing and on_track_buffer is None:

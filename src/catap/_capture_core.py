@@ -111,7 +111,7 @@ def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
             previous_index, previous_path = previous
             raise ValueError(
                 "Output paths for tracks "
-                f"{previous_index} and {index} refer to the same destination: "
+                f"{previous_index} and {index} refer to the same output file: "
                 f"{previous_path} and {path}"
             )
         for previous_index, previous_path in concrete_paths:
@@ -122,7 +122,7 @@ def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
             if aliases_existing_file:
                 raise ValueError(
                     "Output paths for tracks "
-                    f"{previous_index} and {index} refer to the same destination: "
+                    f"{previous_index} and {index} refer to the same output file: "
                     f"{previous_path} and {path}"
                 )
         keyed_paths[key] = (index, path)
@@ -609,9 +609,7 @@ class _CaptureCore:
         return _native_recorder_stat_errors(
             stats,
             rejected_unit="audio buffer(s)" if one_track else "audio buffer group(s)",
-            drop_destination=(
-                "the background worker" if one_track else "the track workers"
-            ),
+            consumer="the background worker" if one_track else "the track workers",
         )
 
     def _poll_native_capture_failure(
@@ -910,8 +908,7 @@ class _CaptureCore:
                     path_stat = entry.final_path.lstat()
                     if not stat.S_ISREG(path_stat.st_mode):
                         raise OSError(
-                            "Refusing to replace a non-regular multitrack "
-                            f"output destination: {entry.final_path}"
+                            f"Output path is not a regular file: {entry.final_path}"
                         )
                     entry.original_existed = True
                     entry.original_signature = self._path_signature(entry.final_path)
@@ -934,7 +931,7 @@ class _CaptureCore:
 
         transaction.phase = "publishing"
 
-    def _verify_unchanged_destination(self, entry: _OutputPublishEntry) -> None:
+    def _verify_unchanged_output_file(self, entry: _OutputPublishEntry) -> None:
         """Refuse to overwrite an output file changed after its snapshot."""
         exists = self._path_exists_including_symlink(entry.final_path)
         if entry.original_existed:
@@ -943,13 +940,11 @@ class _CaptureCore:
                 or self._path_signature(entry.final_path) != entry.original_signature
             ):
                 raise RuntimeError(
-                    "Multitrack output destination changed while recording "
-                    f"was being published: {entry.final_path}"
+                    f"Output file changed while saving: {entry.final_path}"
                 )
         elif exists:
             raise RuntimeError(
-                "Multitrack output destination appeared while recording was "
-                f"being published: {entry.final_path}"
+                f"A file appeared at the output path while saving: {entry.final_path}"
             )
 
     def _rename_took_effect(self, entry: _OutputPublishEntry) -> bool:
@@ -1133,7 +1128,7 @@ class _CaptureCore:
             for track_index, worker in enumerate(self._workers):
                 entry = entries_by_track.get(track_index)
                 if entry is not None:
-                    self._verify_unchanged_destination(entry)
+                    self._verify_unchanged_output_file(entry)
                 transaction.attempted_tracks.add(track_index)
                 worker.publish_staged_output()
                 transaction.published_tracks.add(track_index)

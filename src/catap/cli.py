@@ -47,7 +47,7 @@ _PERMISSION_HINT = [
 ]
 _OUTPUT_HINT = [
     "This looks like an output file problem. Try:",
-    "  1. Ensure the destination directory exists",
+    "  1. Ensure the output path's directory exists",
     "  2. Ensure you can write to the output path",
 ]
 _SILENCE_HINT = [

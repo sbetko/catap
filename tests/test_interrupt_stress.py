@@ -48,7 +48,7 @@ _MUST_HOLD: dict[str, Callable[[_Trial], bool]] = {
     "not recording": lambda trial: not trial["recording"],
     "no threads left": lambda trial: not trial["threads"],
     "no taps or devices left": lambda trial: not trial["leaked_objects"],
-    "every destination published or untouched": lambda trial: (
+    "every output file replaced or untouched": lambda trial: (
         _published(trial) or set(trial["outputs"]) == {"earlier"}
     ),
 }

@@ -287,7 +287,7 @@ def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
     assert stat.S_IMODE(output_path.stat().st_mode) == 0o640
 
 
-def test_worker_start_rejects_directory_destination(tmp_path) -> None:
+def test_worker_start_rejects_directory_output_path(tmp_path) -> None:
     # The staging file can't be renamed over a directory, so without this
     # check the failure wouldn't surface until stop().
     output_path = tmp_path / "recording.wav"
@@ -846,8 +846,8 @@ def test_publish_failure_keeps_the_staged_file_and_the_existing_output(
     data = struct.pack("<3h", 100, -200, 300)
     assert enqueue_audio(worker, data, 3) is True
 
-    def _fail_replace(source: Path, destination: Path) -> Path:
-        del source, destination
+    def _fail_replace(source: Path, target: Path) -> Path:
+        del source, target
         raise PermissionError("publish denied")
 
     monkeypatch.setattr(Path, "replace", _fail_replace)
