@@ -1637,6 +1637,63 @@ def test_stop_keeps_every_track_when_an_output_file_appears_while_it_saves(
     assert output_paths[1].read_bytes() == b"written by someone else"
 
 
+def test_stop_keeps_every_track_when_an_output_file_changes_while_it_saves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    for path in output_paths:
+        path.write_bytes(b"earlier recording")
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    first_worker = recorder._core._workers[0]
+    publish_first_track = first_worker.publish_staged_output
+
+    def publish_then_let_someone_rewrite_the_second() -> None:
+        publish_first_track()
+        output_paths[1].write_bytes(b"rewritten by someone else")
+
+    monkeypatch.setattr(
+        first_worker,
+        "publish_staged_output",
+        publish_then_let_someone_rewrite_the_second,
+    )
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording: ") as raised:
+        recorder.stop()
+
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert str(raised.value) == (
+        "Failed to save the recording: Output file changed while saving: "
+        f"{output_paths[1]}. {_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert output_paths[0].read_bytes() == b"earlier recording"
+    assert output_paths[1].read_bytes() == b"rewritten by someone else"
+
+
+def test_stop_keeps_every_track_when_an_output_path_is_not_a_regular_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_paths = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
+    kept_paths = _staged_paths(output_paths)
+    output_paths[1].mkdir()
+
+    with pytest.raises(OSError, match=r"^Failed to save the recording: ") as raised:
+        recorder.stop()
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert str(raised.value) == (
+        "Failed to save the recording: Output path is not a regular file: "
+        f"{output_paths[1]}. {_kept_in(kept_paths)}"
+    )
+    assert recorder.needs_cleanup is False
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    assert not output_paths[0].exists()
+    assert output_paths[1].is_dir()
+
+
 def test_a_track_that_cannot_be_moved_back_is_named_where_it_is_until_a_retry_moves_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
