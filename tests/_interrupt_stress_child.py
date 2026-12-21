@@ -7,7 +7,7 @@ Records real captures with KIND ``single`` (``record_system_audio``) or
 lowest PIDs). In each of TRIALS trials, one SIGINT is sent at a random delay
 after CALL (``start`` or ``stop``) begins, and the session is then recovered
 through the public API: ``stop()`` if it is still recording, then ``close()``
-while ``needs_cleanup`` is true. Every destination starts with placeholder
+while ``needs_cleanup`` is true. Every output file starts with placeholder
 content, so each output ends up ``new`` (replaced by a recording), ``earlier``
 (untouched), or ``missing``. Prints one JSON object describing the trials.
 """

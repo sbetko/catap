@@ -87,10 +87,10 @@ class AudioRecorder:
             output_path: Path to write the WAV file, or None for streaming mode
             on_buffer: Optional callback invoked with an ``AudioBuffer`` for
                 each captured buffer. The bytes are safe to retain.
-                The callback runs on catap's background worker thread, so
-                Core Audio's real-time callback stays lightweight.
+                The callback runs on catap's worker thread, so Core Audio's
+                real-time callback stays lightweight.
             max_pending_buffers: Maximum number of audio buffers to queue for
-                the background worker before new buffers are dropped and the
+                the worker thread before new buffers are dropped and the
                 capture fails on stop. Higher values trade memory for tolerance
                 of slow disk writes or ``on_buffer`` callbacks.
             drift_compensation_quality: Optional aggregate-device resampling
@@ -232,7 +232,7 @@ class AudioRecorder:
 
     @property
     def frames_recorded(self) -> int:
-        """Number of queued audio frames drained by the worker so far."""
+        """Number of queued audio frames drained by the worker thread so far."""
         return self._core.frames_recorded
 
     @property

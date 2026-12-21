@@ -62,7 +62,7 @@ from catap.events import AudioPropertyEvent, kAudioTapPropertyFormat
 
 @dataclass(slots=True)
 class _OutputPublishEntry:
-    """Retryable filesystem state for one track's final destination."""
+    """Retryable filesystem state for one track's output path."""
 
     track_index: int
     final_path: Path
@@ -89,7 +89,7 @@ class _OutputPublishTransaction:
 
 
 def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
-    """Reject destinations that can overwrite the same filesystem entry."""
+    """Reject output paths that can overwrite the same filesystem entry."""
     # A single output path has nothing to collide with. Leaving it unresolved
     # lets unresolvable paths raise OSError during worker setup instead of
     # ValueError here.
@@ -903,7 +903,7 @@ class _CaptureCore:
         self,
         transaction: _OutputPublishTransaction,
     ) -> None:
-        """Snapshot every existing destination before replacing any of them."""
+        """Snapshot every existing output file before replacing any of them."""
         for entry in transaction.entries:
             if entry.original_existed is None:
                 if self._path_exists_including_symlink(entry.final_path):
@@ -935,7 +935,7 @@ class _CaptureCore:
         transaction.phase = "publishing"
 
     def _verify_unchanged_destination(self, entry: _OutputPublishEntry) -> None:
-        """Refuse to overwrite a destination changed after its snapshot."""
+        """Refuse to overwrite an output file changed after its snapshot."""
         exists = self._path_exists_including_symlink(entry.final_path)
         if entry.original_existed:
             if (

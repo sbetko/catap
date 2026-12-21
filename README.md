@@ -118,10 +118,10 @@ print(f"Recorded {session.duration_seconds:.2f} seconds")
 When matching by app name, a query that matches multiple processes raises
 `AmbiguousAudioProcessError` with the candidate list rather than picking one.
 
-If you pass `on_buffer=...`, the callback runs on `catap`'s background worker
-thread so the Core Audio IOProc stays lightweight. It receives an `AudioBuffer`
-with copied audio bytes (safe to keep), frame count, stream format, and Core
-Audio timing metadata. Omit `output_path` for streaming-only mode:
+If you pass `on_buffer=...`, the callback runs on `catap`'s worker thread so
+the Core Audio IOProc stays lightweight. It receives an `AudioBuffer` with
+copied audio bytes (safe to keep), frame count, stream format, and Core Audio
+timing metadata. Omit `output_path` for streaming-only mode:
 
 ```python
 from catap import AudioBuffer, record_process
@@ -259,8 +259,8 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
   file on disk. The error gives its path. It's a complete WAV file that you
   can rename yourself. Multitrack recordings keep every track's temporary file
   and restore any files already replaced.
-- **Paths:** A relative `output_path` is resolved when recording starts, so a
-  later change of working directory does not move the destination.
+- **Paths:** A relative output path is resolved when recording starts, so a
+  later `os.chdir()` does not change where the recording is saved.
 - **Forgotten `stop()`:** If the program exits while a recording is still
   running, `catap` stops it and saves the file during interpreter shutdown.
   Treat this as a safety net (it can't run if the process is killed); prefer
@@ -283,7 +283,7 @@ print(session.track_labels, session.track_captured_only_silence)
 A missing `output_dir` is created automatically. Explicit `output_paths=`
 entries must point to distinct files in existing directories. If any track
 fails (dropped buffers, a vanished tap, a format change, etc.), all tracks are
-discarded rather than publishing a partial, desynchronized recording.
+discarded rather than saving a partial, desynchronized recording.
 
 ### Live tap retargeting
 
@@ -414,9 +414,9 @@ system-audio-capture entitlement.
    aggregate when recording stops.
 4. Audio capture: registers the bundled native dylib's `AudioDeviceIOProc`
    and copies tap audio into a preallocated native ring.
-5. Worker output: a Python drain thread feeds one background worker per track.
-   Workers write WAV data and invoke optional `on_buffer` callbacks outside
-   the Core Audio real-time path.
+5. Worker output: a Python drain thread feeds one worker thread per track.
+   Worker threads write WAV data and invoke optional `on_buffer` callbacks
+   outside the Core Audio real-time path.
 
 See [`docs/core-audio-notes.md`](docs/core-audio-notes.md) for Core Audio
 details and [`docs/performance.md`](docs/performance.md) for the callback and

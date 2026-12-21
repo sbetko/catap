@@ -66,10 +66,10 @@ _GUARANTEES: dict[str, tuple[str, Callable[[_Trial], bool]]] = {
 def _summary(case: str, window: float, trials: list[_Trial]) -> str:
     """Format an aligned summary line of counts over the landed trials.
 
-    ``published`` counts trials that replaced every destination, ``recording``
+    ``published`` counts trials that replaced every output file, ``recording``
     trials still recording right after the interrupted call, ``close()``
     trials that needed ``close()`` to finish cleanup, and ``staging`` trials
-    that left hidden files next to the destination.
+    that left hidden files next to the output path.
     """
     landed = [trial for trial in trials if trial["landed"]]
 

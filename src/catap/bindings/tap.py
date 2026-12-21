@@ -74,7 +74,7 @@ def set_tap_description(tap_id: int, description: TapDescription) -> None:
     affect the tap's stream format (``is_mono``, ``is_mixdown``,
     ``device_uid``, ``stream``) changes the audio delivered to readers
     mid-stream; catap's recorder treats that as capture drift and fails the
-    capture rather than publishing mixed-format output.
+    capture rather than saving mixed-format output.
 
     Requires the same System Audio Recording permission as reading tap
     audio; without it Core Audio refuses with a permissions error.
