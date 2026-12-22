@@ -3,7 +3,7 @@
  * tests/test_native_coreaudio_sanitizers.py. It runs every argument and
  * buffer check of the ring and recorder functions from one thread, then runs
  * catap_recorder_io_proc and catap_recorder_read on two threads at once, as
- * the Core Audio I/O thread and catap's Python reader thread do.
+ * the Core Audio I/O thread and catap's drain thread do.
  */
 #include "catap_coreaudio.h"
 

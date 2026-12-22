@@ -1,4 +1,4 @@
-"""Native CoreAudio dylib smoke tests."""
+"""Native Core Audio dylib smoke tests."""
 
 from __future__ import annotations
 

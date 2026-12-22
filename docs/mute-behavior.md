@@ -36,7 +36,7 @@ those properties.
 
 ## Cleanup retries
 
-`RecordingSession` only destroys its tap after recorder teardown succeeds. If
+`RecordingSession` only destroys its tap after recorder cleanup succeeds. If
 `stop()` or `close()` fails and `session.needs_cleanup` stays `True`, the tap
 remains alive (and a `MUTED` tap keeps its process muted) until a retried
 `close()` succeeds or the process exits.

@@ -229,7 +229,7 @@ class TapDescription:
 
     @property
     def process_restore_enabled(self) -> bool:
-        """True when exited processes rejoin the tap on restart (macOS 26+).
+        """True when the tap re-attaches to exited processes on restart (macOS 26+).
 
         When enabled, the tap remembers tapped processes by bundle ID as they
         exit and restores them to the tap when they start again. Always False

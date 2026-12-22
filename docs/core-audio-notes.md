@@ -28,7 +28,7 @@
 - Drop and report audio when the native ring or a worker thread falls behind;
   in multitrack, whole callback groups drop together so tracks never tear.
 - `capture_failed` and `wait_for_capture_failure()` expose a sticky failure
-  flag so `record_for()` and the CLI can wake early while keeping teardown on
+  flag so `record_for()` and the CLI can wake early while keeping cleanup on
   the owning thread.
 
 Unsupported tap formats fail at startup. Core Audio reports an unsatisfiable

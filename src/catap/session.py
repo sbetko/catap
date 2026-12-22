@@ -284,10 +284,10 @@ class RecordingSession:
         drift_compensation_quality: DriftCompensationQuality | None = None,
     ) -> Self:
         """
-        Create a session for recording one application's audio.
+        Create a session for recording one app's audio.
 
         Args:
-            process: Application name or AudioProcess to record
+            process: App name or AudioProcess to record
             output_path: Path to write a WAV file, or None for streaming mode
             mute: Mute app playback while still capturing audio. Pass a
                 ``TapMuteBehavior`` for the full behavior set, including
@@ -331,11 +331,11 @@ class RecordingSession:
         drift_compensation_quality: DriftCompensationQuality | None = None,
     ) -> Self:
         """
-        Create a session recording several applications through one tap.
+        Create a session recording several apps through one tap.
 
-        The tapped applications are mixed into a single stereo (or mono)
-        capture. Pass a single string to record one application. See
-        ``from_process`` for the option set.
+        The tapped apps are mixed into a single stereo (or mono) capture.
+        Pass a single string to record one app. See ``from_process`` for
+        the option set.
 
         Raises:
             AudioProcessNotFoundError: If a named app cannot be found
@@ -498,18 +498,17 @@ class RecordingSession:
         drift_compensation_quality: DriftCompensationQuality | None = None,
     ) -> Self:
         """
-        Create a session recording applications by bundle ID (macOS 26+).
+        Create a session recording apps by bundle ID (macOS 26+).
 
         Unlike process-object taps, bundle-ID taps do not require the target
-        applications to be running audio clients yet, and with ``restore``
-        enabled the tap re-attaches to applications that exit and restart
-        during the capture.
+        apps to be running audio clients yet, and with ``restore`` enabled
+        the tap re-attaches to apps that exit and restart during the capture.
 
         Args:
-            bundle_ids: One or more bundle identifiers to tap (for example,
+            bundle_ids: One or more bundle IDs to tap (for example,
                 ``"com.apple.Music"``)
             output_path: Path to write a WAV file, or None for streaming mode
-            restore: Re-attach tapped applications when they restart
+            restore: Let the tap re-attach to apps when they restart
             mute: Mute behavior for the tapped audio
             mono: Mix the capture down to mono instead of stereo
             visible: Make the tap visible to other audio clients
@@ -590,7 +589,7 @@ class RecordingSession:
     def needs_cleanup(self) -> bool:
         """True when a failed stop or close still owns retryable resources.
 
-        Call ``close()`` again to retry the teardown. The tap survives until
+        Call ``close()`` again to retry cleanup. The tap survives until
         cleanup succeeds, so a tap created with ``mute=True`` keeps its
         process muted until a retry completes.
         """
@@ -630,7 +629,7 @@ class RecordingSession:
         """True while the current or most recent capture holds only zeros.
 
         An all-zero capture while audio was playing usually means macOS never
-        granted system-audio recording permission to the app hosting this
+        granted System Audio Recording permission to the app hosting this
         process, so Core Audio delivered zeroed buffers.
         """
         if self._recorder is None:
@@ -1046,10 +1045,10 @@ class MultitrackRecordingSession:
         max_pending_buffers: int = _DEFAULT_MAX_PENDING_BUFFERS,
         drift_compensation_quality: DriftCompensationQuality | None = None,
     ) -> MultitrackRecordingSession:
-        """Create a session recording one track per application.
+        """Create a session recording one track per app.
 
         Args:
-            processes: One or more application names or AudioProcess objects;
+            processes: One or more app names or AudioProcess objects;
                 each becomes its own tap and track
             output_dir: Directory to write one WAV per track, named after
                 each source (pass this or ``output_paths``)
@@ -1058,7 +1057,7 @@ class MultitrackRecordingSession:
                 string or path sets the output for a one-track capture
             microphone: Also record an input device as extra track(s):
                 ``True`` for the default input device, or a device name,
-                UID, or ``AudioDevice``. Requires microphone permission.
+                UID, or ``AudioDevice``. Requires Microphone permission.
             mute: Mute behavior applied to every tapped app
             mono: Mix each app's track down to mono instead of stereo
             on_track_buffer: Optional callback receiving
@@ -1178,7 +1177,7 @@ class MultitrackRecordingSession:
         return self._recorder is not None and self._recorder.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or tearing down the session."""
+        """Wait for failure without stopping or cleaning up the session."""
         recorder = self._recorder
         if recorder is None:
             raise RuntimeError("Recording has not started")
@@ -1392,7 +1391,7 @@ def record_process(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> RecordingSession:
     """
-    Create a session for recording one application's audio.
+    Create a session for recording one app's audio.
 
     The session owns tap creation, recorder startup, shutdown, and tap cleanup.
     Pass ``max_pending_buffers`` to tune how much audio can be queued while the
@@ -1422,7 +1421,7 @@ def record_processes(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> RecordingSession:
     """
-    Create a session recording several applications mixed through one tap.
+    Create a session recording several apps mixed through one tap.
 
     See ``record_process`` for the option set.
     """
@@ -1513,7 +1512,7 @@ def record_multitrack(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> MultitrackRecordingSession:
     """
-    Create a session recording each application as its own synchronized track.
+    Create a session recording each app as its own synchronized track.
 
     Optionally records an input device (microphone) alongside the apps.
     See ``MultitrackRecordingSession.from_processes`` for details.
@@ -1544,7 +1543,7 @@ def record_bundle_ids(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> RecordingSession:
     """
-    Create a session recording applications by bundle ID (macOS 26+).
+    Create a session recording apps by bundle ID (macOS 26+).
 
     See ``RecordingSession.from_bundle_ids`` for details.
     """

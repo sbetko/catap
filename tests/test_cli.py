@@ -864,7 +864,7 @@ class _NonReentrantStdout:
         try:
             self.text += text
             if self._interrupt is not None and text.startswith(self._interrupt_on):
-                # Deliver Ctrl+C while this write is still in progress.
+                # Deliver Ctrl-C while this write is still in progress.
                 interrupt, self._interrupt = self._interrupt, None
                 interrupt()
         finally:

@@ -1,4 +1,4 @@
-"""ctypes loader for catap's native CoreAudio library."""
+"""ctypes loader for catap's native Core Audio library."""
 
 from __future__ import annotations
 
@@ -21,11 +21,11 @@ CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME: Final = 1
 
 
 class NativeCoreAudioUnavailable(RuntimeError):
-    """Raised when the native CoreAudio dylib cannot be loaded."""
+    """Raised when the native Core Audio dylib cannot be loaded."""
 
 
 class NativeCoreAudioError(RuntimeError):
-    """Raised when the native CoreAudio dylib reports an unexpected failure."""
+    """Raised when the native Core Audio dylib reports an unexpected failure."""
 
     def __init__(self, status: int, status_name: str) -> None:
         super().__init__(f"Native CoreAudio call failed: {status_name} ({status})")
@@ -109,7 +109,7 @@ class NativeCoreAudioRecorderStats:
 
 
 class NativeCoreAudioLibrary:
-    """Loaded native CoreAudio dylib with ctypes signatures attached."""
+    """Loaded native Core Audio dylib with ctypes signatures attached."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -189,7 +189,7 @@ class NativeCoreAudioLibrary:
 
 
 class NativeCoreAudioRecorder:
-    """Owner for the native recorder handle and CoreAudio IOProc callback."""
+    """Owner for the native recorder handle and Core Audio IOProc callback."""
 
     def __init__(
         self,
@@ -251,7 +251,7 @@ class NativeCoreAudioRecorder:
 
     @property
     def handle(self) -> ctypes.c_void_p:
-        """Opaque recorder handle to pass as CoreAudio client data."""
+        """Opaque recorder handle to pass as Core Audio client data."""
         return self._handle
 
     @property
@@ -364,7 +364,7 @@ def find_native_coreaudio_path(path: str | Path | None = None) -> Path:
 
 
 def load_native_coreaudio(path: str | Path | None = None) -> NativeCoreAudioLibrary:
-    """Load catap's native CoreAudio dylib."""
+    """Load catap's native Core Audio dylib."""
     library_path = find_native_coreaudio_path(path)
     if not library_path.exists():
         raise NativeCoreAudioUnavailable(

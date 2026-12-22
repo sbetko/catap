@@ -1,4 +1,4 @@
-"""The public multi-track recorder."""
+"""The public multitrack recorder."""
 
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ class MultitrackAudioRecorder:
         return self._core.track_count
 
     def start(self) -> None:
-        """Start the multi-track capture.
+        """Start the multitrack capture.
 
         Raises:
             OSError: If Core Audio objects cannot be created or started
@@ -232,7 +232,7 @@ class MultitrackAudioRecorder:
 
     @property
     def needs_cleanup(self) -> bool:
-        """True when a failed teardown still owns retryable resources."""
+        """True when a failed cleanup still owns retryable resources."""
         return self._core.needs_cleanup
 
     @property
@@ -241,7 +241,7 @@ class MultitrackAudioRecorder:
         return self._core.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or tearing down any capture state."""
+        """Wait for failure without stopping or cleaning up any capture state."""
         return self._core.wait_for_capture_failure(timeout)
 
     @property
@@ -269,7 +269,7 @@ class MultitrackAudioRecorder:
         """Per-track silence flags, in track order.
 
         A silent tap track alongside a live microphone track usually means
-        System Audio Recording permission is missing while microphone
+        System Audio Recording permission is missing while Microphone
         permission is granted.
         """
         return self._core.track_captured_only_silence
