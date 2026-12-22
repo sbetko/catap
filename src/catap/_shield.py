@@ -3,7 +3,7 @@
 Python raises KeyboardInterrupt only on the main thread, where it can land at
 almost any point. If a lifecycle call runs directly on the main thread, an
 interrupt between Core Audio calls can leave a tap, aggregate device, or
-staged file behind. ``_LifecycleShield`` runs the call on a helper thread
+temporary file behind. ``_LifecycleShield`` runs the call on a helper thread
 while the main thread waits, so Ctrl-C can only interrupt the wait.
 
 Other exceptions raised by signal handlers, such as SystemExit from a SIGTERM

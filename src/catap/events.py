@@ -54,7 +54,7 @@ _ACTIVE_WATCHES_LOCK = threading.Lock()
 
 
 def _selector_to_int(selector: int | str) -> int:
-    """Return a property selector given as a fourcc string or an integer."""
+    """Return a property selector given as a FourCC string or an integer."""
     if isinstance(selector, str):
         encoded = selector.encode("latin-1")
         if len(encoded) != 4:
@@ -77,7 +77,7 @@ def _selector_to_int(selector: int | str) -> int:
 
 
 def _selector_to_fourcc(selector: int) -> str:
-    """Render a selector integer as its printable fourcc when possible."""
+    """Render a selector integer as its printable FourCC when possible."""
     try:
         text = selector.to_bytes(4, "big").decode("latin-1")
     except OverflowError:
@@ -98,7 +98,7 @@ class AudioPropertyEvent:
 
     @property
     def selector_fourcc(self) -> str:
-        """Printable fourcc form of the changed property selector."""
+        """Printable FourCC form of the changed property selector."""
         return _selector_to_fourcc(self.selector)
 
 

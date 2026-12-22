@@ -3,7 +3,7 @@
 A single aggregate device combines the taps (and optionally a hardware
 input device) so every track shares a clock. The native IOProc queues
 each callback's buffers as an atomic group tagged with a buffer index,
-and a background worker per track turns its stream into a WAV file or
+and a worker thread per track turns its stream into a WAV file or
 callback feed.
 
 Track order matches the aggregate's input stream order: the input device's
@@ -1338,7 +1338,7 @@ class _CaptureCore:
 
     @property
     def needs_cleanup(self) -> bool:
-        """True when a failed teardown still owns retryable resources."""
+        """True when a failed cleanup still owns retryable resources."""
         return not self._is_recording and (
             self._capture_session is not None
             or self._aggregate_device_id is not None
@@ -1355,7 +1355,7 @@ class _CaptureCore:
         return self._capture_failure_event.is_set()
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or tearing down any capture state."""
+        """Wait for failure without stopping or cleaning up any capture state."""
         return self._capture_failure_event.wait(timeout)
 
     @property

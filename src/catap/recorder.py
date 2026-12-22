@@ -65,7 +65,7 @@ class AudioRecorder:
     If ``needs_cleanup`` is still true after ``stop()`` or ``close()``, the
     recorder still holds resources it could not safely release (such as a Core
     Audio object, drain thread, or temporary file). Call ``close()`` again to
-    retry teardown, and destroy the tap only once cleanup succeeds: a tap with
+    retry cleanup, and destroy the tap only once cleanup succeeds: a tap with
     mute enabled keeps its process muted for as long as the tap exists. The
     higher-level ``RecordingSession`` implements this retry contract
     automatically.
@@ -171,7 +171,7 @@ class AudioRecorder:
         blocks this method indefinitely.
 
         If this method raises while ``needs_cleanup`` is still true, call it
-        again to retry the failed teardown.
+        again to retry the failed cleanup.
 
         If the recording cannot be moved to ``output_path``, its temporary
         file stays beside ``output_path`` and the error gives its path.
@@ -190,7 +190,7 @@ class AudioRecorder:
 
     @property
     def needs_cleanup(self) -> bool:
-        """True when the recorder still holds resources from a failed teardown.
+        """True when the recorder still holds resources from a failed cleanup.
 
         A failed ``start()``, ``stop()``, or ``close()`` can leave behind a
         Core Audio object, drain thread, or temporary file. Call ``stop()``
@@ -213,7 +213,7 @@ class AudioRecorder:
         """Wait until an asynchronous capture failure is detected.
 
         This method only waits for the passive failure signal. It never stops
-        or tears down the recorder; the owning thread must still call
+        or cleans up the recorder; the owning thread must still call
         :meth:`stop`, which reports the detailed failure and discards unsafe
         output.
         """
@@ -224,9 +224,9 @@ class AudioRecorder:
         """True while no nonzero audio sample has been captured.
 
         macOS delivers zeroed tap audio when the recording process lacks
-        system-audio permission, so a completed capture that reports only
-        silence while audio was playing usually means the app hosting this
-        process was never granted System Audio Recording access.
+        System Audio Recording permission, so a completed capture that reports
+        only silence while audio was playing usually means the app hosting this
+        process was never granted that permission.
         """
         return self._core.captured_only_silence
 

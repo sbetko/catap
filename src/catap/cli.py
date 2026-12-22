@@ -87,7 +87,7 @@ def _wait_for_stop_or_capture_failure(
     stop_event: threading.Event,
     duration: float | None,
 ) -> None:
-    """Wake for Ctrl+C, the duration deadline, or a recorder failure."""
+    """Wake for Ctrl-C, the duration deadline, or a recorder failure."""
     deadline = None if duration is None else time.monotonic() + duration
     while not stop_event.is_set():
         timeout = _CAPTURE_WAIT_POLL_INTERVAL_SECONDS
@@ -1085,7 +1085,7 @@ def _run_capture(
     on_started: Callable[[], None] | None = None,
     on_stopped: Callable[[], None],
 ) -> int:
-    """Start a capture, wait for Ctrl+C, the duration, or a failure, then stop."""
+    """Start a capture, wait for Ctrl-C, the duration, or a failure, then stop."""
     stop_event = threading.Event()
 
     def signal_handler(_sig: int, _frame: object) -> None:

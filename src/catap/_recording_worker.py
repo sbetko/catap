@@ -32,7 +32,7 @@ _WorkerFailure: TypeAlias = OSError | RuntimeError
 
 @dataclass(slots=True)
 class _AudioWorkItem:
-    """Owned audio bytes queued for the background worker."""
+    """Owned audio bytes queued for the worker thread."""
 
     data: bytes
     num_frames: int
@@ -56,7 +56,7 @@ class _WorkerConfig:
 
 @dataclass(slots=True)
 class _WorkerState:
-    """Worker state owned by the native drain and background thread."""
+    """Worker state owned by the drain thread and worker thread."""
 
     work_queue: queue.SimpleQueue[_WorkerItem]
     pending_slots: threading.BoundedSemaphore
@@ -129,7 +129,7 @@ class _AudioWorker:
 
     @property
     def is_worker_thread(self) -> bool:
-        """True when called from the active audio worker thread."""
+        """True when called from the active worker thread."""
         state = self._state
         return state is not None and state.thread is threading.current_thread()
 
@@ -157,14 +157,14 @@ class _AudioWorker:
         return state is not None and state.capture_invalid
 
     def start(self, config: _WorkerConfig) -> None:
-        """Start the background worker for file writes and user callbacks."""
+        """Start the worker thread for file writes and user callbacks."""
         if self._state is not None:
             raise RuntimeError("Audio worker already started")
 
         self._create_state(config)
 
     def stop(self, *, publish: bool = True) -> None:
-        """Flush and stop the background worker."""
+        """Flush and stop the worker thread."""
         state = self._state
         if state is None:
             return
@@ -240,7 +240,7 @@ class _AudioWorker:
     def drain_and_collect(self) -> list[BaseException]:
         """Stop the worker thread and collect failures, keeping temp output.
 
-        The temporary WAV file stays on disk so a multi-track owner can
+        The temporary WAV file stays on disk so a multitrack owner can
         decide to publish or discard every track together once all workers
         have drained. Call ``discard_output`` or ``publish_staged_output``
         afterwards, even when this returns errors.

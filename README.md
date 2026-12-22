@@ -67,7 +67,7 @@ print(f"Recorded {session.duration_seconds:.2f} seconds")
 `catap` captures outgoing app and system audio through macOS's Core Audio tap
 API. It does not create a virtual audio device for other apps to record from,
 and it is not a general microphone recorder (the only input-device support is
-experimental synchronized mic capture in multitrack sessions). See
+experimental synchronized microphone capture in multitrack sessions). See
 [`docs/core-audio-notes.md`](docs/core-audio-notes.md) for supported formats
 and known limitations.
 
@@ -270,7 +270,7 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
 
 `record_multitrack` records each app to its own sample-synchronized WAV file
 using a shared aggregate device and clock. Pass `microphone=True` to add a
-track per input-device stream (experimental; requires microphone permission):
+track per input-device stream (experimental; requires Microphone permission):
 
 ```python
 from catap import record_multitrack
@@ -375,7 +375,7 @@ flag: if `session.close()` fails, call it again to retry.
 
 ## Permissions
 
-Core Audio taps require system-audio recording permission. macOS prompts the
+Core Audio taps require System Audio Recording permission. macOS prompts the
 first time an app starts recording from an aggregate device that contains a tap;
 if access was previously denied, enable it in System Settings.
 
@@ -395,8 +395,8 @@ Modifying a live tap's description (`set_tap_description`,
 
 Multitrack microphone tracks use the separate Microphone permission. Granting
 one permission does not grant the other. If microphone tracks have audio while
-every tap track reports silence, system-audio permission is missing. Check
-`session.track_captured_only_silence`.
+every tap track reports silence, System Audio Recording permission is missing.
+Check `session.track_captured_only_silence`.
 
 App bundles using Core Audio taps should include
 `NSAudioCaptureUsageDescription` in their `Info.plist`. Sandboxed apps still
@@ -415,8 +415,8 @@ system-audio-capture entitlement.
 4. Audio capture: registers the bundled native dylib's `AudioDeviceIOProc`
    and copies tap audio into a preallocated native ring.
 5. Worker output: a Python drain thread feeds one worker thread per track.
-   Worker threads write WAV data and invoke optional `on_buffer` callbacks
-   outside the Core Audio real-time path.
+   Worker threads write WAV data and invoke optional `on_buffer` or
+   `on_track_buffer` callbacks outside the Core Audio real-time path.
 
 See [`docs/core-audio-notes.md`](docs/core-audio-notes.md) for Core Audio
 details and [`docs/performance.md`](docs/performance.md) for the callback and

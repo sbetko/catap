@@ -177,7 +177,7 @@ def _destroy_aggregate_device(device_id: int) -> None:
 
 
 def _destroy_io_proc(device_id: int, io_proc_id: ctypes.c_void_p) -> None:
-    """Destroy a Core Audio IO proc."""
+    """Destroy a Core Audio IOProc."""
     status = _AudioDeviceDestroyIOProcID(device_id, io_proc_id)
     # Treat an already-destroyed IOProc (or aggregate) as success.
     if status == kAudioHardwareBadObjectError:
@@ -190,7 +190,7 @@ def _destroy_io_proc(device_id: int, io_proc_id: ctypes.c_void_p) -> None:
 
 
 def _stop_audio_device(device_id: int, io_proc_id: ctypes.c_void_p) -> None:
-    """Stop a Core Audio device IO proc."""
+    """Stop a Core Audio device IOProc."""
     status = _AudioDeviceStop(device_id, io_proc_id)
     if status != 0:
         raise OSError(f"Failed to stop audio device: status {status}")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build catap's native CoreAudio support dylib."""
+"""Build catap's native Core Audio support dylib."""
 
 from __future__ import annotations
 
