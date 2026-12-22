@@ -143,6 +143,19 @@ All notable changes to this project will be documented in this file.
     `Native Core Audio call failed`, `Failed to load native Core Audio dylib`,
     `Unsupported native Core Audio ABI version`, `Native Core Audio dylib is
     not available`, `Failed to create IOProc`, and `Failed to destroy IOProc`.
+- Reworded CLI help text and output to use "Ctrl-C", "app", "output path",
+  "re-attach", and "Microphone permission" consistently:
+  - Output lines now say `Recording... (Ctrl-C to stop)`, `Recording for
+    <duration> seconds... (Ctrl-C to stop early)`, `Watching for Core Audio
+    changes... (Ctrl-C to stop)`, `No apps currently outputting audio.` (from
+    `catap list-apps`), and `The tap re-attaches to apps if they restart`
+    (from `catap record --bundle-id`).
+  - Help text now says `until Ctrl-C` (`watch` and `--duration`), `List apps
+    producing audio` (`list-apps`), `App names to record` (`APP_NAME`),
+    `Record apps by bundle ID` and `The tap re-attaches to apps when they
+    restart` (`--bundle-id`), `Do not let a bundle-ID tap re-attach to apps
+    when they restart` (`--no-restore`), `Output path (default: output.wav)`
+    (`--output`), and `requires Microphone permission` (`--with-mic`).
 
 ## [0.6.3] - 2026-12-09
 
