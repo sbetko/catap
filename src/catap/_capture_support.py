@@ -56,7 +56,7 @@ def _native_recorder_stat_errors(
     if stats.callback_failures:
         errors.append(
             RuntimeError(
-                "Native CoreAudio callback rejected "
+                "Native Core Audio callback rejected "
                 f"{stats.callback_failures} {rejected_unit}; last error "
                 f"{stats.last_error_name} ({stats.last_error_status})."
             )

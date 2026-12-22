@@ -610,8 +610,8 @@ def test_record_known_tone_delivers_audio(tmp_path) -> None:
     peak = max((abs(sample) for sample in samples), default=0.0)
     assert peak > 0.0, (
         "capture delivered frames but every sample is zero. macOS zeroes tap "
-        "audio when the recording process lacks system-audio permission; "
-        "grant System Audio Recording to the app hosting this test run."
+        "audio when the recording process lacks System Audio Recording "
+        "permission; grant it to the app hosting this test run."
     )
 
     ratio = _tone_power_ratio(samples, capture_rate, _TONE_FREQUENCY_HZ)

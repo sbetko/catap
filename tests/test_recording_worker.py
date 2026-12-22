@@ -305,7 +305,7 @@ def test_worker_rejects_double_start(tmp_path) -> None:
     config = _make_worker_config(output_path=tmp_path / "recording.wav")
     worker.start(config)
 
-    with pytest.raises(RuntimeError, match="Audio worker already started"):
+    with pytest.raises(RuntimeError, match="Worker already started"):
         worker.start(config)
 
     worker.stop()
@@ -492,9 +492,9 @@ def test_output_that_could_not_be_discarded_cannot_be_published(
             worker.discard_output()
 
     assert str(exc_info.value) == "Failed to discard temporary WAV file: unlink denied"
-    assert exc_info.value.__notes__ == ["Failed to finalize audio worker"]
+    assert exc_info.value.__notes__ == ["Failed to finalize recording output"]
     assert worker.needs_cleanup is True
-    with pytest.raises(RuntimeError, match="Cannot publish audio worker output"):
+    with pytest.raises(RuntimeError, match="Cannot save worker output"):
         worker.publish_staged_output()
 
     worker.discard_output()
@@ -666,7 +666,7 @@ def test_worker_start_preserves_primary_when_temp_unlink_fails(
     with pytest.raises(OSError, match="Bad file descriptor"):
         os.fstat(opened_fds[0])
     assert any(
-        "Cleanup failure while starting audio worker" in note
+        "Cleanup failure while starting worker thread" in note
         and "startup unlink denied" in note
         for note in exc_info.value.__notes__
     )
@@ -765,7 +765,8 @@ def test_stop_preserves_callback_failure_cause() -> None:
 
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert any(
-        "Failed to finalize audio worker" in note for note in exc_info.value.__notes__
+        "Failed to finalize recording output" in note
+        for note in exc_info.value.__notes__
     )
 
 
@@ -785,7 +786,7 @@ def test_unexpected_worker_failure_wakes_owner_and_is_retained() -> None:
     assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert capture_failure.wait(timeout=1)
 
-    with pytest.raises(RuntimeError, match="Audio worker failed") as exc_info:
+    with pytest.raises(RuntimeError, match="Worker thread failed") as exc_info:
         worker.stop()
 
     assert isinstance(exc_info.value.__cause__, SystemExit)
@@ -827,7 +828,8 @@ def test_stop_preserves_write_failure_cause(
 
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert any(
-        "Failed to finalize audio worker" in note for note in exc_info.value.__notes__
+        "Failed to finalize recording output" in note
+        for note in exc_info.value.__notes__
     )
     assert not output_path.exists()
     assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
@@ -989,11 +991,12 @@ def test_stop_preserves_finalize_failure_cause(
 
     with pytest.raises(
         OSError,
-        match="Failed to finalize WAV file: close failed",
+        match="Failed to finalize temporary WAV file: close failed",
     ) as exc_info:
         worker.stop()
 
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert any(
-        "Failed to finalize audio worker" in note for note in exc_info.value.__notes__
+        "Failed to finalize recording output" in note
+        for note in exc_info.value.__notes__
     )

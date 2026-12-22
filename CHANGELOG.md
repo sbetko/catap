@@ -128,6 +128,21 @@ All notable changes to this project will be documented in this file.
   output file`, and failed-save errors from `MultitrackAudioRecorder.stop()`
   now say `Output path is not a regular file`, `Output file changed while
   saving`, and `A file appeared at the output path while saving`.
+- Reworded recorder error messages and notes to use "worker thread", "drain
+  thread", "Core Audio", "IOProc", and "temporary WAV file" consistently:
+  - Worker thread and output errors and notes now say `before they reached the
+    worker thread`, `before they reached the worker threads`, `because the
+    worker thread fell behind`, `Worker thread failed`, `Failed to finalize
+    recording output`, `Cleanup failure while starting worker thread`, `Failed
+    to stop worker threads during cleanup`, `Worker threads accepted unequal
+    frame totals`, `Failed to finalize temporary WAV file`, and `Failed to
+    close temporary WAV file`.
+  - Drain thread errors and notes now say `Drain thread did not stop`,
+    `Failed to stop drain thread during cleanup`, and `Drain thread failed`.
+  - Native and Core Audio errors now say `Native Core Audio callback rejected`,
+    `Native Core Audio call failed`, `Failed to load native Core Audio dylib`,
+    `Unsupported native Core Audio ABI version`, `Native Core Audio dylib is
+    not available`, `Failed to create IOProc`, and `Failed to destroy IOProc`.
 
 ## [0.6.3] - 2026-12-09
 

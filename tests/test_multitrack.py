@@ -359,7 +359,7 @@ def test_start_threads_drift_quality_to_aggregate_engine(tmp_path: Path) -> None
         ("describe_aggregate_input_streams", "stream query failed"),
         ("stream_format", "big-endian"),
         ("native_recorder", "allocation failed"),
-        ("attach_io_proc", "Failed to create IO proc"),
+        ("attach_io_proc", "Failed to create IOProc"),
     ],
 )
 def test_failed_start_destroys_the_aggregate_once(
@@ -403,7 +403,7 @@ def test_failed_start_destroys_the_aggregate_once(
         ) -> capture_module._TapCaptureSession:
             self.attach_attempts += 1
             if failing_step == "attach_io_proc":
-                raise OSError("Failed to create IO proc: status 1")
+                raise OSError("Failed to create IOProc: status 1")
             return super().attach_io_proc(aggregate_device_id, callback, client_data)
 
     def fail_native_recorder(**kwargs: object) -> None:
@@ -2029,7 +2029,7 @@ def test_stop_discards_every_track_when_their_frame_totals_differ(
 
     with pytest.raises(
         RuntimeError,
-        match=r"^Multitrack workers accepted unequal frame totals \(1, 2\); "
+        match=r"^Worker threads accepted unequal frame totals \(1, 2\); "
         r"discarding output",
     ):
         recorder.stop()

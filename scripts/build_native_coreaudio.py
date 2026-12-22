@@ -52,7 +52,7 @@ def build(
     archs: tuple[str, ...] = _DEFAULT_ARCHS,
 ) -> None:
     if platform.system() != "Darwin":
-        raise SystemExit("catap native CoreAudio builds require macOS")
+        raise SystemExit("catap native Core Audio builds require macOS")
     if not archs:
         raise SystemExit("at least one architecture must be provided")
 

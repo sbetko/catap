@@ -28,7 +28,7 @@ class NativeCoreAudioError(RuntimeError):
     """Raised when the native Core Audio dylib reports an unexpected failure."""
 
     def __init__(self, status: int, status_name: str) -> None:
-        super().__init__(f"Native CoreAudio call failed: {status_name} ({status})")
+        super().__init__(f"Native Core Audio call failed: {status_name} ({status})")
         self.status = status
         self.status_name = status_name
 
@@ -117,13 +117,13 @@ class NativeCoreAudioLibrary:
             self._cdll = ctypes.CDLL(str(self.path))
         except OSError as exc:
             raise NativeCoreAudioUnavailable(
-                f"Failed to load native CoreAudio dylib at {self.path}: {exc}"
+                f"Failed to load native Core Audio dylib at {self.path}: {exc}"
             ) from exc
         self._bind()
         version = self.abi_version()
         if version != _ABI_VERSION:
             raise NativeCoreAudioUnavailable(
-                "Unsupported native CoreAudio ABI version "
+                "Unsupported native Core Audio ABI version "
                 f"{version}; expected {_ABI_VERSION}"
             )
 
@@ -368,7 +368,7 @@ def load_native_coreaudio(path: str | Path | None = None) -> NativeCoreAudioLibr
     library_path = find_native_coreaudio_path(path)
     if not library_path.exists():
         raise NativeCoreAudioUnavailable(
-            "Native CoreAudio dylib is not available at "
+            "Native Core Audio dylib is not available at "
             f"{library_path}. Build it with scripts/build_native_coreaudio.py "
             f"or set {_ENV_LIBRARY_PATH}."
         )

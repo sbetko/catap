@@ -609,7 +609,7 @@ class _CaptureCore:
         return _native_recorder_stat_errors(
             stats,
             rejected_unit="audio buffer(s)" if one_track else "audio buffer group(s)",
-            consumer="the background worker" if one_track else "the track workers",
+            consumer="the worker thread" if one_track else "the worker threads",
         )
 
     def _poll_native_capture_failure(
@@ -650,7 +650,7 @@ class _CaptureCore:
         if thread is not None and thread.is_alive():
             thread.join(timeout=30.0)
             if thread.is_alive():
-                errors.append(RuntimeError("Native recorder drain did not stop"))
+                errors.append(RuntimeError("Drain thread did not stop"))
                 return errors
 
         self._drain_thread = None
@@ -844,12 +844,14 @@ class _CaptureCore:
             except BaseException as exc:
                 errors.append(exc)
         if errors:
-            raise _combine_errors("Failed to stop track workers during cleanup", errors)
+            raise _combine_errors(
+                "Failed to stop worker threads during cleanup", errors
+            )
 
     def _cleanup_drain_step(self) -> None:
         errors = self._stop_drain(drain_remaining=False)
         if errors:
-            raise _combine_errors("Failed to stop native drain during cleanup", errors)
+            raise _combine_errors("Failed to stop drain thread during cleanup", errors)
 
     def _cleanup_drift_watch_step(self) -> None:
         errors = self._close_drift_watch()
@@ -1149,7 +1151,7 @@ class _CaptureCore:
             return []
         return [
             RuntimeError(
-                "Multitrack workers accepted unequal frame totals "
+                "Worker threads accepted unequal frame totals "
                 f"{frame_totals}; discarding output"
             )
         ]

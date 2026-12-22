@@ -348,7 +348,7 @@ def test_attach_io_proc_leaves_the_aggregate_to_its_caller_when_it_fails(
         lambda device_id: destroyed.append(device_id),
     )
 
-    with pytest.raises(OSError, match="Failed to create IO proc: status 9"):
+    with pytest.raises(OSError, match="Failed to create IOProc: status 9"):
         capture_module._TapCaptureEngine().attach_io_proc(55, object())
 
     assert destroyed == []

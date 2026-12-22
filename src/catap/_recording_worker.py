@@ -159,7 +159,7 @@ class _AudioWorker:
     def start(self, config: _WorkerConfig) -> None:
         """Start the worker thread for file writes and user callbacks."""
         if self._state is not None:
-            raise RuntimeError("Audio worker already started")
+            raise RuntimeError("Worker already started")
 
         self._create_state(config)
 
@@ -171,7 +171,7 @@ class _AudioWorker:
 
         if state.thread is threading.current_thread():
             raise RuntimeError(
-                "Cannot stop the audio worker from an on_buffer callback; "
+                "Cannot stop the worker thread from an on_buffer callback; "
                 "signal the owning thread to call stop() instead"
             )
 
@@ -196,8 +196,8 @@ class _AudioWorker:
                 RuntimeError(
                     "Dropped "
                     f"{dropped_buffers} audio buffer(s) "
-                    f"({dropped_frames} frame(s)) because the background worker "
-                    "fell behind. Try a faster output path or a lighter on_buffer "
+                    f"({dropped_frames} frame(s)) because the worker thread fell "
+                    "behind. Try a faster output path or a lighter on_buffer "
                     "callback."
                 )
             )
@@ -226,7 +226,7 @@ class _AudioWorker:
                 state.temporary_output_path = None
 
         worker_error = (
-            _combine_errors("Failed to finalize audio worker", worker_errors)
+            _combine_errors("Failed to finalize recording output", worker_errors)
             if worker_errors
             else None
         )
@@ -235,7 +235,7 @@ class _AudioWorker:
         if worker_error is not None:
             raise worker_error
         if self._state is not None:
-            raise RuntimeError("Failed to finalize temporary WAV output")
+            raise RuntimeError("Failed to finalize temporary WAV file")
 
     def drain_and_collect(self) -> list[BaseException]:
         """Stop the worker thread and collect failures, keeping temp output.
@@ -250,7 +250,7 @@ class _AudioWorker:
             return []
         if state.thread is threading.current_thread():
             raise RuntimeError(
-                "Cannot drain the audio worker from an on_buffer callback; "
+                "Cannot drain the worker thread from an on_buffer callback; "
                 "signal the owning thread instead"
             )
 
@@ -270,8 +270,8 @@ class _AudioWorker:
                 RuntimeError(
                     "Dropped "
                     f"{dropped_buffers} audio buffer(s) "
-                    f"({dropped_frames} frame(s)) because the background "
-                    "worker fell behind. Try a faster output path or a "
+                    f"({dropped_frames} frame(s)) because the worker thread "
+                    "fell behind. Try a faster output path or a "
                     "lighter on_buffer callback."
                 )
             )
@@ -287,13 +287,15 @@ class _AudioWorker:
         if state is None:
             return
         if state.thread is not None:
-            raise RuntimeError("Audio worker must be drained before discarding output")
+            raise RuntimeError("Worker must be drained before discarding output")
 
         # If the delete fails, a later call must not publish this output.
         self._mark_capture_invalid(state)
         discard_error = self._discard_temporary_output(state)
         if discard_error is not None:
-            raise _combine_errors("Failed to finalize audio worker", [discard_error])
+            raise _combine_errors(
+                "Failed to finalize recording output", [discard_error]
+            )
         self._state = None
 
     def publish_staged_output(self) -> None:
@@ -308,11 +310,9 @@ class _AudioWorker:
         if state is None:
             return
         if state.thread is not None:
-            raise RuntimeError("Audio worker must be drained before publishing output")
+            raise RuntimeError("Worker must be drained before saving output")
         if state.capture_invalid:
-            raise RuntimeError(
-                "Cannot publish audio worker output after a capture failure"
-            )
+            raise RuntimeError("Cannot save worker output after a capture failure")
         if state.output_published:
             return
 
@@ -332,13 +332,11 @@ class _AudioWorker:
         if state is None:
             return
         if state.thread is not None:
-            raise RuntimeError(
-                "Audio worker must be drained before completing publication"
-            )
+            raise RuntimeError("Worker must be drained before completing the save")
         if state.temporary_output_path is not None:
-            raise RuntimeError("Audio worker still owns staged WAV output")
+            raise RuntimeError("Worker still owns a temporary WAV file")
         if state.final_output_path is not None and not state.output_published:
-            raise RuntimeError("Audio worker output was not published")
+            raise RuntimeError("Worker output was not saved")
         self._state = None
 
     def keep_staged_output(self) -> None:
@@ -351,21 +349,21 @@ class _AudioWorker:
         if state is None:
             return
         if state.thread is not None:
-            raise RuntimeError("Audio worker must be drained before keeping output")
+            raise RuntimeError("Worker must be drained before keeping output")
         self._state = None
 
     def try_reserve_audio_slot(self) -> bool:
         """Reserve one queue slot without recording a per-track drop."""
         state = self._state
         if state is None:
-            raise RuntimeError("Audio worker is not started")
+            raise RuntimeError("Worker is not started")
         return state.pending_slots.acquire(blocking=False)
 
     def cancel_reserved_audio_slot(self) -> None:
         """Return an unused slot reserved by ``try_reserve_audio_slot``."""
         state = self._state
         if state is None:
-            raise RuntimeError("Audio worker is not started")
+            raise RuntimeError("Worker is not started")
         state.pending_slots.release()
 
     def enqueue_reserved_audio_bytes(
@@ -377,7 +375,7 @@ class _AudioWorker:
         """Queue bytes after the producer has reserved one worker slot."""
         state = self._state
         if state is None:
-            raise RuntimeError("Audio worker is not started")
+            raise RuntimeError("Worker is not started")
         item = _AudioWorkItem(
             data=data,
             num_frames=num_frames,
@@ -510,7 +508,7 @@ class _AudioWorker:
             for cleanup_exc in cleanup_failures:
                 _add_secondary_failure(
                     exc,
-                    "Cleanup failure while starting audio worker",
+                    "Cleanup failure while starting worker thread",
                     cleanup_exc,
                 )
             raise
@@ -621,7 +619,7 @@ class _AudioWorker:
             state.failures.append(
                 _translate_exception(
                     RuntimeError,
-                    f"Audio worker failed: {exc}",
+                    f"Worker thread failed: {exc}",
                     exc,
                 )
             )
@@ -638,7 +636,7 @@ class _AudioWorker:
                 state.failures.append(
                     _translate_exception(
                         OSError,
-                        f"Failed to finalize WAV file: {exc}",
+                        f"Failed to finalize temporary WAV file: {exc}",
                         exc,
                     )
                 )
@@ -653,7 +651,7 @@ class _AudioWorker:
                 state.failures.append(
                     _translate_exception(
                         OSError,
-                        f"Failed to close output file: {exc}",
+                        f"Failed to close temporary WAV file: {exc}",
                         exc,
                     )
                 )
