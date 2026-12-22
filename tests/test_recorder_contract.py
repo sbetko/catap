@@ -1039,7 +1039,7 @@ def test_on_buffer_that_raises_fails_the_capture(
     assert str(raised.value) == "Audio buffer callback failed: boom"
     assert raised.value.__cause__ is error
     assert raised.value.__notes__ == [
-        "Failed to finalize audio worker",
+        "Failed to finalize recording output",
         "Failed to stop recording cleanly",
     ]
     # on_buffer is not called again once it has raised.
@@ -1080,7 +1080,7 @@ def test_on_buffer_that_falls_behind_fails_the_capture(
         recorder.stop()
 
     assert str(raised.value) == (
-        "Dropped 1 audio buffer(s) (3 frame(s)) because the background worker "
+        "Dropped 1 audio buffer(s) (3 frame(s)) because the worker thread "
         "fell behind. Try a faster output path or a lighter on_buffer callback."
     )
     assert "Failed to stop recording cleanly" in raised.value.__notes__
@@ -1323,7 +1323,7 @@ def test_stop_that_cannot_save_the_file_keeps_the_audio_and_names_its_file(
         f"The recorded audio was kept in {kept_path}"
     )
     assert raised.value.__notes__ == [
-        "Failed to finalize audio worker",
+        "Failed to finalize recording output",
         "Failed to stop recording cleanly",
     ]
     assert recorder.is_recording is False
@@ -1419,7 +1419,7 @@ def test_buffer_the_ioproc_rejects_fails_the_capture(
         recorder.stop()
 
     assert str(raised.value) == (
-        "Native CoreAudio callback rejected 1 audio buffer(s); last error "
+        "Native Core Audio callback rejected 1 audio buffer(s); last error "
         "UNSUPPORTED_AUDIO_LAYOUT (-3)."
     )
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
@@ -1443,7 +1443,7 @@ def test_buffer_longer_than_16384_frames_fails_the_capture(
 
     assert str(raised.value) == (
         "Dropped 1 native audio buffer(s) (16385 frame(s)) before they reached "
-        "the background worker. 1 buffer(s) exceeded the native ring slot "
+        "the worker thread. 1 buffer(s) exceeded the native ring slot "
         "capacity."
     )
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]

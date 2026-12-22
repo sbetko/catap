@@ -35,7 +35,7 @@ class build_py(_build_py):
             "--output",
             str(output),
         ]
-        self.announce(f"building native CoreAudio dylib: {output}", level=2)
+        self.announce(f"building native Core Audio dylib: {output}", level=2)
         subprocess.run(command, check=True)
 
 

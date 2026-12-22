@@ -60,7 +60,7 @@ def _run_native_drain_loop(
     except BaseException as exc:
         failure = _translate_exception(
             RuntimeError,
-            f"Native recorder drain failed: {exc}",
+            f"Drain thread failed: {exc}",
             exc,
         )
         assert isinstance(failure, RuntimeError)

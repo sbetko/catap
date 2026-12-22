@@ -316,7 +316,7 @@ def test_stop_reports_a_drain_that_failed(
     with pytest.raises(RuntimeError) as raised:
         rig.core.stop()
 
-    assert str(raised.value) == "Native recorder drain failed: native read exited"
+    assert str(raised.value) == "Drain thread failed: native read exited"
     assert raised.value.__cause__ is failure
     assert raised.value.__notes__ == [_STOP_SUMMARY]
     assert rig.core.needs_cleanup is False
@@ -341,7 +341,7 @@ def test_stop_gives_up_on_a_drain_thread_that_does_not_stop(
     with pytest.raises(RuntimeError) as raised:
         rig.core.stop()
 
-    assert str(raised.value) == "Native recorder drain did not stop"
+    assert str(raised.value) == "Drain thread did not stop"
     assert rig.core.is_recording is False
     assert rig.core.capture_failed is True
     assert rig.core.needs_cleanup is True
@@ -465,7 +465,7 @@ def test_stop_keeps_a_capture_session_that_lost_its_aggregate_but_not_its_io_pro
     core_audio.destroy_io_proc_status = 20
     rig.core.start()
 
-    with pytest.raises(OSError, match="Failed to destroy IO proc: status 20"):
+    with pytest.raises(OSError, match="Failed to destroy IOProc: status 20"):
         rig.core.stop()
 
     [session] = rig.engine.sessions
@@ -552,12 +552,12 @@ def test_native_recorder_is_sized_for_its_tracks_and_attached_as_the_io_proc(
 
 
 _ONE_TRACK_REJECTED = (
-    "Native CoreAudio callback rejected 2 audio buffer(s); last error "
+    "Native Core Audio callback rejected 2 audio buffer(s); last error "
     "UNSUPPORTED_AUDIO_LAYOUT (-3)."
 )
 _ONE_TRACK_DROPPED = (
     "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
-    "the background worker."
+    "the worker thread."
 )
 
 
@@ -596,7 +596,7 @@ _ONE_TRACK_DROPPED = (
             _MULTITRACK_POLICY,
             [_MONO, _MONO],
             "callback_failures",
-            "Native CoreAudio callback rejected 2 audio buffer group(s); last "
+            "Native Core Audio callback rejected 2 audio buffer group(s); last "
             "error UNSUPPORTED_AUDIO_LAYOUT (-3).",
             id="two tracks, rejected",
         ),
@@ -605,7 +605,7 @@ _ONE_TRACK_DROPPED = (
             [_MONO, _MONO],
             "dropped_chunks",
             "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
-            "the track workers.",
+            "the worker threads.",
             id="two tracks, dropped",
         ),
     ],

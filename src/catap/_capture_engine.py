@@ -184,7 +184,7 @@ def _destroy_io_proc(device_id: int, io_proc_id: ctypes.c_void_p) -> None:
         return
     if status != 0:
         raise _status_error(
-            f"Failed to destroy IO proc: status {status}",
+            f"Failed to destroy IOProc: status {status}",
             status,
         )
 
@@ -358,7 +358,7 @@ class _TapCaptureEngine:
             ctypes.byref(session.io_proc_id),
         )
         if status != 0:
-            raise OSError(f"Failed to create IO proc: status {status}")
+            raise OSError(f"Failed to create IOProc: status {status}")
         return session
 
     def start(self, session: _TapCaptureSession) -> None:
