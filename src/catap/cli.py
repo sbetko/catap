@@ -159,7 +159,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     list_apps_parser = subparsers.add_parser(
         "list-apps",
-        help="List applications producing audio",
+        help="List apps producing audio",
     )
     list_apps_parser.add_argument(
         "--all",
@@ -181,7 +181,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     watch_parser = subparsers.add_parser(
         "watch",
-        help="Stream process, tap, and device change events until Ctrl+C",
+        help="Stream process, tap, and device change events until Ctrl-C",
     )
     watch_parser.add_argument(
         "--processes",
@@ -214,7 +214,7 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         metavar="APP_NAME",
         help=(
-            "Application names to record; each becomes its own track. "
+            "App names to record; each becomes its own track. "
             "Required unless --pid or --audio-object-id selects targets."
         ),
     )
@@ -250,7 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-d",
         type=_positive_float,
         default=None,
-        help="Recording duration in seconds (default: until Ctrl+C)",
+        help="Recording duration in seconds (default: until Ctrl-C)",
     )
     multitrack_parser.add_argument(
         "--with-mic",
@@ -262,7 +262,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Also record an input device as its own track: the default "
             "input device, or a named device (experimental; requires "
-            "microphone permission)"
+            "Microphone permission)"
         ),
     )
     multitrack_parser.add_argument(
@@ -291,7 +291,7 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         metavar="APP_NAME",
         help=(
-            "Application names to record (partial match, case-insensitive). "
+            "App names to record (partial match, case-insensitive). "
             "Several names are mixed through one tap. Required unless "
             "--system, --pid, --audio-object-id, --tap, --device, or "
             "--bundle-id selects the target."
@@ -325,8 +325,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="BUNDLE_ID",
         help=(
-            "Record applications by bundle ID (repeatable; macOS 26 or "
-            "later). Tapped apps rejoin the capture when they restart "
+            "Record apps by bundle ID (repeatable; macOS 26 or "
+            "later). The tap re-attaches to apps when they restart "
             "unless --no-restore is set."
         ),
     )
@@ -334,21 +334,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-restore",
         dest="no_restore",
         action="store_true",
-        help="Do not re-attach bundle-ID tapped apps when they restart",
+        help="Do not let a bundle-ID tap re-attach to apps when they restart",
     )
     record_parser.add_argument(
         "--output",
         "-o",
         type=_output_path,
         default="output.wav",
-        help="Output file path (default: output.wav)",
+        help="Output path (default: output.wav)",
     )
     record_parser.add_argument(
         "--duration",
         "-d",
         type=_positive_float,
         default=None,
-        help="Recording duration in seconds (default: until Ctrl+C)",
+        help="Recording duration in seconds (default: until Ctrl-C)",
     )
     record_parser.add_argument(
         "--mute",
@@ -431,7 +431,7 @@ def _list_apps(show_all: bool) -> int:
         if show_all:
             print("No audio processes found.", flush=True)
         else:
-            print("No applications currently outputting audio.", flush=True)
+            print("No apps currently outputting audio.", flush=True)
             print("Use --all to see all registered audio processes.", flush=True)
         return 0
 
@@ -611,7 +611,7 @@ def _watch(
             print(f"Error starting watch: {exc}", file=sys.stderr)
             return 1
 
-        _print_line("Watching for Core Audio changes... (Ctrl+C to stop)")
+        _print_line("Watching for Core Audio changes... (Ctrl-C to stop)")
         stop_event.wait()
         _print_line("\nStopping watch...")
         return 0
@@ -1020,7 +1020,7 @@ def _build_bundle_tap(
     for bundle_id in bundle_ids:
         print(f"Recording from bundle ID: {bundle_id}", flush=True)
     if restore:
-        print("Tapped apps rejoin the capture if they restart", flush=True)
+        print("The tap re-attaches to apps if they restart", flush=True)
     _print_mute_notice(mute_behavior)
 
     try:
@@ -1110,11 +1110,11 @@ def _run_capture(
         try:
             if duration is not None:
                 print(
-                    f"Recording for {duration} seconds... (Ctrl+C to stop early)",
+                    f"Recording for {duration} seconds... (Ctrl-C to stop early)",
                     flush=True,
                 )
             else:
-                print("Recording... (Ctrl+C to stop)", flush=True)
+                print("Recording... (Ctrl-C to stop)", flush=True)
 
             _wait_for_stop_or_capture_failure(session, stop_event, duration)
             if stop_event.is_set():

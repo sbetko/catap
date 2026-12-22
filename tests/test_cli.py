@@ -889,7 +889,7 @@ class _InterruptibleSession(_SuccessfulSession):
         del timeout
         self.wait_calls += 1
         if self.wait_calls > 1:
-            raise AssertionError("Ctrl+C did not set the stop event")
+            raise AssertionError("Ctrl-C did not set the stop event")
         if self.on_wait is not None:
             self.on_wait()
         return False
@@ -927,7 +927,7 @@ def test_recording_interrupt_handler_only_sets_stop_event(
     signals = _FakeSignalModule()
     _install_interruptible_recording(monkeypatch, session, signals)
     stdout = _NonReentrantStdout(
-        interrupt_on="Recording... (Ctrl+C to stop)",
+        interrupt_on="Recording... (Ctrl-C to stop)",
         interrupt=signals.interrupt,
     )
     monkeypatch.setattr(sys, "stdout", stdout)
@@ -960,7 +960,7 @@ def test_recording_prints_stopping_message_once_after_interrupt(
 
     assert exit_code == 0
     assert captured.out.count("Stopping recording...") == 1
-    recording = captured.out.index("Recording... (Ctrl+C to stop)\n")
+    recording = captured.out.index("Recording... (Ctrl-C to stop)\n")
     stopping = captured.out.index("\nStopping recording...\n")
     recorded = captured.out.index("Recorded 0.01 seconds\n")
     assert recording < stopping < recorded
