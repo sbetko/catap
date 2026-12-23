@@ -35,21 +35,19 @@ jobs:
             echo "markdown_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-  quality:
-    name: Quality (${{ matrix.os }}, py${{ matrix.python-version }})
+  test:
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.markdown_only != 'true'
     strategy:
       fail-fast: false
-      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
-      # a time so the rest queue in the workflow instead, and let
-      # rerun-unstarted.yml retry any that still get canceled.
-      max-parallel: 2
+      # GitHub cancels macOS jobs that wait ~15 minutes for a runner, so each
+      # macOS version gets one job that tests every interpreter.
+      # rerun-unstarted.yml reruns any job that still gets canceled.
       matrix:
         os: [macos-15, macos-26]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - name: Checkout
@@ -58,19 +56,15 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: |
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.4.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: uv sync --group dev
-
-      - name: Check interpreter
-        run: |
-          uv run --group dev python -c "import sys; v = '%d.%d' % sys.version_info[:2]; print(sys.version); assert v == '${{ matrix.python-version }}', v"
 
       - name: Lint
         run: uv run --group dev ruff check .
@@ -78,97 +72,64 @@ jobs:
       - name: Format
         run: uv run --group dev ruff format --check .
 
-      - name: Type check
-        run: uv run --group dev ty check --error-on-warning src tests
-
-      - name: Test
-        run: uv run --group dev pytest --cov=catap --cov-fail-under=80
-
-  free-threaded:
-    name: Free-threaded (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    needs: changes
-    if: needs.changes.outputs.markdown_only != 'true'
-    strategy:
-      fail-fast: false
-      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
-      # a time so the rest queue in the workflow instead, and let
-      # rerun-unstarted.yml retry any that still get canceled.
-      max-parallel: 2
-      matrix:
-        os: [macos-15, macos-26]
-        python-version: ["3.13t", "3.14t", "3.15t"]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
-
-      - name: Install free-threaded Python
-        run: uv python install ${{ matrix.python-version }}
-
-      - name: Verify GIL remains disabled after imports
+      # --reinstall-package makes each interpreter run setup.py. Otherwise uv
+      # reuses the first catap wheel it built.
+      - name: Type check and test
+        if: ${{ !cancelled() }}
+        env:
+          # Use the interpreters from setup-python.
+          UV_PYTHON_PREFERENCE: only-system
         run: |
-          uv run --python ${{ matrix.python-version }} --group dev python - <<'PY'
-          import sys
-          import sysconfig
+          failed=""
+          for version in 3.11 3.12 3.13 3.14 3.15; do
+            echo "::group::Python $version"
+            export UV_PYTHON="$version"
+            uv run --reinstall-package catap --group dev python -c "import sys; v = '%d.%d' % sys.version_info[:2]; print(sys.version); assert v == '$version', v" &&
+              uv run --group dev ty check --error-on-warning src tests &&
+              uv run --group dev pytest --cov=catap --cov-fail-under=80 ||
+              failed="$failed $version"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed on Python$failed"
+            exit 1
+          fi
 
-          assert sysconfig.get_config_var("Py_GIL_DISABLED") == 1
-          assert sys._is_gil_enabled() is False
-
-          import catap
-          import catap.recorder
-
-          assert sys._is_gil_enabled() is False
-          PY
-
-      - name: Test
-        run: uv run --python ${{ matrix.python-version }} --group dev pytest
-
-  intel-slice:
-    name: Intel slice (Rosetta, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    needs: changes
-    if: needs.changes.outputs.markdown_only != 'true'
-    strategy:
-      fail-fast: false
-      # GitHub cancels macOS jobs that wait ~15 minutes for a runner. Run 2 at
-      # a time so the rest queue in the workflow instead, and let
-      # rerun-unstarted.yml retry any that still get canceled.
-      max-parallel: 2
-      matrix:
-        os: [macos-15, macos-26]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Rosetta 2
-        run: sudo softwareupdate --install-rosetta --agree-to-license
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
-
-      - name: Install x86_64 Python
-        run: uv python install cpython-3.12-macos-x86_64-none
-
-      - name: Verify x86_64 interpreter
+      - name: Test free-threaded Python
+        if: ${{ !cancelled() }}
         run: |
-          uv run --python cpython-3.12-macos-x86_64-none --group dev python -c \
-            "import platform; assert platform.machine() == 'x86_64', platform.machine()"
+          uv python install 3.13t 3.14t 3.15t
+          failed=""
+          for version in 3.13t 3.14t 3.15t; do
+            echo "::group::Python $version"
+            export UV_PYTHON="$version"
+            # Importing catap must not turn the GIL back on.
+            uv run --reinstall-package catap --group dev python -c "import sys, catap, catap.recorder; print(sys.version); assert not sys._is_gil_enabled()" &&
+              uv run --group dev pytest ||
+              failed="$failed $version"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed on Python$failed"
+            exit 1
+          fi
 
-      - name: Test under Rosetta
-        run: uv run --python cpython-3.12-macos-x86_64-none --group dev pytest
+      - name: Test x86_64 Python under Rosetta
+        if: ${{ !cancelled() }}
+        env:
+          UV_PYTHON: cpython-3.12-macos-x86_64-none
+        run: |
+          sudo softwareupdate --install-rosetta --agree-to-license
+          uv python install "$UV_PYTHON"
+          uv run --reinstall-package catap --group dev python -c "import platform; assert platform.machine() == 'x86_64', platform.machine()"
+          uv run --group dev pytest
 
   package:
     name: Build Package
     runs-on: macos-26
     timeout-minutes: 15
-    needs: [quality, free-threaded, intel-slice]
+    needs: changes
+    if: needs.changes.outputs.markdown_only != 'true'
 
     steps:
       - name: Checkout
@@ -223,7 +184,7 @@ jobs:
     name: CI result
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, quality, free-threaded, intel-slice, package]
+    needs: [changes, test, package]
     # The only check branch protection requires. GitHub treats a skipped
     # required check as passed, so always run this job.
     if: always()
