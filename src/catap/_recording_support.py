@@ -184,7 +184,7 @@ def _stop_live_recorders_at_exit() -> None:
         noun = "recording was" if unfinished == 1 else "recordings were"
         print(
             f"catap: {unfinished} {noun} still stopping at exit and may not "
-            "have been saved",
+            "have been saved. Look for a .partial file beside the output path.",
             file=sys.stderr,
         )
 

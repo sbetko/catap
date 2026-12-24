@@ -24,7 +24,7 @@
   `maximum`) for every tap in a capture aggregate, leaving Core Audio's
   default unchanged when omitted.
 - Detect mid-capture tap format changes and tap destruction through
-  listeners, re-verified at stop; failures discard the output.
+  listeners, re-verified at stop. Either one fails the recording.
 - Drop and report audio when the native ring or a worker thread falls behind;
   in multitrack, whole callback groups drop together so tracks never tear.
 - `capture_failed` and `wait_for_capture_failure()` expose a sticky failure
@@ -39,8 +39,8 @@ description (such as a global non-mixdown tap) by returning tap ID 0, which
 
 - Automatic recovery after sleep/wake, a vanished aggregate or IOProc, or
   device switches that change the stream format. Switching the default output
-  device without changing the stream format kept working in local testing;
-  detectable faults fail capture and discard output rather than reconnecting.
+  device without changing the stream format kept working in local testing.
+  Detectable faults fail the recording rather than reconnecting.
 - Non-interleaved, compressed, padded, or unusual stream formats.
 - Live mutation of a running aggregate's tap list
   (`kAudioAggregateDevicePropertyTapList`); sessions recreate instead.

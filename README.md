@@ -251,20 +251,30 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
   reserves header space for the RF64 `ds64` chunk, audio data starts at byte
   80 rather than 44, so use a WAV parser instead of skipping a fixed 44-byte
   header.
-- **Saving:** Audio is written to a hidden temporary file beside the output
-  path and moved into place when the recording stops cleanly. A failed capture
-  deletes the temporary file and leaves any existing output file untouched.
-- **Save failures:** If the capture succeeded but the temporary file can't be
-  moved to the output path, `stop()` raises `OSError` and leaves the temporary
-  file on disk. The error gives its path. It's a complete WAV file that you
-  can rename yourself. Multitrack recordings keep every track's temporary file
-  and restore any files already replaced.
+- **Saving:** Audio is written to a partial file beside the output path, with a
+  name like `meeting.wav.3f9a2c1b.partial`. When the recording stops cleanly,
+  the file is moved to the output path, replacing any existing file there.
+- **Failed recordings:** If capture fails (dropped buffers, a vanished tap, a
+  format change, a full disk, or an exception in `on_buffer`) or the file
+  can't be saved, `stop()` raises an error naming the partial file, keeps any
+  recorded audio there, and leaves any existing output file untouched. Rename
+  the file so it ends in `.wav` to play it. Dropped audio is missing from the
+  file, and audio after a format change can sound wrong. `record_for()` and
+  the CLI stop as soon as a failure is detected.
+- **Deleting partial files:** On a failed capture, `catap` deletes a partial
+  file only if it holds no audio. It also deletes partial files when `start()`
+  fails or is interrupted by Ctrl-C. Delete kept partial files yourself when
+  you no longer need them.
 - **Paths:** A relative output path is resolved when recording starts, so a
   later `os.chdir()` does not change where the recording is saved.
 - **Forgotten `stop()`:** If the program exits while a recording is still
   running, `catap` stops it and saves the file during interpreter shutdown.
-  Treat this as a safety net (it can't run if the process is killed); prefer
-  `record_for()`, a `with` block, or `try`/`finally`.
+  Treat this as a safety net. Prefer `record_for()`, a `with` block, or
+  `try`/`finally`.
+- **Killed process:** If the process is killed, the partial file stays on disk
+  with the audio written so far. Its header doesn't have the final length, but
+  FFmpeg reads it to the end. Core Audio and `soundfile` do too, up to 4 GiB
+  (about 6 hours of 48 kHz 16-bit stereo).
 
 ### Multitrack capture
 
@@ -282,8 +292,9 @@ print(session.track_labels, session.track_captured_only_silence)
 
 A missing `output_dir` is created automatically. Explicit `output_paths=`
 entries must point to distinct files in existing directories. If any track
-fails (dropped buffers, a vanished tap, a format change, etc.), all tracks are
-discarded rather than saving a partial, desynchronized recording.
+fails (dropped buffers, a vanished tap, a format change, etc.), no track is
+saved. Each track's recorded audio is kept in its partial file, and the error
+lists those paths.
 
 ### Live tap retargeting
 
@@ -302,8 +313,7 @@ taps).
 At a lower level, `get_tap_description(tap_id)` and
 `set_tap_description(tap_id, description)` expose the same Core Audio property
 directly. Changing fields that alter the stream format (such as `mono`, mixdown
-mode, or target device) mid-recording will fail the capture rather than writing
-mixed-format audio.
+mode, or target device) mid-recording fails the capture.
 
 ### Watching Core Audio changes
 
@@ -364,12 +374,12 @@ nothing otherwise, so it's safe to call more than once. You can also call
 `start()` and `stop()` directly.
 
 If `recorder.needs_cleanup` is still `True` afterwards, the recorder still
-holds resources it couldn't safely release (such as Core Audio objects or a
-temporary file). Call `close()` again to retry cleanup, and only destroy the
-tap once `needs_cleanup` is `False` (a muted tap keeps its process muted until
-the tap is destroyed). Check `needs_cleanup` even when the `with` block
-raised: an exception from the block takes precedence over an `Exception` from
-`close()`, which is attached as a note.
+holds resources it couldn't safely release (such as Core Audio objects). Call
+`close()` again to retry cleanup, and only destroy the tap once `needs_cleanup`
+is `False` (a muted tap keeps its process muted until the tap is destroyed).
+Check `needs_cleanup` even when the `with` block raised: an exception from the
+block takes precedence over an `Exception` from `close()`, which is attached as
+a note.
 `RecordingSession` handles this for you and exposes the same `needs_cleanup`
 flag: if `session.close()` fails, call it again to retry.
 

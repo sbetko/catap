@@ -607,8 +607,8 @@ class RecordingSession:
         """Wait for a passive failure signal from the active recorder.
 
         The wait never stops the session. The owning thread must still call
-        :meth:`stop` or :meth:`close` to report the detailed failure, discard
-        unsafe output, and release Core Audio objects.
+        :meth:`stop` or :meth:`close` to release Core Audio objects and report
+        the failure, including where any recorded audio was kept.
         """
         recorder = self._recorder
         if recorder is None:
@@ -708,9 +708,12 @@ class RecordingSession:
         """
         Stop recording and destroy the tap.
 
+        If the capture or save failed, any recorded audio is kept in a partial
+        file beside the output path and the error gives its path.
+
         Raises:
-            RuntimeError: If not recording
-            OSError: If stopping or cleanup fails
+            RuntimeError: If not recording, or the capture failed
+            OSError: If the capture, saving, or cleanup failed
         """
         self._shield.run(self._stop)
 
@@ -960,9 +963,9 @@ class MultitrackRecordingSession:
     tracks. Track order is the aggregate's stream order: input-device
     tracks first, then taps.
 
-    Any track's failure — a dropped buffer group, a vanished tap, a format
-    change — discards every track's output rather than saving a
-    desynchronized session.
+    If any track fails (a dropped buffer group, a vanished tap, or a format
+    change), no track is saved. Each track's recorded audio is kept in a
+    partial file, and ``stop()`` raises an error listing those paths.
     """
 
     def __init__(
@@ -1281,9 +1284,12 @@ class MultitrackRecordingSession:
     def stop(self) -> None:
         """Stop recording and destroy every tap.
 
+        If the capture or save failed, each track's recorded audio is kept in
+        a partial file beside its output path and the error lists those paths.
+
         Raises:
-            RuntimeError: If not recording
-            OSError: If stopping or cleanup fails
+            RuntimeError: If not recording, or the capture failed
+            OSError: If the capture, saving, or cleanup failed
         """
         self._shield.run(self._stop)
 
@@ -1573,7 +1579,7 @@ def record_tap(
 
     The tap was created elsewhere, so the session will not destroy it when
     recording stops. If the tap's owner destroys it mid-capture, ``stop()``
-    fails and discards the output instead of saving a truncated file.
+    raises an error and keeps any recorded audio in a partial file.
     """
     return RecordingSession.from_tap(
         tap,

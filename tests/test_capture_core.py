@@ -19,8 +19,7 @@ from typing import Any, NoReturn, cast
 import pytest
 
 import catap._capture_core as core_module
-import catap._recording_worker as worker_module
-from _fakes import CoreAudioTeardown, FakeCaptureEngine
+from _fakes import CoreAudioTeardown, FakeCaptureEngine, enqueue_audio
 from catap._capture_core import _CaptureCore, _CapturePolicy
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
@@ -251,17 +250,6 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
             native.reads_allowed.set()
         with contextlib.suppress(BaseException):
             rig.core.close()
-
-
-class _ThreadingWithoutNewThreads:
-    """Fake ``threading`` module whose threads fail to start."""
-
-    class Thread(threading.Thread):
-        def start(self) -> None:
-            raise RuntimeError("can't start new thread")
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(threading, name)
 
 
 class _ImpatientJoin:
@@ -723,7 +711,7 @@ def test_stop_that_raises_unexpectedly_can_be_retried(
 
 
 @_BOTH_RECORDERS
-def test_stop_finishes_a_start_that_left_a_temporary_file(
+def test_failed_start_reports_a_file_it_cannot_delete(
     build: _Build,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -731,25 +719,206 @@ def test_stop_finishes_a_start_that_left_a_temporary_file(
     formats: list[_TapStreamFormat],
 ) -> None:
     rig = build(formats, policy=policy)
+    monkeypatch.setattr(rig.engine, "start", _raise(OSError("device start failed")))
 
     with monkeypatch.context() as patch:
-        patch.setattr(worker_module, "threading", _ThreadingWithoutNewThreads())
-        patch.setattr(
-            rig.core._workers[0],
-            "_unlink_path",
-            _raise(PermissionError("unlink denied")),
-        )
-        with pytest.raises(RuntimeError, match="can't start new thread"):
+        patch.setattr(Path, "unlink", _raise(PermissionError("unlink denied")))
+        with pytest.raises(OSError, match="device start failed") as raised:
             rig.core.start()
 
+    [note] = raised.value.__notes__
+    assert "Failed to delete unused partial file: unlink denied" in note
+    # Failing to delete an empty partial file does not leave cleanup pending.
+    assert rig.core.needs_cleanup is False
+    assert rig.core._lifecycle_state == "idle"
+    assert len(_names(tmp_path)) == len(formats)
+
+
+@_BOTH_RECORDERS
+@pytest.mark.parametrize("tap_vanished", [False, True])
+@pytest.mark.parametrize(
+    "interrupted",
+    [
+        "_stop_drain",
+        "_close_capture_session",
+        "_read_dropped_stats",
+        "finish",
+        "_frame_total_errors",
+    ],
+)
+def test_stop_that_was_cut_short_is_finished_by_the_next_stop(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    interrupted: str,
+    tap_vanished: bool,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    saved = [f"track-{index}.wav" for index in range(len(formats))]
+    rig = build(formats, policy=policy)
+    rig.core.start()
+    for worker in rig.core._workers:
+        assert enqueue_audio(worker, b"\x01\x00", 1)
+    if tap_vanished:
+        rig.engine.missing_taps.add(11)
+
+    # Ctrl-C can only land inside stop() when no helper thread could start.
+    owner = next(
+        candidate
+        for candidate in (rig.core, rig.core._workers[-1])
+        if hasattr(candidate, interrupted)
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, interrupted, _raise(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            rig.core.stop()
     assert rig.core.needs_cleanup is True
-    assert rig.core._lifecycle_state == "cleanup_failed"
-    assert len(_names(tmp_path)) == 1
+
+    if tap_vanished:
+        with pytest.raises(
+            OSError, match=r"^Tap 11 disappeared during capture: "
+        ) as raised:
+            rig.core.stop()
+        kept = list(tmp_path.iterdir())
+        assert len(kept) == len(formats)
+        assert all(path.suffix == ".partial" for path in kept)
+        assert all(str(path) in str(raised.value) for path in kept)
+        for path in kept:
+            path.unlink()
+    else:
+        rig.core.stop()
+        assert _names(tmp_path) == saved
+    assert rig.core.needs_cleanup is False
+
+    # The next recording is saved as usual.
+    rig.engine.missing_taps.clear()
+    rig.core.start()
+    rig.core.stop()
+
+    assert _names(tmp_path) == saved
+
+
+def test_error_of_a_stop_that_was_cut_short_is_raised_by_the_next_stop(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build([_MONO], policy=_RECORDER_POLICY, on_track_buffer=lambda *_: None)
+    rig.core.output_paths = [None]
+    rig.core.start()
+    rig.engine.missing_taps.add(11)
+
+    # Every resource is released and there is no file, so only _capture_errors
+    # keeps needs_cleanup True.
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.core, "_frame_total_errors", _raise(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            rig.core.stop()
+    assert rig.core.needs_cleanup is True
+
+    with pytest.raises(OSError, match=r"^Tap 11 disappeared during capture"):
+        rig.core.stop()
+    assert rig.core.needs_cleanup is False
+
+
+@_BOTH_RECORDERS
+def test_failed_start_whose_cleanup_was_cut_short_leaves_no_files(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.engine, "start", _raise(OSError("start failed")))
+        patch.setattr(rig.core._workers[-1], "finish", _raise(KeyboardInterrupt()))
+        with pytest.raises(OSError, match="start failed"):
+            rig.core.start()
+    assert rig.core.needs_cleanup is True
 
     rig.core.stop()
 
     assert rig.core.needs_cleanup is False
     assert _names(tmp_path) == []
+
+
+def test_stop_checks_the_taps_that_were_recorded(build: _Build, tmp_path: Path) -> None:
+    rig = build()
+    rig.core.start()
+    # Callers may already set the taps of the next recording.
+    rig.core.tap_ids = [99]
+    rig.engine.tap_reads.clear()
+
+    rig.core.stop()
+
+    assert rig.engine.tap_reads == [11, 12]
+    assert rig.core.needs_cleanup is False
+    assert _names(tmp_path) == ["track-0.wav", "track-1.wav"]
+
+
+def test_vanished_tap_is_not_also_reported_as_an_aggregate_change(
+    build: _Build,
+) -> None:
+    rig = build()
+    rig.core.start()
+    rig.engine.missing_taps.add(11)
+    rig.engine.formats.pop()
+
+    with pytest.raises(OSError, match=r"^Tap 11 disappeared during capture") as raised:
+        rig.core.stop()
+
+    assert raised.value.__notes__ == [_STOP_SUMMARY]
+
+
+def test_stop_reports_an_empty_file_that_it_cannot_delete(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build([_MONO], policy=_RECORDER_POLICY)
+    rig.core.start()
+    rig.engine.missing_taps.add(11)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _raise(PermissionError("unlink denied")))
+        with pytest.raises(OSError, match=r"^Tap 11 disappeared") as raised:
+            rig.core.stop()
+
+    assert "Failed to delete unused partial file: unlink denied" in "".join(
+        raised.value.__notes__
+    )
+    assert "kept in" not in str(raised.value)
+    assert rig.core.needs_cleanup is False
+
+
+@_BOTH_RECORDERS
+def test_undone_start_leaves_no_files_even_if_its_cleanup_is_retried(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+) -> None:
+    rig = build(formats, policy=policy)
+    rig.core.start()
+    for worker in rig.core._workers:
+        assert enqueue_audio(worker, b"\x01\x00", 1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.core, "_stop_drain", _raise(RuntimeError("unexpected")))
+        with pytest.raises(RuntimeError, match="unexpected"):
+            rig.core.undo_start()
+    assert rig.core.needs_cleanup is True
+
+    rig.core.stop()
+
+    assert rig.core.needs_cleanup is False
+    assert rig.core.capture_failed is False
+    assert _names(tmp_path) == []
+
+    # The next recording is saved as usual.
+    rig.core.start()
+    rig.core.stop()
+
+    assert _names(tmp_path) == [f"track-{index}.wav" for index in range(len(formats))]
 
 
 def test_each_track_is_silent_until_it_delivers_a_nonzero_sample(
@@ -790,7 +959,7 @@ def test_format_event_rechecks_only_the_tap_it_names(
     with pytest.raises(
         RuntimeError,
         match=r"^Tap 12 stream format changed during capture \(started as .*"
-        r"sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\); discarding output\n",
+        r"sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\)\n",
     ):
         rig.core.stop()
     assert watch.closed
@@ -819,6 +988,6 @@ def test_tap_list_event_finds_the_tap_that_disappeared(
     assert rig.core.is_recording is True
     with pytest.raises(RuntimeError) as raised:
         rig.core.stop()
-    assert str(raised.value) == "Tap 12 disappeared during capture; discarding output"
+    assert str(raised.value) == "Tap 12 disappeared during capture"
     assert rig.core.needs_cleanup is False
     assert _names(tmp_path) == []

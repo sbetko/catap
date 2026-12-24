@@ -52,7 +52,7 @@ from catap._recording_support import (
     _run_native_drain_loop,
     _translate_exception,
 )
-from catap._recording_worker import _AudioWorker, _WorkerConfig
+from catap._recording_worker import _AudioWorker, _PartialFile, _WorkerConfig
 from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings.tap import AudioTapNotFoundError
@@ -66,11 +66,10 @@ class _OutputPublishEntry:
 
     track_index: int
     final_path: Path
-    staged_path: Path
-    original_existed: bool | None = None
+    partial_path: Path
+    original_existed: bool = False
     original_signature: tuple[int, int, int, int] | None = None
     backup_path: Path | None = None
-    backup_ready: bool = False
     published_removed: bool = False
     restored: bool = False
 
@@ -80,11 +79,11 @@ class _OutputPublishTransaction:
     """In-memory transaction retained until commit or rollback completes."""
 
     entries: list[_OutputPublishEntry]
-    phase: str = "preparing"
     attempted_tracks: set[int] = field(default_factory=set)
     published_tracks: set[int] = field(default_factory=set)
-    # Error that halted publication. Every stop() that runs rollback
-    # re-raises it wrapped with each track's current file path.
+    # Error that stopped saving, or None if every track was saved. Every
+    # stop() that rolls back re-raises it wrapped with each track's current
+    # path.
     failure: BaseException | None = None
 
 
@@ -153,11 +152,11 @@ class _CapturePolicy:
 
     # The error stop() raises when a buffer callback calls it.
     stop_in_callback_error: str
-    # True publishes every track or none, and puts back the files it replaced
-    # if a track fails. False leaves each worker to publish its own file.
+    # True saves every track or none, restoring replaced output files if a
+    # track fails. False moves the single track's partial file directly.
     transactional_publish: bool
-    # True re-reads the aggregate's input streams and discards the recording
-    # if they changed during the capture.
+    # True re-reads the aggregate's input streams and fails the recording if
+    # they changed during the capture.
     verify_aggregate_layout: bool
 
 
@@ -202,8 +201,16 @@ class _CaptureCore:
         self._lifecycle_state = "idle"
         self._shield = _LifecycleShield()
         self._is_recording = False
+        # True once start() succeeds, until undo_start() or the next start().
+        # When False, stop() deletes any partial files instead of saving or
+        # keeping them.
         self._reached_recording = False
-        self._must_discard = False
+        # State carried across an interrupted stop() until every file is saved,
+        # kept, or deleted, so a retry cannot save a failed recording or only
+        # some of its tracks.
+        self._tap_check_due = False
+        self._capture_errors: list[BaseException] = []
+        self._files: dict[int, _PartialFile] = {}
         self._publish_transaction: _OutputPublishTransaction | None = None
 
         self._stats_lock = threading.Lock()
@@ -212,7 +219,7 @@ class _CaptureCore:
         self._dropped_frames = [0] * track_count
         self._track_has_audio = [False] * track_count
 
-        self._start_tap_formats: list[_TapStreamFormat] | None = None
+        self._start_tap_formats: dict[int, _TapStreamFormat] = {}
         self._stream_formats: list[_TapStreamFormat] = []
         self._public_formats: list[AudioStreamFormat] = []
         self._mid_capture_drift_lock = threading.Lock()
@@ -230,7 +237,7 @@ class _CaptureCore:
             _AudioWorker(
                 record_accepted_frames=self._make_accepted_recorder(index),
                 record_dropped_frames=self._make_dropped_recorder(index),
-                consume_dropped_stats=self._make_dropped_consumer(index),
+                read_dropped_stats=self._make_dropped_reader(index),
                 capture_failure_event=self._capture_failure_event,
             )
             for index in range(track_count)
@@ -253,31 +260,19 @@ class _CaptureCore:
             with self._stats_lock:
                 self._dropped_buffers[track_index] += 1
                 self._dropped_frames[track_index] += num_frames
-                self._must_discard = True
             self._capture_failure_event.set()
 
         return record
 
-    def _make_dropped_consumer(self, track_index: int) -> Callable[[], tuple[int, int]]:
-        def consume() -> tuple[int, int]:
+    def _make_dropped_reader(self, track_index: int) -> Callable[[], tuple[int, int]]:
+        def read() -> tuple[int, int]:
             with self._stats_lock:
-                dropped_buffers = self._dropped_buffers[track_index]
-                dropped_frames = self._dropped_frames[track_index]
-                self._dropped_buffers[track_index] = 0
-                self._dropped_frames[track_index] = 0
-            return dropped_buffers, dropped_frames
+                return (
+                    self._dropped_buffers[track_index],
+                    self._dropped_frames[track_index],
+                )
 
-        return consume
-
-    def _mark_capture_invalid(self) -> None:
-        """Latch the all-tracks discard decision through cleanup retries."""
-        with self._stats_lock:
-            self._must_discard = True
-        self._capture_failure_event.set()
-
-    def _capture_is_invalid(self) -> bool:
-        with self._stats_lock:
-            return self._must_discard
+        return read
 
     def _make_worker_config(
         self,
@@ -305,11 +300,9 @@ class _CaptureCore:
                 except BaseException:
                     # Stop every track from starting further user callbacks
                     # after one shared callback fails. Calls already in flight
-                    # on another track may finish, so the capture is also
-                    # latched for all-track discard.
+                    # on another track may finish.
                     with self._callback_state_lock:
                         self._callbacks_enabled = False
-                    self._mark_capture_invalid()
                     raise
 
         return _WorkerConfig(
@@ -367,21 +360,12 @@ class _CaptureCore:
 
     def _on_drift_event(self, event: AudioPropertyEvent) -> None:
         baselines = self._start_tap_formats
-        if baselines is None:
-            return
-        tap_baselines = list(zip(self.tap_ids, baselines, strict=True))
-        if (
-            event.selector == kAudioTapPropertyFormat
-            and event.object_id in self.tap_ids
-        ):
+        tap_id = event.object_id
+        if event.selector == kAudioTapPropertyFormat and tap_id in baselines:
             # A format event names the affected tap; only tap-list events
             # need the full sweep to find which tap vanished.
-            tap_baselines = [
-                (tap_id, expected)
-                for tap_id, expected in tap_baselines
-                if tap_id == event.object_id
-            ]
-        for tap_id, expected in tap_baselines:
+            baselines = {tap_id: baselines[tap_id]}
+        for tap_id, expected in baselines.items():
             try:
                 current = self._capture_engine.describe_tap_stream(tap_id)
             except AudioTapNotFoundError:
@@ -418,25 +402,18 @@ class _CaptureCore:
 
     def _detect_tap_drift(self) -> list[BaseException]:
         """Return drift failures gathered mid-capture and at stop time."""
-        baselines = self._start_tap_formats
-        if baselines is None:
-            return []
-
         with self._mid_capture_drift_lock:
             messages = list(self._mid_capture_drift)
-        errors: list[BaseException] = [
-            RuntimeError(f"{message}; discarding output") for message in messages
-        ]
+        errors: list[BaseException] = [RuntimeError(message) for message in messages]
 
-        for tap_id, expected in zip(self.tap_ids, baselines, strict=True):
+        for tap_id, expected in self._start_tap_formats.items():
             try:
                 current = self._capture_engine.describe_tap_stream(tap_id)
             except AudioTapNotFoundError as exc:
                 errors.append(
                     _translate_exception(
                         OSError,
-                        f"Tap {tap_id} disappeared during capture; "
-                        f"discarding output: {exc}",
+                        f"Tap {tap_id} disappeared during capture: {exc}",
                         exc,
                     )
                 )
@@ -445,8 +422,7 @@ class _CaptureCore:
                 errors.append(
                     _translate_exception(
                         OSError,
-                        f"Could not verify tap {tap_id} stream format at "
-                        f"stop; discarding output: {exc}",
+                        f"Could not verify tap {tap_id} stream format at stop: {exc}",
                         exc,
                     )
                 )
@@ -455,8 +431,7 @@ class _CaptureCore:
                 errors.append(
                     RuntimeError(
                         f"Tap {tap_id} stream format changed during capture "
-                        f"(started as {expected}, now {current}); "
-                        "discarding output"
+                        f"(started as {expected}, now {current})"
                     )
                 )
         return errors
@@ -552,7 +527,6 @@ class _CaptureCore:
                 frame_count = group[0].frame_count
                 for dropped_worker in self._workers:
                     dropped_worker.record_dropped_audio_buffer(frame_count)
-                self._mark_capture_invalid()
                 return
 
         attempted_count = 0
@@ -572,7 +546,6 @@ class _CaptureCore:
             # has been stopped, so it has no slot to return.
             for reserved_worker in self._workers[attempted_count:]:
                 reserved_worker.cancel_reserved_audio_slot()
-            self._mark_capture_invalid()
             raise
 
         for track_index, chunk in enumerate(group):
@@ -589,7 +562,7 @@ class _CaptureCore:
     ) -> None:
         def record_failure(failure: RuntimeError) -> None:
             self._drain_failures.append(failure)
-            self._mark_capture_invalid()
+            self._capture_failure_event.set()
 
         _run_native_drain_loop(
             stop_event,
@@ -618,7 +591,7 @@ class _CaptureCore:
     ) -> None:
         """Wake the owner when native group or ring counters turn nonzero."""
         if self._native_stat_errors(native_recorder.stats()):
-            self._mark_capture_invalid()
+            self._capture_failure_event.set()
 
     def _start_drain(self, native_recorder: NativeCoreAudioRecorder) -> None:
         self._drain_stop_event = threading.Event()
@@ -705,8 +678,7 @@ class _CaptureCore:
 
     def undo_start(self) -> None:
         """Stop a capture after an interrupted start(), discarding output."""
-        with self._stats_lock:
-            self._must_discard = True
+        self._reached_recording = False
         self._stop()
 
     def _start(self) -> None:
@@ -732,6 +704,7 @@ class _CaptureCore:
             # Keep the previous capture's failure query sticky until a new
             # start has successfully claimed the idle lifecycle.
             self._capture_failure_event.clear()
+            self._reached_recording = False
             # Clear previous formats alongside the counters so a failed
             # start() can't leave stale stream formats behind.
             self._stream_formats = []
@@ -742,15 +715,14 @@ class _CaptureCore:
                 self._dropped_buffers = [0] * track_count
                 self._dropped_frames = [0] * track_count
                 self._track_has_audio = [False] * track_count
-                self._must_discard = False
             with self._callback_state_lock:
                 self._callbacks_enabled = True
 
             output_paths = _anchor_output_paths(self.output_paths)
-            self._start_tap_formats = [
-                self._capture_engine.describe_tap_stream(tap_id)
+            self._start_tap_formats = {
+                tap_id: self._capture_engine.describe_tap_stream(tap_id)
                 for tap_id in self.tap_ids
-            ]
+            }
 
             input_device_uids = (
                 (self.input_device_uid,) if self.input_device_uid else ()
@@ -777,9 +749,9 @@ class _CaptureCore:
             )
             self._capture_session = capture_session
 
-            # Registered before the first worker starts, so a failure starting
-            # worker N still stops (and discards) workers 0..N-1; stopping a
-            # never-started worker is a no-op.
+            # Register before the first worker starts so a failure starting
+            # worker N still finishes workers 0..N-1 and deletes their partial
+            # files. Finishing a never-started worker is a no-op.
             cleanup.append(self._cleanup_workers_step)
             for index, worker in enumerate(self._workers):
                 worker.start(self._make_worker_config(index, output_paths[index]))
@@ -838,15 +810,22 @@ class _CaptureCore:
 
     def _cleanup_workers_step(self) -> None:
         errors: list[BaseException] = []
-        for worker in self._workers:
-            try:
-                worker.stop(publish=False)
-            except BaseException as exc:
-                errors.append(exc)
+        self._finish_workers(errors)
+        for file in self._files.values():
+            errors.extend(self._delete_file(file))
+        self._files = {}
         if errors:
             raise _combine_errors(
                 "Failed to stop worker threads during cleanup", errors
             )
+
+    def _finish_workers(self, errors: list[BaseException]) -> None:
+        """Stop every worker, collecting failures in errors and files in _files."""
+        for track_index, worker in enumerate(self._workers):
+            worker_errors, file = worker.finish()
+            if file is not None:
+                self._files[track_index] = file
+            errors.extend(worker_errors)
 
     def _cleanup_drain_step(self) -> None:
         errors = self._stop_drain(drain_remaining=False)
@@ -905,22 +884,13 @@ class _CaptureCore:
     ) -> None:
         """Snapshot every existing output file before replacing any of them."""
         for entry in transaction.entries:
-            if entry.original_existed is None:
-                if self._path_exists_including_symlink(entry.final_path):
-                    path_stat = entry.final_path.lstat()
-                    if not stat.S_ISREG(path_stat.st_mode):
-                        raise OSError(
-                            f"Output path is not a regular file: {entry.final_path}"
-                        )
-                    entry.original_existed = True
-                    entry.original_signature = self._path_signature(entry.final_path)
-                else:
-                    entry.original_existed = False
-
-            if not entry.original_existed or entry.backup_ready:
+            if not self._path_exists_including_symlink(entry.final_path):
                 continue
-            if entry.backup_path is not None:
-                entry.backup_path.unlink(missing_ok=True)
+            path_stat = entry.final_path.lstat()
+            if not stat.S_ISREG(path_stat.st_mode):
+                raise OSError(f"Output path is not a regular file: {entry.final_path}")
+            entry.original_existed = True
+            entry.original_signature = self._path_signature(entry.final_path)
             file_descriptor, backup_name = tempfile.mkstemp(
                 dir=entry.final_path.parent,
                 prefix=f".{entry.final_path.name}.",
@@ -929,9 +899,6 @@ class _CaptureCore:
             entry.backup_path = Path(backup_name)
             os.close(file_descriptor)
             shutil.copy2(entry.final_path, entry.backup_path)
-            entry.backup_ready = True
-
-        transaction.phase = "publishing"
 
     def _verify_unchanged_output_file(self, entry: _OutputPublishEntry) -> None:
         """Refuse to overwrite an output file changed after its snapshot."""
@@ -950,15 +917,14 @@ class _CaptureCore:
             )
 
     def _rename_took_effect(self, entry: _OutputPublishEntry) -> bool:
-        """True when a track's replace() raised after moving the staged file.
+        """True when a track's replace() raised after moving the partial file.
 
         A rename can take effect and still raise, as on a network volume that
-        loses the server's reply. The staged file is then gone, and the
-        output path holds a file that wasn't there before publication. A
-        staged file that vanished during recording leaves the output path
-        unchanged.
+        loses the server's reply. The partial file is then gone, and the
+        output path holds a file that wasn't there before saving. A partial
+        file that vanished during recording leaves the output path unchanged.
         """
-        if self._path_exists_including_symlink(entry.staged_path):
+        if self._path_exists_including_symlink(entry.partial_path):
             return False
         try:
             signature = self._path_signature(entry.final_path)
@@ -970,7 +936,7 @@ class _CaptureCore:
         self,
         transaction: _OutputPublishTransaction,
     ) -> list[BaseException]:
-        """Remove snapshots and release worker state after every replace."""
+        """Delete backup files after every track is saved."""
         errors: list[BaseException] = []
         for entry in transaction.entries:
             backup_path = entry.backup_path
@@ -982,15 +948,6 @@ class _CaptureCore:
                 errors.append(exc)
             else:
                 entry.backup_path = None
-                entry.backup_ready = False
-        if errors:
-            return errors
-
-        for worker in self._workers:
-            try:
-                worker.complete_published_output()
-            except BaseException as exc:
-                errors.append(exc)
         if not errors:
             self._publish_transaction = None
         return errors
@@ -999,7 +956,7 @@ class _CaptureCore:
         self,
         transaction: _OutputPublishTransaction,
     ) -> list[BaseException]:
-        """Restore each original output path and keep every staged track.
+        """Restore each original output path and keep every track's partial file.
 
         Returns the unsaved-recording error first, followed by any rollback
         errors. A retry that finishes the rollback still returns the first
@@ -1011,8 +968,8 @@ class _CaptureCore:
                 continue
             published = entry.track_index in transaction.published_tracks
             try:
-                # If publish_staged_output() wasn't called, any file at this
-                # track's output path isn't ours even if its staged file is gone.
+                # If this track's rename wasn't attempted, any file at its
+                # output path isn't ours even if its partial file is gone.
                 if (
                     not published
                     and entry.track_index in transaction.attempted_tracks
@@ -1022,12 +979,12 @@ class _CaptureCore:
                     published = True
 
                 if published and not entry.published_removed:
-                    # Move the new recording back to its staged name instead
-                    # of deleting it. If something else has removed it,
-                    # there is nothing to move back, and raising here would
-                    # make every retry fail the same way.
+                    # Move the new recording back to partial_path instead of
+                    # deleting it. If something else removed it, there is
+                    # nothing to move back and raising here would make every
+                    # retry fail the same way.
                     with contextlib.suppress(FileNotFoundError):
-                        entry.final_path.replace(entry.staged_path)
+                        entry.final_path.replace(entry.partial_path)
                     entry.published_removed = True
 
                 backup_path = entry.backup_path
@@ -1035,7 +992,6 @@ class _CaptureCore:
                     if backup_path is not None and backup_path.exists():
                         backup_path.replace(entry.final_path)
                         entry.backup_path = None
-                        entry.backup_ready = False
                     elif not self._path_exists_including_symlink(entry.final_path):
                         raise OSError(
                             "Original multitrack output backup disappeared: "
@@ -1046,35 +1002,29 @@ class _CaptureCore:
                     if backup_path is not None:
                         backup_path.unlink(missing_ok=True)
                         entry.backup_path = None
-                        entry.backup_ready = False
                     entry.restored = True
             except BaseException as exc:
                 errors.append(exc)
 
-        for worker in self._workers:
-            try:
-                worker.keep_staged_output()
-            except BaseException as exc:
-                errors.append(exc)
         if not errors and all(entry.restored for entry in transaction.entries):
             self._publish_transaction = None
         return [self._unsaved_recording_error(transaction), *errors]
 
-    @staticmethod
     def _unsaved_recording_error(
+        self,
         transaction: _OutputPublishTransaction,
     ) -> Exception:
-        """Build the OSError for a failed publication, naming each track's file.
+        """Build the OSError for a failed save, naming each track's file.
 
-        Lists each track's staged path, or its output path if rollback hasn't
+        Lists each track's partial file, or its output path if rollback hasn't
         moved it back yet. Omits tracks missing from both locations.
         """
         cause = transaction.failure
         assert cause is not None
-        kept: list[str] = []
+        kept: dict[int, Path] = {}
         for entry in transaction.entries:
-            if os.path.lexists(entry.staged_path):
-                path = entry.staged_path
+            if os.path.lexists(entry.partial_path):
+                path = entry.partial_path
             elif (
                 entry.track_index in transaction.published_tracks
                 and not entry.published_removed
@@ -1082,66 +1032,66 @@ class _CaptureCore:
                 path = entry.final_path
             else:
                 continue
-            kept.append(f"{path} (track {entry.track_index})")
-        message = f"Failed to save the recording: {cause}"
-        if kept:
-            message += f". The recorded audio was kept in {', '.join(kept)}"
+            kept[entry.track_index] = path
+        message = f"Failed to save the recording: {cause}{self._kept_in(kept)}"
         return _translate_exception(OSError, message, cause)
 
-    def _finalize_workers_transactionally(
-        self,
-        publish: bool,
-    ) -> list[BaseException]:
-        """Publish every track as one retryable transaction, or discard all."""
-        transaction = self._publish_transaction
-        if transaction is not None and transaction.phase == "committing":
-            return self._commit_publication(transaction)
-        if transaction is not None and transaction.phase == "rolling_back":
-            return self._rollback_publication(transaction)
+    def _kept_in(self, paths: dict[int, Path]) -> str:
+        """Return the end of an error message that says where the audio is."""
+        names = [
+            f"{path} (track {track_index})" if self.track_count > 1 else str(path)
+            for track_index, path in paths.items()
+            if os.path.lexists(path)
+        ]
+        return f". The recorded audio was kept in {', '.join(names)}" if names else ""
 
-        if not publish:
-            errors: list[BaseException] = []
-            for worker in self._workers:
+    def _save_files(self) -> list[BaseException]:
+        """Move every track's file to its output path, or none of them."""
+        if not self._policy.transactional_publish:
+            for track_index, file in self._files.items():
                 try:
-                    worker.discard_output()
-                except BaseException as exc:
-                    errors.append(exc)
-            return errors
+                    file.partial_path.replace(file.final_path)
+                except OSError as exc:
+                    self._capture_failure_event.set()
+                    message = (
+                        f"Failed to save the recording to {file.final_path}: {exc}"
+                        f"{self._kept_in({track_index: file.partial_path})}"
+                    )
+                    return [_translate_exception(OSError, message, exc)]
+            return []
 
-        if transaction is None:
-            # Use each worker's resolved path from start() rather than
-            # output_paths, so a later chdir doesn't redirect publication.
-            entries: list[_OutputPublishEntry] = []
-            for index, worker in enumerate(self._workers):
-                final_path = worker.final_output_path
-                staged_path = worker.staged_output_path
-                if final_path is not None and staged_path is not None:
-                    entries.append(_OutputPublishEntry(index, final_path, staged_path))
-            transaction = _OutputPublishTransaction(entries)
-            self._publish_transaction = transaction
-
+        transaction = _OutputPublishTransaction(
+            [
+                _OutputPublishEntry(track_index, file.final_path, file.partial_path)
+                for track_index, file in self._files.items()
+            ]
+        )
+        self._publish_transaction = transaction
         try:
-            if transaction.phase == "preparing":
-                self._prepare_publication_backups(transaction)
-
-            entries_by_track = {
-                entry.track_index: entry for entry in transaction.entries
-            }
-            for track_index, worker in enumerate(self._workers):
-                entry = entries_by_track.get(track_index)
-                if entry is not None:
-                    self._verify_unchanged_output_file(entry)
-                transaction.attempted_tracks.add(track_index)
-                worker.publish_staged_output()
-                transaction.published_tracks.add(track_index)
+            self._prepare_publication_backups(transaction)
+            for entry in transaction.entries:
+                self._verify_unchanged_output_file(entry)
+                transaction.attempted_tracks.add(entry.track_index)
+                # If the partial file is gone, replace() raises
+                # FileNotFoundError. Whatever is at final_path then is not
+                # this recording.
+                entry.partial_path.replace(entry.final_path)
+                transaction.published_tracks.add(entry.track_index)
         except BaseException as exc:
-            self._mark_capture_invalid()
-            transaction.phase = "rolling_back"
             transaction.failure = exc
+            self._capture_failure_event.set()
             return self._rollback_publication(transaction)
 
-        transaction.phase = "committing"
         return self._commit_publication(transaction)
+
+    @staticmethod
+    def _delete_file(file: _PartialFile) -> list[OSError | RuntimeError]:
+        try:
+            file.partial_path.unlink(missing_ok=True)
+        except OSError as exc:
+            message = f"Failed to delete unused partial file: {exc}"
+            return [_translate_exception(OSError, message, exc)]
+        return []
 
     def _frame_total_errors(self) -> list[RuntimeError]:
         """Reject any cross-track divergence that escaped group admission."""
@@ -1150,14 +1100,11 @@ class _CaptureCore:
         if not frame_totals or len(set(frame_totals)) == 1:
             return []
         return [
-            RuntimeError(
-                "Worker threads accepted unequal frame totals "
-                f"{frame_totals}; discarding output"
-            )
+            RuntimeError(f"Worker threads accepted unequal frame totals {frame_totals}")
         ]
 
     def stop(self) -> None:
-        """Stop the capture, then save its output or discard it."""
+        """Stop the capture, saving output or keeping recorded audio on failure."""
         self._shield.run(self._stop)
 
     def _stop(self) -> None:
@@ -1177,62 +1124,39 @@ class _CaptureCore:
             self._lifecycle_state = "stopping"
             self._is_recording = False
 
-        errors: list[BaseException] = []
-        # A capture that never reached the recording state has nothing worth
-        # publishing; without this, retried cleanup after a failed start()
-        # would publish empty or partial track files.
-        publish = self._reached_recording and not self._capture_is_invalid()
+        errors = self._capture_errors
+        cleanup_errors: list[BaseException] = []
         try:
             capture_session = self._capture_session
             native_recorder = self._native_recorder
-            capture_was_started = False
 
             if capture_session is not None and capture_session.started:
-                capture_was_started = True
+                self._tap_check_due = True
                 try:
                     self._capture_engine.stop(capture_session)
                 except BaseException as exc:
                     errors.append(exc)
-                    publish = False
-                    self._mark_capture_invalid()
 
-            io_stopped = capture_session is None or not capture_session.started
-            drain_errors = self._stop_drain(drain_remaining=io_stopped)
-            if drain_errors:
-                errors.extend(drain_errors)
-                publish = False
-                self._mark_capture_invalid()
+            errors.extend(self._stop_drain(drain_remaining=True))
             drain_quiesced = self._drain_is_quiesced()
-            if not drain_quiesced:
-                publish = False
-                self._mark_capture_invalid()
 
-            drift_watch_errors = self._close_drift_watch()
-            if drift_watch_errors:
-                errors.extend(drift_watch_errors)
-                publish = False
-                self._mark_capture_invalid()
+            errors.extend(self._close_drift_watch())
 
-            # A stop() that only finishes earlier cleanup has no capture to
-            # check, and the taps may have been destroyed since.
-            if capture_was_started:
-                drift_errors = self._detect_tap_drift()
-                if drift_errors:
-                    errors.extend(drift_errors)
-                    publish = False
-                    self._mark_capture_invalid()
+            # Check each capture once. A later stop() is only finishing cleanup,
+            # and the taps may have been destroyed since.
+            tap_check_due = self._tap_check_due
+            if tap_check_due:
+                errors.extend(self._detect_tap_drift())
 
-            # Tap drift is watched live, but the input-device track has no
-            # per-track format property to listen on; re-read the aggregate's
-            # stream layout before it is destroyed so a mid-capture change
-            # (for example a microphone sample-rate switch) discards the
-            # session instead of publishing silently drifted tracks. Only the
-            # stop() that ends the capture checks here. A retry is only
-            # finishing earlier cleanup, and the aggregate may have changed.
+            # Tap drift is watched live, but an input-device track has no
+            # per-track format property to listen on. Re-read the aggregate's
+            # stream layout before destroying it so a mid-capture change (for
+            # example a microphone sample-rate switch) fails the recording
+            # instead of saving silently drifted tracks.
             if (
                 self._policy.verify_aggregate_layout
-                and publish
-                and capture_was_started
+                and not errors
+                and tap_check_due
                 and self._aggregate_device_id is not None
                 and self._stream_formats
             ):
@@ -1247,91 +1171,74 @@ class _CaptureCore:
                         _translate_exception(
                             OSError,
                             "Could not verify the aggregate stream layout at "
-                            f"stop; discarding output: {exc}",
+                            f"stop: {exc}",
                             exc,
                         )
                     )
-                    publish = False
-                    self._mark_capture_invalid()
                 else:
                     if current_streams != self._stream_formats:
                         errors.append(
                             RuntimeError(
                                 "Aggregate input streams changed during "
                                 f"capture (started as {self._stream_formats}, "
-                                f"now {current_streams}); discarding output"
+                                f"now {current_streams})"
                             )
                         )
-                        publish = False
-                        self._mark_capture_invalid()
+            self._tap_check_due = False
 
             if native_recorder is not None:
                 try:
                     stats = native_recorder.stats()
                 except BaseException as exc:
                     errors.append(exc)
-                    publish = False
-                    self._mark_capture_invalid()
                 else:
-                    native_errors = self._native_stat_errors(stats)
-                    if native_errors:
-                        errors.extend(native_errors)
-                        publish = False
-                        self._mark_capture_invalid()
+                    errors.extend(self._native_stat_errors(stats))
 
-            # Failing to close the capture does not discard the recording. If
-            # it is still worth publishing here, the device has stopped and
-            # every track already holds all of its audio.
-            errors.extend(self._close_capture_session())
-            errors.extend(self._release_native_recorder(drain_quiesced))
+            # Close errors still surface from stop(), but they do not prevent
+            # saving the recording. When nothing else failed, the device has
+            # stopped and the drain thread has delivered all audio to the
+            # workers.
+            cleanup_errors.extend(self._close_capture_session())
+            cleanup_errors.extend(self._release_native_recorder(drain_quiesced))
 
-            if self._policy.transactional_publish:
-                worker_errors: list[BaseException] = []
-                for worker in self._workers:
-                    worker_errors.extend(worker.drain_and_collect())
-                worker_capture_invalid = any(
-                    worker.capture_is_invalid for worker in self._workers
-                )
-                if worker_errors:
-                    errors.extend(worker_errors)
-                if worker_errors or worker_capture_invalid:
-                    publish = False
-                    self._mark_capture_invalid()
+            self._finish_workers(errors)
+            errors.extend(self._frame_total_errors())
+            if errors:
+                self._capture_failure_event.set()
 
-                frame_total_errors = self._frame_total_errors()
-                if frame_total_errors:
-                    errors.extend(frame_total_errors)
-                    publish = False
-                    self._mark_capture_invalid()
-
-                finalize_errors = self._finalize_workers_transactionally(publish)
-                if finalize_errors:
-                    errors.extend(finalize_errors)
-                    transaction = self._publish_transaction
-                    if transaction is None or transaction.phase != "committing":
-                        self._mark_capture_invalid()
+            transaction = self._publish_transaction
+            if transaction is not None:
+                # An earlier stop() left backup deletion or rollback unfinished.
+                if transaction.failure is None:
+                    errors.extend(self._commit_publication(transaction))
+                else:
+                    errors.extend(self._rollback_publication(transaction))
+            elif self._reached_recording and not errors:
+                errors.extend(self._save_files())
             else:
-                # A worker whose stop() fails has already marked its own
-                # output as discarded or left its staged file to the user, so
-                # a retried stop() cannot publish it.
-                for worker in self._workers:
-                    try:
-                        worker.stop(publish=publish)
-                    except BaseException as exc:
-                        errors.append(exc)
+                kept: dict[int, Path] = {}
+                for track_index, file in self._files.items():
+                    if self._reached_recording and file.frame_count:
+                        kept[track_index] = file.partial_path
+                    else:
+                        cleanup_errors.extend(self._delete_file(file))
+                if where := self._kept_in(kept):
+                    # Extend the message in place so callers still get the
+                    # same exception, with its cause and attributes.
+                    errors[0].args = (str(errors[0]).removesuffix(".") + where,)
+            self._files = {}
+            self._capture_errors = []
         finally:
             with self._lifecycle_lock:
                 still_needs_cleanup = self.needs_cleanup
                 self._lifecycle_state = (
                     "cleanup_failed" if still_needs_cleanup else "idle"
                 )
-                if not still_needs_cleanup:
-                    self._reached_recording = False
-                    with self._stats_lock:
-                        self._must_discard = False
 
-        if errors:
-            raise _combine_errors("Failed to stop recording cleanly", errors)
+        if errors or cleanup_errors:
+            raise _combine_errors(
+                "Failed to stop recording cleanly", [*errors, *cleanup_errors]
+            )
 
     @property
     def is_recording(self) -> bool:
@@ -1348,6 +1255,7 @@ class _CaptureCore:
             or self._drain_thread is not None
             or self._drift_watch is not None
             or self._publish_transaction is not None
+            or bool(self._files or self._capture_errors)
             or any(worker.needs_cleanup for worker in self._workers)
         )
 

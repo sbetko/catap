@@ -166,8 +166,8 @@ def _trial(
         ),
         "leaked_objects": leaked_objects,
         "outputs": [_output_state(path) for path in outputs],
-        "staging": sorted(
-            path.name for path in directory.iterdir() if path.name.startswith(".")
+        "leftovers": sorted(
+            path.name for path in directory.iterdir() if path not in outputs
         ),
     }
 

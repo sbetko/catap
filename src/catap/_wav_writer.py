@@ -26,6 +26,10 @@ class _WavWriter:
     overwritten with a ``ds64`` chunk and the header switches to RF64
     (EBU Tech 3306). Samples are written as-is, and the caller remains
     responsible for closing the underlying file.
+
+    Pass a file opened with ``buffering=0``. After a write fails on a full
+    disk, a buffered file retries flushing that buffer on every seek, so
+    ``close()`` cannot patch the header.
     """
 
     def __init__(
@@ -43,10 +47,13 @@ class _WavWriter:
             )
         block_align = nchannels * sampwidth
         self._start = file.tell()
+        # Use the maximum sizes until close() patches in the real ones, so that
+        # an unfinished file can be read. With 0, Core Audio and libsndfile
+        # find no audio in it.
         file.write(
             _HEADER.pack(
                 b"RIFF",
-                _RIFF_OVERHEAD,
+                _U32_MAX,
                 b"WAVE",
                 b"JUNK",
                 _DS64_SIZE,
@@ -59,7 +66,7 @@ class _WavWriter:
                 block_align,
                 sampwidth * 8,
                 b"data",
-                0,
+                _U32_MAX,
             )
         )
         self._file: BinaryIO | None = file
@@ -71,20 +78,26 @@ class _WavWriter:
         file = self._file
         if file is None:
             raise ValueError("WAV writer is closed")
-        file.write(data)
-        self._data_size += memoryview(data).nbytes
+        view = memoryview(data).cast("B")
+        # An unbuffered write can stop short, for example on a full disk.
+        while view:
+            written = file.write(view)
+            self._data_size += written
+            view = view[written:]
+
+    @property
+    def frame_count(self) -> int:
+        """Whole frames written so far. A failed write can leave part of one."""
+        return self._data_size // self._block_align
 
     def close(self) -> None:
-        """Pad the data chunk and patch the header sizes; later calls do nothing."""
+        """Patch the header sizes and pad the data chunk. Later calls do nothing."""
         file = self._file
         if file is None:
             return
         try:
-            data_size = self._data_size
+            data_size = self.frame_count * self._block_align
             pad = data_size & 1
-            if pad:
-                file.write(b"\x00")
-            end = file.tell()
             riff_size = _RIFF_OVERHEAD + data_size + pad
             # Promote once the whole file reaches 4 GiB, 8 bytes before the
             # RIFF size field overflows. Apple's readers drop the last frames
@@ -103,13 +116,13 @@ class _WavWriter:
                         _DS64_SIZE,
                         riff_size,
                         data_size,
-                        data_size // self._block_align,
+                        self.frame_count,
                         0,
                     ),
                 )
                 self._patch(file, _DATA_SIZE_OFFSET, struct.pack("<I", _U32_MAX))
-            file.seek(end)
-            file.flush()
+            if pad:
+                self._patch(file, _HEADER.size + data_size, b"\x00")
         finally:
             self._file = None
 

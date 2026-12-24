@@ -39,8 +39,8 @@ class MultitrackAudioRecorder:
 
     This recorder reads all tracks through a single private aggregate device
     so they share a clock. It can write a WAV file per track, pass buffers to
-    an ``on_track_buffer`` callback, or both. A failure on any track discards
-    every track's output rather than saving a desynchronized session.
+    an ``on_track_buffer`` callback, or both. If any track fails, no track is
+    saved, and each track's recorded audio is kept in a partial file.
     """
 
     def __init__(
@@ -65,8 +65,8 @@ class MultitrackAudioRecorder:
                 ``(track_index, AudioBuffer)`` for every captured buffer.
                 Each track has its own worker thread, so callbacks for
                 different tracks can run concurrently; callers sharing state
-                must synchronize it. If one invocation raises, the capture is
-                discarded and no further callbacks begin, though invocations
+                must synchronize it. If one invocation raises, the capture
+                fails and no further callbacks begin, though invocations
                 already in flight can finish. Required for any track whose
                 output path is None
             max_pending_buffers: Per-track queue bound before buffers are
@@ -204,8 +204,10 @@ class MultitrackAudioRecorder:
         """Stop the capture, finalizing every track's output together.
 
         Any capture failure (a dropped buffer group, a tap format change, a
-        native callback rejection, or a worker thread error) discards every track
-        instead of saving a desynchronized or partial session.
+        native callback rejection, or a worker thread error) fails every track.
+        Each track's recorded audio is kept in a partial file beside its output
+        path, and the error lists those paths. A track with no recorded audio
+        leaves no file.
 
         If closing the capture session (destroying the IOProc or aggregate
         device) fails after the capture ends, the tracks are still saved.
@@ -213,15 +215,15 @@ class MultitrackAudioRecorder:
         to retry cleanup.
 
         If a track cannot be moved to its output path, no track is saved.
-        Already-replaced files are restored, each track's temporary file stays
+        Already-replaced files are restored, each track's partial file stays
         beside its output path, and the error lists those paths. If restoring
         fails too, ``needs_cleanup`` stays true, and the next call finishes
         rollback and raises the error again with each track's current path.
 
         Raises:
-            OSError: If Core Audio cleanup fails or a track cannot be moved to
-                its output path
-            RuntimeError: If not recording, or the capture must be discarded
+            OSError: If the capture or Core Audio cleanup failed, or a track
+                cannot be moved to its output path
+            RuntimeError: If not recording, or the capture failed
         """
         self._core.stop()
 

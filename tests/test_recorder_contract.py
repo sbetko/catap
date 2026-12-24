@@ -14,6 +14,7 @@ import errno
 import inspect
 import os
 import re
+import resource
 import stat
 import struct
 import threading
@@ -362,6 +363,12 @@ def _names(directory: Path) -> list[str]:
 def _saved_frames(path: Path) -> int:
     with wave.open(str(path), "rb") as wav_file:
         return wav_file.getnframes()
+
+
+def _partial_path(output_path: Path) -> Path:
+    """Return the partial file for ``output_path``."""
+    (path,) = output_path.parent.glob(f"{output_path.name}.*.partial")
+    return path
 
 
 def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
@@ -1026,6 +1033,7 @@ def test_on_buffer_that_raises_fails_the_capture(
 
     recorder, tap = simulate(output_path, on_buffer)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
 
     assert recorder.wait_for_capture_failure(timeout=5) is True
@@ -1036,12 +1044,12 @@ def test_on_buffer_that_raises_fails_the_capture(
     with pytest.raises(RuntimeError) as raised:
         recorder.stop()
 
-    assert str(raised.value) == "Audio buffer callback failed: boom"
+    assert str(raised.value) == (
+        "Audio buffer callback failed: boom. "
+        f"The recorded audio was kept in {kept_path}"
+    )
     assert raised.value.__cause__ is error
-    assert raised.value.__notes__ == [
-        "Failed to finalize recording output",
-        "Failed to stop recording cleanly",
-    ]
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     # on_buffer is not called again once it has raised.
     assert calls == 1
     assert recorder.is_recording is False
@@ -1049,7 +1057,9 @@ def test_on_buffer_that_raises_fails_the_capture(
     assert recorder.capture_failed is True
     assert tap.released
     assert output_path.read_bytes() == b"earlier recording"
-    assert _names(tmp_path) == ["recording.wav"]
+    # The file has the audio from before and after on_buffer raised.
+    assert _saved_frames(kept_path) == 4
+    assert _names(tmp_path) == ["recording.wav", kept_path.name]
 
 
 def test_on_buffer_that_falls_behind_fails_the_capture(
@@ -1063,10 +1073,10 @@ def test_on_buffer_that_falls_behind_fails_the_capture(
         in_callback.set()
         release.wait(timeout=5)
 
-    recorder, tap = simulate(
-        tmp_path / "recording.wav", on_buffer, max_pending_buffers=1
-    )
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path, on_buffer, max_pending_buffers=1)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
     assert in_callback.wait(timeout=5)
 
@@ -1081,11 +1091,13 @@ def test_on_buffer_that_falls_behind_fails_the_capture(
 
     assert str(raised.value) == (
         "Dropped 1 audio buffer(s) (3 frame(s)) because the worker thread "
-        "fell behind. Try a faster output path or a lighter on_buffer callback."
+        "fell behind. Try a faster output path or a lighter on_buffer callback. "
+        f"The recorded audio was kept in {kept_path}"
     )
     assert "Failed to stop recording cleanly" in raised.value.__notes__
     assert recorder.needs_cleanup is False
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_stop_and_start_are_refused_inside_on_buffer(
@@ -1322,10 +1334,7 @@ def test_stop_that_cannot_save_the_file_keeps_the_audio_and_names_its_file(
         f"Failed to save the recording to {output_path}: {cause}. "
         f"The recorded audio was kept in {kept_path}"
     )
-    assert raised.value.__notes__ == [
-        "Failed to finalize recording output",
-        "Failed to stop recording cleanly",
-    ]
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is False
     # Note: capture_failed is true even though capture succeeded and the audio
@@ -1344,10 +1353,10 @@ def test_stop_that_cannot_save_the_file_keeps_the_audio_and_names_its_file(
 
     assert _saved_frames(output_path) == 3
     assert _saved_frames(kept_path) == 2
-    assert _names(tmp_path) == sorted([kept_path.name, "recording.wav"])
+    assert _names(tmp_path) == ["recording.wav", kept_path.name]
 
 
-def test_stop_does_not_take_an_older_file_for_a_recording_whose_staged_file_is_gone(
+def test_stop_does_not_take_an_older_file_for_a_recording_whose_partial_file_is_gone(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     output_path = tmp_path / "recording.wav"
@@ -1356,15 +1365,15 @@ def test_stop_does_not_take_an_older_file_for_a_recording_whose_staged_file_is_g
     recorder, tap = simulate(output_path)
     recorder.start()
     tap.deliver(_silence(2))
-    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
-    staged_path.unlink()
+    partial_path = _partial_path(output_path)
+    partial_path.unlink()
 
     with pytest.raises(OSError, match=r"^Failed to save the recording to ") as raised:
         recorder.stop()
 
     cause = raised.value.__cause__
     assert isinstance(cause, FileNotFoundError)
-    assert cause.filename == str(staged_path)
+    assert cause.filename == str(partial_path)
     assert str(raised.value) == (
         f"Failed to save the recording to {output_path}: {cause}"
     )
@@ -1431,8 +1440,10 @@ def test_buffer_the_ioproc_rejects_fails_the_capture(
 def test_buffer_longer_than_16384_frames_fails_the_capture(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
 
     tap.deliver(_silence(16_384))
     tap.deliver(_silence(16_385))
@@ -1444,12 +1455,13 @@ def test_buffer_longer_than_16384_frames_fails_the_capture(
     assert str(raised.value) == (
         "Dropped 1 native audio buffer(s) (16385 frame(s)) before they reached "
         "the worker thread. 1 buffer(s) exceeded the native ring slot "
-        "capacity."
+        f"capacity. The recorded audio was kept in {kept_path}"
     )
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.frames_recorded == 16_384
     assert recorder.needs_cleanup is False
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 16_384
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_capture_failed_stays_set_until_the_next_start(simulate: _Simulator) -> None:
@@ -1480,33 +1492,31 @@ def test_capture_failed_stays_set_until_the_next_start(simulate: _Simulator) -> 
 def test_capture_failed_after_a_start_that_fails(simulate: _Simulator) -> None:
     recorder, tap = simulate(on_buffer=_ignore)
 
-    tap.before["open"] = _raise(OSError("open failed"))
-    with pytest.raises(OSError, match="open failed"):
-        recorder.start()
-    assert recorder.capture_failed is False
-
-    # Note: capture_failed depends on how far start() got. Once the device
-    # is being started, rolling back start() sets it.
-    tap.before = {"start": _raise(OSError("device start failed"))}
-    with pytest.raises(OSError, match="device start failed"):
-        recorder.start()
-    assert recorder.capture_failed is True
+    # There was no capture to fail, however far start() got.
+    for step in ("open", "start"):
+        tap.before = {step: _raise(OSError(f"{step} failed"))}
+        with pytest.raises(OSError, match=f"{step} failed"):
+            recorder.start()
+        assert recorder.capture_failed is False
 
 
 def test_tap_that_disappears_is_reported_by_stop(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     missing = AudioTapNotFoundError("Audio tap 123 is no longer available.")
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
     tap.before["describe"] = _raise(missing)
 
     with pytest.raises(
         OSError,
         match=_exactly(
-            "Tap 123 disappeared during capture; discarding output: "
-            "Audio tap 123 is no longer available."
+            "Tap 123 disappeared during capture: "
+            "Audio tap 123 is no longer available. "
+            f"The recorded audio was kept in {kept_path}"
         ),
     ) as raised:
         recorder.stop()
@@ -1517,7 +1527,8 @@ def test_tap_that_disappears_is_reported_by_stop(
     assert recorder.capture_failed is True
     assert recorder.needs_cleanup is False
     assert tap.released
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_tap_that_disappears_wakes_the_owner_before_stop(
@@ -1537,7 +1548,8 @@ def test_tap_that_disappears_wakes_the_owner_before_stop(
     # arrived first (see the test above).
     with pytest.raises(RuntimeError) as raised:
         recorder.stop()
-    assert str(raised.value) == "Tap 123 disappeared during capture; discarding output"
+    # No audio arrived, so there is no file to keep.
+    assert str(raised.value) == "Tap 123 disappeared during capture"
     assert raised.value.__notes__[0] == "Failed to stop recording cleanly"
     assert _names(tmp_path) == []
 
@@ -1545,8 +1557,10 @@ def test_tap_that_disappears_wakes_the_owner_before_stop(
 def test_tap_format_that_changes_is_reported_by_stop(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
     tap.stream_format = replace(_FLOAT32_STEREO, sample_rate=44_100.0)
 
@@ -1557,14 +1571,15 @@ def test_tap_format_that_changes_is_reported_by_stop(
     # sample rates in it are pinned.
     assert re.fullmatch(
         r"Tap 123 stream format changed during capture \(started as "
-        r".*sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\); "
-        r"discarding output",
+        r".*sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\)\. "
+        rf"The recorded audio was kept in {re.escape(str(kept_path))}",
         str(raised.value),
     )
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.capture_failed is True
     assert recorder.needs_cleanup is False
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_tap_format_that_changes_wakes_the_owner_before_stop(
@@ -1620,19 +1635,22 @@ def test_tap_notification_whose_format_read_fails_is_left_to_stop(
     assert _saved_frames(output_path) == 0
 
 
-def test_stop_discards_the_recording_when_it_cannot_read_the_tap_format(
+def test_stop_keeps_the_audio_when_it_cannot_read_the_tap_format(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     failure = OSError("property read failed")
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
+    tap.deliver(_silence(2))
     tap.before["describe"] = _raise(failure)
 
     with pytest.raises(
         OSError,
         match=_exactly(
-            "Could not verify tap 123 stream format at stop; discarding output: "
-            "property read failed"
+            "Could not verify tap 123 stream format at stop: property read failed. "
+            f"The recorded audio was kept in {kept_path}"
         ),
     ) as raised:
         recorder.stop()
@@ -1640,7 +1658,8 @@ def test_stop_discards_the_recording_when_it_cannot_read_the_tap_format(
     assert raised.value.__cause__ is failure
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.needs_cleanup is False
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_stop_reads_the_tap_format_after_the_device_has_stopped(
@@ -1692,8 +1711,11 @@ def test_stop_that_cannot_remove_a_tap_listener_is_finished_by_the_next_stop(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     failure = OSError("listener removal failed")
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
+    tap.deliver(_silence(2))
     tap.watch_close_errors.append(failure)
 
     with pytest.raises(OSError, match="listener removal failed") as raised:
@@ -1703,22 +1725,24 @@ def test_stop_that_cannot_remove_a_tap_listener_is_finished_by_the_next_stop(
     assert "Failed to stop recording cleanly" in failure.__notes__
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is True
-    # Any error closing the drift watch discards the recording.
-    assert _names(tmp_path) == []
+    assert _names(tmp_path) == [kept_path.name]
 
     recorder.stop()
 
     assert recorder.needs_cleanup is False
     assert tap.watches == []
-    assert _names(tmp_path) == []
+    assert _names(tmp_path) == [kept_path.name]
+    assert _saved_frames(kept_path) == 2
 
 
-def test_stop_discards_the_recording_when_the_device_does_not_stop(
+def test_stop_keeps_the_audio_when_the_device_does_not_stop(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     failure = OSError("device stop failed")
-    recorder, tap = simulate(tmp_path / "recording.wav")
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
     tap.before["stop"] = _raise(failure)
 
@@ -1726,12 +1750,16 @@ def test_stop_discards_the_recording_when_the_device_does_not_stop(
         recorder.stop()
 
     assert raised.value is failure
+    assert str(failure) == (
+        f"device stop failed. The recorded audio was kept in {kept_path}"
+    )
     assert failure.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.is_recording is False
     assert recorder.needs_cleanup is False
     assert recorder.capture_failed is True
     assert tap.released
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_start_that_fails_shows_nothing_of_the_previous_recording(
@@ -1754,35 +1782,65 @@ def test_start_that_fails_shows_nothing_of_the_previous_recording(
     assert recorder.stream_format is None
 
 
-def test_retried_stop_raises_nothing_once_it_has_deleted_the_temporary_file(
+def test_full_disk_keeps_the_audio_written_before_it_filled(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    kept_path = _partial_path(output_path)
+    # Limit the size of any file this process writes, partway through a frame of
+    # the second buffer. Like a full disk, that cuts one write short and then
+    # refuses the next. Python ignores the SIGXFSZ that comes with it.
+    header_size = kept_path.stat().st_size
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (header_size + 4 * 20_000 + 2, limits[1]))
+    try:
+        tap.deliver(_silence(16_000))
+        tap.deliver(_silence(16_000))
+        assert recorder.wait_for_capture_failure(timeout=5) is True
+        with pytest.raises(OSError, match=r"^Failed to write WAV data: ") as raised:
+            recorder.stop()
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+    assert str(raised.value).endswith(f". The recorded audio was kept in {kept_path}")
+    assert isinstance(raised.value.__cause__, OSError)
+    assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
+    assert _saved_frames(kept_path) == 20_000
+    assert _names(tmp_path) == [kept_path.name]
+
+
+def test_cleanup_after_a_failed_capture_leaves_its_file_alone(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
     def on_buffer(buffer: AudioBuffer) -> None:
         del buffer
         raise ValueError("boom")
 
-    recorder, tap = simulate(tmp_path / "recording.wav", on_buffer)
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path, on_buffer)
     recorder.start()
+    kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
     assert recorder.wait_for_capture_failure(timeout=5) is True
-    # stop() cannot delete a file from a directory it may not write to.
-    tmp_path.chmod(0o500)
-    try:
-        with pytest.raises(RuntimeError, match="callback failed: boom") as raised:
-            recorder.stop()
-    finally:
-        tmp_path.chmod(0o700)
-    notes = list(raised.value.__notes__)
+    tap.before["close"] = _raise(OSError("close failed"))
+
+    with pytest.raises(RuntimeError, match="callback failed: boom") as raised:
+        recorder.stop()
+
+    assert str(raised.value).endswith(f"The recorded audio was kept in {kept_path}")
+    assert "close failed" in raised.value.__notes__[1]
     assert recorder.needs_cleanup is True
-    assert len(_names(tmp_path)) == 1
 
     # The first stop() reported what on_buffer raised. This one has only the
-    # temporary file to delete.
+    # capture to close.
+    tap.before.clear()
     recorder.stop()
 
     assert recorder.needs_cleanup is False
-    assert raised.value.__notes__ == notes
-    assert _names(tmp_path) == []
+    assert _saved_frames(kept_path) == 2
+    assert _names(tmp_path) == [kept_path.name]
 
 
 def test_stop_that_cannot_close_the_capture_saves_the_file_and_can_be_retried(

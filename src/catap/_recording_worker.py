@@ -14,7 +14,6 @@ from typing import BinaryIO, TypeAlias
 
 from catap._recording_support import (
     _add_secondary_failure,
-    _combine_errors,
     _translate_exception,
 )
 from catap._wav_writer import _WavWriter
@@ -55,6 +54,16 @@ class _WorkerConfig:
 
 
 @dataclass(slots=True)
+class _PartialFile:
+    """Paths and frame count for one track's partial file."""
+
+    partial_path: Path
+    final_path: Path
+    # Whole frames in the file, set when the worker thread closes it.
+    frame_count: int = 0
+
+
+@dataclass(slots=True)
 class _WorkerState:
     """Worker state owned by the drain thread and worker thread."""
 
@@ -64,15 +73,12 @@ class _WorkerState:
     wav_file: _WavWriter | None = None
     pcm_converter: PcmAudioConverter | None = None
     thread: threading.Thread | None = None
-    final_output_path: Path | None = None
-    temporary_output_path: Path | None = None
+    partial_file: _PartialFile | None = None
     failures: list[_WorkerFailure] = field(default_factory=list)
     # Keep the two sink failures independent so one broken sink does not
     # silence the other for the rest of the capture.
     callback_failed: bool = False
     writer_failed: bool = False
-    capture_invalid: bool = False
-    output_published: bool = False
 
 
 class _AudioWorker:
@@ -83,29 +89,27 @@ class _AudioWorker:
         *,
         record_accepted_frames: Callable[[int], None],
         record_dropped_frames: Callable[[int], None],
-        consume_dropped_stats: Callable[[], tuple[int, int]],
-        capture_failure_event: threading.Event | None = None,
+        read_dropped_stats: Callable[[], tuple[int, int]],
+        capture_failure_event: threading.Event,
     ) -> None:
         self._record_accepted_frames = record_accepted_frames
         self._record_dropped_frames = record_dropped_frames
-        self._consume_dropped_stats = consume_dropped_stats
+        self._read_dropped_stats = read_dropped_stats
         self._capture_failure_event = capture_failure_event
         self._state: _WorkerState | None = None
 
-    @staticmethod
-    def _latch_capture_invalid(state: _WorkerState) -> None:
-        """Reject this capture before publishing its passive wake signal."""
-        state.capture_invalid = True
-
-    def _signal_capture_failure(self) -> None:
-        """Passively wake the owner after failure state is recorded."""
-        if self._capture_failure_event is not None:
-            self._capture_failure_event.set()
-
-    def _mark_capture_invalid(self, state: _WorkerState) -> None:
-        """Reject this capture and passively wake its owning thread."""
-        self._latch_capture_invalid(state)
-        self._signal_capture_failure()
+    def _record_failure(
+        self,
+        state: _WorkerState,
+        error_type: type[OSError] | type[RuntimeError],
+        message: str,
+        cause: BaseException,
+    ) -> None:
+        """Store a failure for finish() to return, then wake the owning thread."""
+        state.failures.append(
+            _translate_exception(error_type, f"{message}: {cause}", cause)
+        )
+        self._capture_failure_event.set()
 
     @property
     def thread(self) -> threading.Thread | None:
@@ -135,26 +139,8 @@ class _AudioWorker:
 
     @property
     def needs_cleanup(self) -> bool:
-        """True while worker state still needs finalization."""
+        """True between start() and finish()."""
         return self._state is not None
-
-    @property
-    def final_output_path(self) -> Path | None:
-        """The output path resolved when the worker started, if any."""
-        state = self._state
-        return None if state is None else state.final_output_path
-
-    @property
-    def staged_output_path(self) -> Path | None:
-        """The temporary file that holds the output until it is published."""
-        state = self._state
-        return None if state is None else state.temporary_output_path
-
-    @property
-    def capture_is_invalid(self) -> bool:
-        """True once a sink/drop failure makes this worker unpublishable."""
-        state = self._state
-        return state is not None and state.capture_invalid
 
     def start(self, config: _WorkerConfig) -> None:
         """Start the worker thread for file writes and user callbacks."""
@@ -163,36 +149,23 @@ class _AudioWorker:
 
         self._create_state(config)
 
-    def stop(self, *, publish: bool = True) -> None:
-        """Flush and stop the worker thread."""
+    def finish(self) -> tuple[list[BaseException], _PartialFile | None]:
+        """Drain the queue, join the worker thread, and close its resources.
+
+        Returns the worker's failures and its partial file, if any. The caller
+        decides whether to save, keep, or delete the file.
+        """
         state = self._state
         if state is None:
-            return
+            return [], None
+        assert state.thread is not None
+        state.work_queue.put(None)
+        state.thread.join()
 
-        if state.thread is threading.current_thread():
-            raise RuntimeError(
-                "Cannot stop the worker thread from an on_buffer callback; "
-                "signal the owning thread to call stop() instead"
-            )
-
-        if not publish:
-            # Cleanup requested by an owning recorder is a terminal rejection,
-            # not a one-call preference. If unlinking the temp file fails, a
-            # later retry must never resurrect it with the default publish=True.
-            self._mark_capture_invalid(state)
-        publish_output = publish and not state.capture_invalid
-        if state.thread is not None:
-            state.work_queue.put(None)
-            state.thread.join()
-
-        # Each failure is reported once, so that a retried stop() raises only
-        # what still fails.
-        worker_errors: list[BaseException] = list(state.failures)
-        state.failures = []
-        dropped_buffers, dropped_frames = self._consume_dropped_stats()
+        errors: list[BaseException] = list(state.failures)
+        dropped_buffers, dropped_frames = self._read_dropped_stats()
         if dropped_buffers > 0:
-            self._mark_capture_invalid(state)
-            worker_errors.append(
+            errors.append(
                 RuntimeError(
                     "Dropped "
                     f"{dropped_buffers} audio buffer(s) "
@@ -201,156 +174,9 @@ class _AudioWorker:
                     "callback."
                 )
             )
-
-        if state.temporary_output_path is not None:
-            if worker_errors or not publish_output:
-                self._mark_capture_invalid(state)
-                discard_error = self._discard_temporary_output(state)
-                if discard_error is not None:
-                    worker_errors.append(discard_error)
-            else:
-                staged_path = state.temporary_output_path
-                final_path = state.final_output_path
-                assert final_path is not None
-                try:
-                    staged_path.replace(final_path)
-                except OSError as exc:
-                    self._mark_capture_invalid(state)
-                    message = f"Failed to save the recording to {final_path}: {exc}"
-                    if os.path.lexists(staged_path):
-                        message += f". The recorded audio was kept in {staged_path}"
-                    worker_errors.append(_translate_exception(OSError, message, exc))
-                # The staged file is now the saved recording, or it stays on
-                # disk for the user. Either way it is no longer this worker's
-                # to delete.
-                state.temporary_output_path = None
-
-        worker_error = (
-            _combine_errors("Failed to finalize recording output", worker_errors)
-            if worker_errors
-            else None
-        )
-        if state.temporary_output_path is None:
-            self._state = None
-        if worker_error is not None:
-            raise worker_error
-        if self._state is not None:
-            raise RuntimeError("Failed to finalize temporary WAV file")
-
-    def drain_and_collect(self) -> list[BaseException]:
-        """Stop the worker thread and collect failures, keeping temp output.
-
-        The temporary WAV file stays on disk so a multitrack owner can
-        decide to publish or discard every track together once all workers
-        have drained. Call ``discard_output`` or ``publish_staged_output``
-        afterwards, even when this returns errors.
-        """
-        state = self._state
-        if state is None:
-            return []
-        if state.thread is threading.current_thread():
-            raise RuntimeError(
-                "Cannot drain the worker thread from an on_buffer callback; "
-                "signal the owning thread instead"
-            )
-
-        errors: list[BaseException] = []
-        if state.thread is not None:
-            state.work_queue.put(None)
-            state.thread.join()
-            state.thread = None
-
-        errors.extend(state.failures)
-        state.failures = []
-
-        dropped_buffers, dropped_frames = self._consume_dropped_stats()
-        if dropped_buffers > 0:
-            self._mark_capture_invalid(state)
-            errors.append(
-                RuntimeError(
-                    "Dropped "
-                    f"{dropped_buffers} audio buffer(s) "
-                    f"({dropped_frames} frame(s)) because the worker thread "
-                    "fell behind. Try a faster output path or a "
-                    "lighter on_buffer callback."
-                )
-            )
-        return errors
-
-    def discard_output(self) -> None:
-        """Delete drained output and release worker state.
-
-        Only valid after ``drain_and_collect`` has stopped the worker
-        thread.
-        """
-        state = self._state
-        if state is None:
-            return
-        if state.thread is not None:
-            raise RuntimeError("Worker must be drained before discarding output")
-
-        # If the delete fails, a later call must not publish this output.
-        self._mark_capture_invalid(state)
-        discard_error = self._discard_temporary_output(state)
-        if discard_error is not None:
-            raise _combine_errors(
-                "Failed to finalize recording output", [discard_error]
-            )
+        # Cleared last, so that a finish() cut short by Ctrl-C can be repeated.
         self._state = None
-
-    def publish_staged_output(self) -> None:
-        """Move a drained output to its final path without releasing state.
-
-        Keeping the worker state alive lets the multitrack coordinator roll
-        every already-published track back if a later track fails. The caller
-        must finish with ``complete_published_output``, or with
-        ``keep_staged_output`` once it has rolled the publication back.
-        """
-        state = self._state
-        if state is None:
-            return
-        if state.thread is not None:
-            raise RuntimeError("Worker must be drained before saving output")
-        if state.capture_invalid:
-            raise RuntimeError("Cannot save worker output after a capture failure")
-        if state.output_published:
-            return
-
-        final_path = state.final_output_path
-        if final_path is not None:
-            staged_path = state.temporary_output_path
-            assert staged_path is not None
-            # If the staged file is gone, replace() raises FileNotFoundError.
-            # Whatever is at final_path then is not this recording.
-            staged_path.replace(final_path)
-            state.temporary_output_path = None
-        state.output_published = True
-
-    def complete_published_output(self) -> None:
-        """Release drained worker state after a transaction commits."""
-        state = self._state
-        if state is None:
-            return
-        if state.thread is not None:
-            raise RuntimeError("Worker must be drained before completing the save")
-        if state.temporary_output_path is not None:
-            raise RuntimeError("Worker still owns a temporary WAV file")
-        if state.final_output_path is not None and not state.output_published:
-            raise RuntimeError("Worker output was not saved")
-        self._state = None
-
-    def keep_staged_output(self) -> None:
-        """Release drained worker state and leave any staged file on disk.
-
-        For a recording that could not be published: the staged file still
-        holds its audio, and it belongs to the user from here on.
-        """
-        state = self._state
-        if state is None:
-            return
-        if state.thread is not None:
-            raise RuntimeError("Worker must be drained before keeping output")
-        self._state = None
+        return errors, state.partial_file
 
     def try_reserve_audio_slot(self) -> bool:
         """Reserve one queue slot without recording a per-track drop."""
@@ -386,13 +212,7 @@ class _AudioWorker:
 
     def record_dropped_audio_buffer(self, num_frames: int) -> None:
         """Record a group-level drop selected by a coordinating producer."""
-        state = self._state
-        if state is not None:
-            self._latch_capture_invalid(state)
-        try:
-            self._record_dropped_frames(num_frames)
-        finally:
-            self._signal_capture_failure()
+        self._record_dropped_frames(num_frames)
 
     def _create_state(self, config: _WorkerConfig) -> None:
         """Create worker-owned queueing state and start the worker thread."""
@@ -405,10 +225,8 @@ class _AudioWorker:
 
         try:
             with contextlib.ExitStack() as stack:
-                if config.output_path is not None:
-                    # Resolve relative paths now so a later chdir can't
-                    # redirect staging or publication.
-                    final_output_path = config.output_path.absolute()
+                final_output_path = config.output_path
+                if final_output_path is not None:
                     if final_output_path.is_dir():
                         # os.replace() can't overwrite a directory; fail at
                         # start() instead of failing to save at stop().
@@ -417,23 +235,25 @@ class _AudioWorker:
                             os.strerror(errno.EISDIR),
                             str(final_output_path),
                         )
-                    temporary_output_path = final_output_path.parent / (
-                        f".{final_output_path.name}.{os.urandom(8).hex()}.tmp"
+                    # A random suffix keeps the name unique to this recording
+                    # so a rename or delete only affects this recording's file.
+                    partial_path = final_output_path.with_name(
+                        f"{final_output_path.name}.{os.urandom(4).hex()}.partial"
                     )
-                    # This temp file is renamed to the final path on stop, so
+                    # This file is renamed to the output path on stop, so
                     # open it with 0o666 (masked by umask) like a normal file
                     # rather than tempfile.mkstemp's 0o600.
                     fd = os.open(
-                        temporary_output_path,
+                        partial_path,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                         0o666,
                     )
                     stack.callback(
                         self._run_startup_cleanup,
-                        lambda: self._unlink_path(temporary_output_path),
+                        lambda: partial_path.unlink(missing_ok=True),
                         cleanup_failures,
                     )
-                    output_file = os.fdopen(fd, "wb")
+                    output_file = os.fdopen(fd, "wb", buffering=0)
                     stack.callback(
                         self._run_startup_cleanup,
                         output_file.close,
@@ -448,11 +268,6 @@ class _AudioWorker:
                         nchannels=stream_format.num_channels,
                         sampwidth=config.output_bits_per_sample // 8,
                         framerate=int(stream_format.sample_rate),
-                    )
-                    stack.callback(
-                        self._run_startup_cleanup,
-                        wav_file.close,
-                        cleanup_failures,
                     )
 
                     pcm_converter: PcmAudioConverter | None = None
@@ -480,8 +295,7 @@ class _AudioWorker:
                     state.output_file = output_file
                     state.wav_file = wav_file
                     state.pcm_converter = pcm_converter
-                    state.final_output_path = final_output_path
-                    state.temporary_output_path = temporary_output_path
+                    state.partial_file = _PartialFile(partial_path, final_output_path)
 
                 thread = threading.Thread(
                     target=self._worker_loop,
@@ -490,21 +304,11 @@ class _AudioWorker:
                     daemon=True,
                 )
                 state.thread = thread
-                stack.callback(
-                    self._run_startup_cleanup,
-                    lambda: self._forget_unstarted_thread(state),
-                    cleanup_failures,
-                )
-                self._state = state
                 thread.start()
+                self._state = state
 
                 stack.pop_all()
         except BaseException as exc:
-            if self._state is state:
-                try:
-                    self.stop(publish=False)
-                except BaseException as cleanup_exc:
-                    cleanup_failures.append(cleanup_exc)
             for cleanup_exc in cleanup_failures:
                 _add_secondary_failure(
                     exc,
@@ -512,11 +316,6 @@ class _AudioWorker:
                     cleanup_exc,
                 )
             raise
-
-    @staticmethod
-    def _unlink_path(path: Path) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
 
     @staticmethod
     def _run_startup_cleanup(
@@ -528,33 +327,6 @@ class _AudioWorker:
             action()
         except BaseException as exc:
             cleanup_failures.append(exc)
-
-    @staticmethod
-    def _forget_unstarted_thread(state: _WorkerState) -> None:
-        """Clear the thread reference after ``Thread.start()`` fails.
-
-        An unstarted thread cannot be joined by ``stop()``.
-        """
-        state.thread = None
-
-    def _discard_temporary_output(self, state: _WorkerState) -> OSError | None:
-        """Discard a temporary WAV file and return any cleanup failure."""
-        if state.temporary_output_path is None:
-            return None
-
-        try:
-            self._unlink_path(state.temporary_output_path)
-        except OSError as exc:
-            failure = _translate_exception(
-                OSError,
-                f"Failed to discard temporary WAV file: {exc}",
-                exc,
-            )
-            assert isinstance(failure, OSError)
-            return failure
-
-        state.temporary_output_path = None
-        return None
 
     def _worker_loop(
         self,
@@ -586,14 +358,9 @@ class _AudioWorker:
                             )
                         except BaseException as exc:
                             state.callback_failed = True
-                            state.failures.append(
-                                _translate_exception(
-                                    RuntimeError,
-                                    f"Audio buffer callback failed: {exc}",
-                                    exc,
-                                )
+                            self._record_failure(
+                                state, RuntimeError, "Audio buffer callback failed", exc
                             )
-                            self._mark_capture_invalid(state)
 
                     if state.wav_file is not None and not state.writer_failed:
                         try:
@@ -605,42 +372,25 @@ class _AudioWorker:
                             state.wav_file.writeframesraw(output_data)
                         except BaseException as exc:
                             state.writer_failed = True
-                            state.failures.append(
-                                _translate_exception(
-                                    OSError,
-                                    f"Failed to write WAV data: {exc}",
-                                    exc,
-                                )
+                            self._record_failure(
+                                state, OSError, "Failed to write WAV data", exc
                             )
-                            self._mark_capture_invalid(state)
                 finally:
                     state.pending_slots.release()
         except BaseException as exc:
-            state.failures.append(
-                _translate_exception(
-                    RuntimeError,
-                    f"Worker thread failed: {exc}",
-                    exc,
-                )
-            )
-            self._mark_capture_invalid(state)
+            self._record_failure(state, RuntimeError, "Worker thread failed", exc)
         finally:
             self._close_resources(state)
 
     def _close_resources(self, state: _WorkerState) -> None:
         """Close worker-owned resources and retain any failures."""
         if state.wav_file is not None:
+            assert state.partial_file is not None
+            state.partial_file.frame_count = state.wav_file.frame_count
             try:
                 state.wav_file.close()
             except BaseException as exc:
-                state.failures.append(
-                    _translate_exception(
-                        OSError,
-                        f"Failed to finalize temporary WAV file: {exc}",
-                        exc,
-                    )
-                )
-                self._mark_capture_invalid(state)
+                self._record_failure(state, OSError, "Failed to finalize WAV file", exc)
             finally:
                 state.wav_file = None
 
@@ -648,14 +398,7 @@ class _AudioWorker:
             try:
                 state.output_file.close()
             except BaseException as exc:
-                state.failures.append(
-                    _translate_exception(
-                        OSError,
-                        f"Failed to close temporary WAV file: {exc}",
-                        exc,
-                    )
-                )
-                self._mark_capture_invalid(state)
+                self._record_failure(state, OSError, "Failed to close WAV file", exc)
             finally:
                 state.output_file = None
 
@@ -663,13 +406,8 @@ class _AudioWorker:
             try:
                 state.pcm_converter.close()
             except BaseException as exc:
-                state.failures.append(
-                    _translate_exception(
-                        OSError,
-                        f"Failed to dispose PCM converter: {exc}",
-                        exc,
-                    )
+                self._record_failure(
+                    state, OSError, "Failed to dispose PCM converter", exc
                 )
-                self._mark_capture_invalid(state)
             finally:
                 state.pcm_converter = None

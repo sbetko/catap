@@ -12,7 +12,8 @@ callbacks, or waits on a worker thread.
 
 A Python drain thread reads the native ring and routes chunks to one worker
 thread per track. WAV writing and callbacks run outside the Core Audio
-real-time path.
+real-time path. The worker thread writes to an unbuffered file (`buffering=0`)
+as each buffer arrives so little audio is lost if the process is killed.
 
 If the native ring fills, `catap` drops the incoming buffer or callback group
 and fails the capture. `max_pending_buffers` controls native and worker queue
