@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import stat
 import struct
 import threading
@@ -29,7 +30,7 @@ def _make_worker(
     *,
     record_accepted_frames: Callable[[int], None] | None = None,
     record_dropped_frames: Callable[[int], None] | None = None,
-    consume_dropped_stats: Callable[[], tuple[int, int]] | None = None,
+    read_dropped_stats: Callable[[], tuple[int, int]] | None = None,
     capture_failure_event: threading.Event | None = None,
 ) -> worker_module._AudioWorker:
     worker = worker_module._AudioWorker(
@@ -43,10 +44,10 @@ def _make_worker(
             if record_dropped_frames is None
             else record_dropped_frames
         ),
-        consume_dropped_stats=(
-            (lambda: (0, 0)) if consume_dropped_stats is None else consume_dropped_stats
+        read_dropped_stats=(
+            (lambda: (0, 0)) if read_dropped_stats is None else read_dropped_stats
         ),
-        capture_failure_event=capture_failure_event,
+        capture_failure_event=capture_failure_event or threading.Event(),
     )
     _tracked_workers.append(worker)
     return worker
@@ -94,14 +95,21 @@ def _stop_leaked_workers() -> Iterator[None]:
         with contextlib.suppress(BaseException):
             thread = worker.thread
             if thread is not None and thread.is_alive():
-                worker.stop(publish=False)
+                worker.finish()
+
+
+def _finish(worker: worker_module._AudioWorker) -> Path:
+    """Finish a worker, assert no errors, and return its partial path."""
+    errors, file = worker.finish()
+    assert errors == []
+    assert file is not None
+    return file.partial_path
 
 
 def test_writer_streams_float_audio_to_wav(tmp_path) -> None:
-    output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     config = _make_worker_config(
-        output_path=output_path,
+        output_path=tmp_path / "recording.wav",
         sample_rate=48_000,
         num_channels=2,
         bits_per_sample=32,
@@ -112,9 +120,9 @@ def test_writer_streams_float_audio_to_wav(tmp_path) -> None:
     worker.start(config)
     data = struct.pack("<4f", 0.5, -0.5, 1.0, -1.0)
     assert enqueue_audio(worker, data, 2) is True
-    worker.stop()
+    path = _finish(worker)
 
-    with wave.open(str(output_path), "rb") as wav_file:
+    with wave.open(str(path), "rb") as wav_file:
         assert wav_file.getframerate() == 48_000
         assert wav_file.getnchannels() == 2
         assert wav_file.getsampwidth() == 2
@@ -124,10 +132,9 @@ def test_writer_streams_float_audio_to_wav(tmp_path) -> None:
 
 
 def test_writer_preserves_int16_audio(tmp_path) -> None:
-    output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     config = _make_worker_config(
-        output_path=output_path,
+        output_path=tmp_path / "recording.wav",
         sample_rate=44_100,
         num_channels=1,
         bits_per_sample=16,
@@ -136,9 +143,9 @@ def test_writer_preserves_int16_audio(tmp_path) -> None:
     worker.start(config)
     data = struct.pack("<3h", 100, -200, 300)
     assert enqueue_audio(worker, data, 3) is True
-    worker.stop()
+    path = _finish(worker)
 
-    with wave.open(str(output_path), "rb") as wav_file:
+    with wave.open(str(path), "rb") as wav_file:
         assert wav_file.getframerate() == 44_100
         assert wav_file.getnchannels() == 1
         assert wav_file.getsampwidth() == 2
@@ -155,7 +162,7 @@ def test_worker_queues_owned_audio_bytes_for_non_realtime_producers() -> None:
 
     assert enqueue_audio(worker, b"\x01\x02\x03\x04", 2, 123.5) is True
 
-    worker.stop()
+    assert worker.finish() == ([], None)
 
     assert len(seen) == 1
     assert seen[0].data == b"\x01\x02\x03\x04"
@@ -199,7 +206,7 @@ def test_worker_invokes_callback_off_thread() -> None:
     assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert callback_event.wait(timeout=1)
 
-    worker.stop()
+    assert worker.finish() == ([], None)
 
     assert callback_threads == ["catap-audio-worker"]
 
@@ -227,7 +234,7 @@ def test_worker_exposes_input_sample_time_and_reuses_stream_format() -> None:
         assert enqueue_audio(worker, payload, 1, 200.5) is True
 
     assert callback_event.wait(timeout=1)
-    worker.stop()
+    assert worker.finish() == ([], None)
 
     assert [buffer.data for buffer in received] == [
         b"\x01\x02\x03\x04",
@@ -249,7 +256,7 @@ def test_worker_thread_is_daemon() -> None:
     assert worker.thread is not None
     assert worker.thread.daemon is True
 
-    worker.stop()
+    assert worker.finish() == ([], None)
 
 
 @pytest.mark.parametrize(
@@ -257,24 +264,23 @@ def test_worker_thread_is_daemon() -> None:
     [(0o022, 0o644), (0o077, 0o600)],
     ids=["umask-022", "umask-077"],
 )
-def test_worker_publishes_new_file_with_umask_permissions(
+def test_worker_creates_its_file_with_umask_permissions(
     tmp_path, umask: int, expected_mode: int
 ) -> None:
-    # The staging file is renamed into place, so it should respect umask
+    # The partial file is renamed into place, so it should respect umask
     # like open() instead of getting mkstemp's 0o600 mode.
-    output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     previous_umask = os.umask(umask)
     try:
-        worker.start(_make_worker_config(output_path=output_path))
-        worker.stop()
+        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
+        path = _finish(worker)
     finally:
         os.umask(previous_umask)
 
-    assert stat.S_IMODE(output_path.stat().st_mode) == expected_mode
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
 
 
-def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
+def test_worker_copies_permissions_of_file_it_will_replace(tmp_path) -> None:
     # Overwriting an existing file should preserve its permissions.
     output_path = tmp_path / "recording.wav"
     output_path.touch()
@@ -282,13 +288,13 @@ def test_worker_keeps_permissions_of_file_it_replaces(tmp_path) -> None:
     worker = _make_worker()
 
     worker.start(_make_worker_config(output_path=output_path))
-    worker.stop()
+    path = _finish(worker)
 
-    assert stat.S_IMODE(output_path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
 def test_worker_start_rejects_directory_output_path(tmp_path) -> None:
-    # The staging file can't be renamed over a directory, so without this
+    # The partial file can't be renamed over a directory, so without this
     # check the failure wouldn't surface until stop().
     output_path = tmp_path / "recording.wav"
     output_path.mkdir()
@@ -308,101 +314,12 @@ def test_worker_rejects_double_start(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="Worker already started"):
         worker.start(config)
 
-    worker.stop()
+    _finish(worker)
 
 
-def test_worker_rejects_stop_from_callback_without_poisoning_state() -> None:
-    callback_finished = threading.Event()
-    stop_errors: list[RuntimeError] = []
-    worker = _make_worker()
-
-    def on_buffer(buffer: PublicAudioBuffer) -> None:
-        del buffer
-        try:
-            worker.stop()
-        except RuntimeError as exc:
-            stop_errors.append(exc)
-        finally:
-            callback_finished.set()
-
-    config = _make_worker_config(on_buffer=on_buffer)
-    worker.start(config)
-
-    assert enqueue_audio(worker, b"\x00\x01", 1)
-    assert callback_finished.wait(timeout=1)
-    assert len(stop_errors) == 1
-    assert "signal the owning thread" in str(stop_errors[0])
-    assert worker.thread is not None
-    assert worker.thread.is_alive()
-
-    worker.stop()
-    worker.start(config)
-    worker.stop()
-
-
-def test_worker_cleanup_rejection_cannot_publish_on_retry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output_path = tmp_path / "recording.wav"
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path))
-    assert enqueue_audio(worker, b"\x00\x01", 1)
-    real_discard = worker._discard_temporary_output
-    monkeypatch.setattr(
-        worker,
-        "_discard_temporary_output",
-        lambda state: OSError("temporary unlink failed"),
-    )
-
-    with pytest.raises(OSError, match="temporary unlink failed"):
-        worker.stop(publish=False)
-
-    assert worker.capture_is_invalid
-    assert worker.needs_cleanup
-    assert not output_path.exists()
-
-    monkeypatch.setattr(worker, "_discard_temporary_output", real_discard)
-    worker.stop()
-
-    assert not output_path.exists()
-    assert worker.needs_cleanup is False
-
-
-def test_worker_drop_rejection_cannot_publish_on_retry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output_path = tmp_path / "recording.wav"
-    dropped_stats = [(1, 2), (0, 0)]
-    worker = _make_worker(consume_dropped_stats=lambda: dropped_stats.pop(0))
-    worker.start(_make_worker_config(output_path=output_path))
-    assert enqueue_audio(worker, b"\x00\x01", 1)
-    real_discard = worker._discard_temporary_output
-    monkeypatch.setattr(
-        worker,
-        "_discard_temporary_output",
-        lambda state: OSError("temporary unlink failed"),
-    )
-
-    with pytest.raises(RuntimeError, match="Dropped 1 audio buffer"):
-        worker.stop()
-
-    assert worker.capture_is_invalid
-    assert worker.needs_cleanup
-    assert not output_path.exists()
-
-    monkeypatch.setattr(worker, "_discard_temporary_output", real_discard)
-    worker.stop()
-
-    assert not output_path.exists()
-    assert worker.needs_cleanup is False
-
-
-def test_stop_reports_dropped_audio_when_worker_queue_overflows() -> None:
+def test_finish_reports_dropped_audio_when_worker_queue_overflows() -> None:
     callback_started = threading.Event()
     allow_callback_to_finish = threading.Event()
-    capture_failure = threading.Event()
     dropped_frames: list[int] = []
 
     def on_buffer(buffer: PublicAudioBuffer) -> None:
@@ -412,8 +329,7 @@ def test_stop_reports_dropped_audio_when_worker_queue_overflows() -> None:
 
     worker = _make_worker(
         record_dropped_frames=dropped_frames.append,
-        consume_dropped_stats=lambda: (len(dropped_frames), sum(dropped_frames)),
-        capture_failure_event=capture_failure,
+        read_dropped_stats=lambda: (len(dropped_frames), sum(dropped_frames)),
     )
     config = _make_worker_config(on_buffer=on_buffer, max_pending_buffers=1)
     worker.start(config)
@@ -421,166 +337,43 @@ def test_stop_reports_dropped_audio_when_worker_queue_overflows() -> None:
     assert enqueue_audio(worker, b"\x00\x01", 1)
     assert callback_started.wait(timeout=1)
     assert not enqueue_audio(worker, b"\x02\x03", 2)
-    assert capture_failure.is_set()
 
     allow_callback_to_finish.set()
 
-    with pytest.raises(RuntimeError, match="Dropped 1 audio buffer") as exc_info:
-        worker.stop()
+    [error], _ = worker.finish()
 
-    assert "2 frame(s)" in str(exc_info.value)
+    assert type(error) is RuntimeError
+    assert str(error).startswith("Dropped 1 audio buffer(s) (2 frame(s))")
     assert config.max_pending_buffers == 1
 
 
-def test_drain_then_publish_writes_wav(tmp_path) -> None:
+def test_finish_returns_the_file_and_releases_the_worker(tmp_path) -> None:
     output_path = tmp_path / "recording.wav"
     worker = _make_worker()
-    worker.start(
-        _make_worker_config(
-            output_path=output_path,
-            sample_rate=44_100,
-            num_channels=1,
-            bits_per_sample=16,
-        )
+    config = _make_worker_config(
+        output_path=output_path, num_channels=1, bits_per_sample=16
     )
+    worker.start(config)
     data = struct.pack("<3h", 100, -200, 300)
     assert enqueue_audio(worker, data, 3) is True
-
-    assert worker.drain_and_collect() == []
-    assert worker.thread is None
     assert worker.needs_cleanup is True
 
-    worker.publish_staged_output()
-    worker.complete_published_output()
+    errors, file = worker.finish()
 
-    assert worker.needs_cleanup is False
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-    with wave.open(str(output_path), "rb") as wav_file:
-        samples = struct.unpack("<3h", wav_file.readframes(3))
-    assert samples == (100, -200, 300)
-
-
-def test_discard_output_removes_the_temporary_file(tmp_path) -> None:
-    output_path = tmp_path / "recording.wav"
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path))
-    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1) is True
-
-    assert worker.drain_and_collect() == []
-    worker.discard_output()
-
-    assert worker.needs_cleanup is False
-    assert not output_path.exists()
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_output_that_could_not_be_discarded_cannot_be_published(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _fail_unlink(path: Path) -> None:
-        del path
-        raise PermissionError("unlink denied")
-
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-    assert worker.drain_and_collect() == []
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker, "_unlink_path", _fail_unlink)
-        with pytest.raises(OSError, match="unlink denied") as exc_info:
-            worker.discard_output()
-
-    assert str(exc_info.value) == "Failed to discard temporary WAV file: unlink denied"
-    assert exc_info.value.__notes__ == ["Failed to finalize recording output"]
-    assert worker.needs_cleanup is True
-    with pytest.raises(RuntimeError, match="Cannot save worker output"):
-        worker.publish_staged_output()
-
-    worker.discard_output()
-
-    assert worker.needs_cleanup is False
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_drain_and_collect_reports_dropped_buffers(tmp_path) -> None:
-    worker = _make_worker(consume_dropped_stats=lambda: (2, 5))
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    errors = worker.drain_and_collect()
-
-    assert len(errors) == 1
-    assert isinstance(errors[0], RuntimeError)
-    assert "Dropped 2 audio buffer(s)" in str(errors[0])
-    assert "5 frame(s)" in str(errors[0])
-
-    worker.discard_output()
-    assert worker.needs_cleanup is False
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
-
-
-def test_discard_output_is_refused_before_the_worker_is_drained(tmp_path) -> None:
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
-
-    with pytest.raises(RuntimeError, match="must be drained before discarding"):
-        worker.discard_output()
-
-    assert worker.needs_cleanup is True
-    assert worker.drain_and_collect() == []
-    worker.discard_output()
-    assert worker.needs_cleanup is False
-
-
-def test_keep_staged_output_releases_the_worker_and_leaves_its_file(tmp_path) -> None:
-    output_path = tmp_path / "recording.wav"
-    worker = _make_worker()
-    worker.start(
-        _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
-    )
-    data = struct.pack("<3h", 100, -200, 300)
-    assert enqueue_audio(worker, data, 3) is True
-    staged_path = worker.staged_output_path
-    assert staged_path is not None
-
-    with pytest.raises(RuntimeError, match="must be drained before keeping"):
-        worker.keep_staged_output()
-
-    assert worker.drain_and_collect() == []
-    worker.keep_staged_output()
-
-    assert worker.needs_cleanup is False
-    assert worker.staged_output_path is None
-    assert list(tmp_path.iterdir()) == [staged_path]
-    with wave.open(str(staged_path), "rb") as wav_file:
+    assert errors == []
+    assert file is not None
+    assert file.final_path == output_path
+    assert file.frame_count == 3
+    assert re.fullmatch(r"recording\.wav\.[0-9a-f]{8}\.partial", file.partial_path.name)
+    assert list(tmp_path.iterdir()) == [file.partial_path]
+    with wave.open(str(file.partial_path), "rb") as wav_file:
         assert wav_file.readframes(3) == data
-
-
-@pytest.mark.parametrize(
-    "older", [None, b"older recording"], ids=["no-file", "older-file"]
-)
-def test_publish_staged_output_raises_when_the_staged_file_is_gone(
-    tmp_path, older: bytes | None
-) -> None:
-    output_path = tmp_path / "recording.wav"
-    if older is not None:
-        output_path.write_bytes(older)
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path))
-    assert worker.drain_and_collect() == []
-    staged_path = worker.staged_output_path
-    assert staged_path is not None
-    staged_path.unlink()
-
-    with pytest.raises(FileNotFoundError) as exc_info:
-        worker.publish_staged_output()
-
-    assert exc_info.value.filename == str(staged_path)
-    worker.keep_staged_output()
     assert worker.needs_cleanup is False
-    assert [path.read_bytes() for path in tmp_path.iterdir()] == (
-        [] if older is None else [older]
-    )
+    assert worker.finish() == ([], None)
+
+    # The worker can run again, and does not reuse the first file.
+    worker.start(config)
+    assert _finish(worker) != file.partial_path
 
 
 def test_start_worker_failure_closes_resources_without_join(
@@ -625,10 +418,10 @@ def test_start_worker_failure_closes_resources_without_join(
     assert worker.output_file is None
     assert worker.wav_file is None
     assert worker.pcm_converter is None
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_worker_start_preserves_primary_when_temp_unlink_fails(
+def test_worker_start_preserves_primary_when_unlink_fails(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -636,31 +429,32 @@ def test_worker_start_preserves_primary_when_temp_unlink_fails(
     real_fdopen = os.fdopen
     worker = _make_worker()
 
-    def _record_fdopen(fd: int, mode: str) -> Any:
+    def _record_fdopen(fd: int, mode: str, *, buffering: int) -> Any:
         opened_fds.append(fd)
-        return real_fdopen(fd, mode)
+        return real_fdopen(fd, mode, buffering=buffering)
 
     def _fail_converter(*formats: object) -> Any:
         del formats
         raise OSError("Failed to create AudioConverter: status -50")
 
-    def _fail_unlink(path: Path) -> None:
-        del path
+    def _fail_unlink(path: Path, missing_ok: bool = False) -> None:
+        del path, missing_ok
         raise PermissionError("startup unlink denied")
 
     monkeypatch.setattr(worker_module.os, "fdopen", _record_fdopen)
     monkeypatch.setattr(worker_module, "PcmAudioConverter", _fail_converter)
-    monkeypatch.setattr(worker, "_unlink_path", _fail_unlink)
 
-    with pytest.raises(OSError, match="Failed to create AudioConverter") as exc_info:
-        worker.start(
-            _make_worker_config(
-                output_path=tmp_path / "recording.wav",
-                bits_per_sample=32,
-                output_bits_per_sample=16,
-                convert_float_output=True,
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _fail_unlink)
+        with pytest.raises(OSError, match="Failed to create Audio") as exc_info:
+            worker.start(
+                _make_worker_config(
+                    output_path=tmp_path / "recording.wav",
+                    bits_per_sample=32,
+                    output_bits_per_sample=16,
+                    convert_float_output=True,
+                )
             )
-        )
 
     assert len(opened_fds) == 1
     with pytest.raises(OSError, match="Bad file descriptor"):
@@ -670,17 +464,14 @@ def test_worker_start_preserves_primary_when_temp_unlink_fails(
         and "startup unlink denied" in note
         for note in exc_info.value.__notes__
     )
-
-    temporary_files = list(tmp_path.glob(".recording.wav.*.tmp"))
-    assert len(temporary_files) == 1
-    temporary_files[0].unlink()
+    assert worker.needs_cleanup is False
+    assert len(list(tmp_path.glob("recording.wav.*.partial"))) == 1
 
 
-def test_worker_records_system_exit_from_callback_and_discards_output(
+def test_worker_keeps_writing_after_system_exit_from_callback(
     tmp_path,
 ) -> None:
     callback_seen = threading.Event()
-    output_path = tmp_path / "recording.wav"
 
     def on_buffer(buffer: PublicAudioBuffer) -> None:
         del buffer
@@ -688,31 +479,31 @@ def test_worker_records_system_exit_from_callback_and_discards_output(
         raise SystemExit("callback requested exit")
 
     worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path, on_buffer=on_buffer))
+    worker.start(
+        _make_worker_config(output_path=tmp_path / "recording.wav", on_buffer=on_buffer)
+    )
 
     assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
     assert callback_seen.wait(timeout=1)
+    assert enqueue_audio(worker, b"\x04\x05\x06\x07", 1)
 
-    with pytest.raises(
-        RuntimeError,
-        match="Audio buffer callback failed: callback requested exit",
-    ) as exc_info:
-        worker.stop()
+    [error], file = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, SystemExit)
-    assert not output_path.exists()
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    assert type(error) is RuntimeError
+    assert str(error) == "Audio buffer callback failed: callback requested exit"
+    assert isinstance(error.__cause__, SystemExit)
+    assert file is not None
+    assert file.frame_count == 2
 
 
-def test_worker_records_keyboard_interrupt_from_converter_and_discards_output(
+def test_worker_records_keyboard_interrupt_from_converter(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    output_path = tmp_path / "recording.wav"
     worker = _make_worker()
     worker.start(
         _make_worker_config(
-            output_path=output_path,
+            output_path=tmp_path / "recording.wav",
             sample_rate=48_000,
             bits_per_sample=32,
             output_bits_per_sample=16,
@@ -729,18 +520,16 @@ def test_worker_records_keyboard_interrupt_from_converter_and_discards_output(
     monkeypatch.setattr(converter, "convert", _interrupt_conversion)
     assert enqueue_audio(worker, struct.pack("<2f", 0.5, -0.5), 1)
 
-    with pytest.raises(
-        OSError,
-        match="Failed to write WAV data: conversion interrupted",
-    ) as exc_info:
-        worker.stop()
+    [error], file = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, KeyboardInterrupt)
-    assert not output_path.exists()
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    assert type(error) is OSError
+    assert str(error) == "Failed to write WAV data: conversion interrupted"
+    assert isinstance(error.__cause__, KeyboardInterrupt)
+    assert file is not None
+    assert file.frame_count == 0
 
 
-def test_stop_preserves_callback_failure_cause() -> None:
+def test_callback_failure_wakes_owner_and_keeps_its_cause() -> None:
     callback_seen = threading.Event()
     capture_failure = threading.Event()
 
@@ -757,17 +546,11 @@ def test_stop_preserves_callback_failure_cause() -> None:
     assert callback_seen.wait(timeout=1)
     assert capture_failure.wait(timeout=1)
 
-    with pytest.raises(
-        RuntimeError,
-        match="Audio buffer callback failed: boom",
-    ) as exc_info:
-        worker.stop()
+    [error], _ = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, ValueError)
-    assert any(
-        "Failed to finalize recording output" in note
-        for note in exc_info.value.__notes__
-    )
+    assert type(error) is RuntimeError
+    assert str(error) == "Audio buffer callback failed: boom"
+    assert isinstance(error.__cause__, ValueError)
 
 
 def test_unexpected_worker_failure_wakes_owner_and_is_retained() -> None:
@@ -786,21 +569,21 @@ def test_unexpected_worker_failure_wakes_owner_and_is_retained() -> None:
     assert enqueue_audio(worker, b"\x01\x02", 1) is True
     assert capture_failure.wait(timeout=1)
 
-    with pytest.raises(RuntimeError, match="Worker thread failed") as exc_info:
-        worker.stop()
+    [error], _ = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, SystemExit)
+    assert type(error) is RuntimeError
+    assert str(error).startswith("Worker thread failed: ")
+    assert isinstance(error.__cause__, SystemExit)
 
 
-def test_stop_preserves_write_failure_cause(
+def test_write_failure_wakes_owner_and_keeps_its_cause(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    output_path = tmp_path / "recording.wav"
     capture_failure = threading.Event()
     worker = _make_worker(capture_failure_event=capture_failure)
     config = _make_worker_config(
-        output_path=output_path,
+        output_path=tmp_path / "recording.wav",
         sample_rate=48_000,
         num_channels=2,
         bits_per_sample=32,
@@ -820,160 +603,14 @@ def test_stop_preserves_write_failure_cause(
     assert enqueue_audio(worker, data, 2) is True
     assert capture_failure.wait(timeout=1)
 
-    with pytest.raises(
-        OSError,
-        match="Failed to write WAV data: disk full",
-    ) as exc_info:
-        worker.stop()
+    [error], _ = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, ValueError)
-    assert any(
-        "Failed to finalize recording output" in note
-        for note in exc_info.value.__notes__
-    )
-    assert not output_path.exists()
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    assert type(error) is OSError
+    assert str(error) == "Failed to write WAV data: disk full"
+    assert isinstance(error.__cause__, ValueError)
 
 
-def test_publish_failure_keeps_the_staged_file_and_the_existing_output(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output_path = tmp_path / "recording.wav"
-    output_path.write_bytes(b"existing audio")
-    worker = _make_worker()
-    worker.start(
-        _make_worker_config(output_path=output_path, num_channels=1, bits_per_sample=16)
-    )
-    data = struct.pack("<3h", 100, -200, 300)
-    assert enqueue_audio(worker, data, 3) is True
-
-    def _fail_replace(source: Path, target: Path) -> Path:
-        del source, target
-        raise PermissionError("publish denied")
-
-    monkeypatch.setattr(Path, "replace", _fail_replace)
-
-    with pytest.raises(OSError, match="publish denied") as exc_info:
-        worker.stop()
-
-    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
-    assert str(exc_info.value) == (
-        f"Failed to save the recording to {output_path}: publish denied. "
-        f"The recorded audio was kept in {staged_path}"
-    )
-    assert isinstance(exc_info.value.__cause__, PermissionError)
-    assert worker.needs_cleanup is False
-    assert output_path.read_bytes() == b"existing audio"
-    with wave.open(str(staged_path), "rb") as wav_file:
-        assert wav_file.readframes(3) == data
-
-
-def test_publish_failure_does_not_claim_a_staged_file_that_is_gone(tmp_path) -> None:
-    output_path = tmp_path / "recording.wav"
-    output_path.write_bytes(b"existing audio")
-    worker = _make_worker()
-    worker.start(_make_worker_config(output_path=output_path))
-    (staged_path,) = tmp_path.glob(".recording.wav.*.tmp")
-    staged_path.unlink()
-
-    with pytest.raises(OSError, match=r"^Failed to save the recording to ") as exc_info:
-        worker.stop()
-
-    cause = exc_info.value.__cause__
-    assert isinstance(cause, FileNotFoundError)
-    assert cause.filename == str(staged_path)
-    assert str(exc_info.value) == (
-        f"Failed to save the recording to {output_path}: {cause}"
-    )
-    assert worker.needs_cleanup is False
-    assert output_path.read_bytes() == b"existing audio"
-    assert list(tmp_path.iterdir()) == [output_path]
-
-
-def test_temp_discard_failure_does_not_mask_callback_failure(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    callback_seen = threading.Event()
-
-    def on_buffer(buffer: PublicAudioBuffer) -> None:
-        del buffer
-        callback_seen.set()
-        raise ValueError("callback boom")
-
-    worker = _make_worker()
-    worker.start(
-        _make_worker_config(
-            output_path=tmp_path / "recording.wav",
-            on_buffer=on_buffer,
-        )
-    )
-
-    def _fail_unlink(path: Path) -> None:
-        del path
-        raise PermissionError("unlink denied")
-
-    monkeypatch.setattr(worker, "_unlink_path", _fail_unlink)
-    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
-    assert callback_seen.wait(timeout=1)
-
-    with pytest.raises(
-        RuntimeError,
-        match="Audio buffer callback failed: callback boom",
-    ) as exc_info:
-        worker.stop()
-
-    assert isinstance(exc_info.value.__cause__, ValueError)
-    assert any(
-        "Failed to discard temporary WAV file: unlink denied" in note
-        for note in exc_info.value.__notes__
-    )
-
-    temporary_files = list(tmp_path.glob(".recording.wav.*.tmp"))
-    assert len(temporary_files) == 1
-    temporary_files[0].unlink()
-
-
-def test_retried_stop_raises_nothing_once_it_has_discarded_the_temporary_file(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    callback_seen = threading.Event()
-
-    def on_buffer(buffer: PublicAudioBuffer) -> None:
-        del buffer
-        callback_seen.set()
-        raise ValueError("callback boom")
-
-    def _fail_unlink(path: Path) -> None:
-        del path
-        raise PermissionError("unlink denied")
-
-    worker = _make_worker()
-    worker.start(
-        _make_worker_config(output_path=tmp_path / "recording.wav", on_buffer=on_buffer)
-    )
-    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
-    assert callback_seen.wait(timeout=1)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worker, "_unlink_path", _fail_unlink)
-        with pytest.raises(RuntimeError, match="callback boom") as exc_info:
-            worker.stop()
-    notes = list(exc_info.value.__notes__)
-    assert worker.needs_cleanup is True
-
-    # The first stop() reported the callback's failure. This one has only the
-    # temporary file to delete.
-    worker.stop()
-
-    assert worker.needs_cleanup is False
-    assert exc_info.value.__notes__ == notes
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_stop_preserves_finalize_failure_cause(
+def test_file_whose_header_cannot_be_finalized_still_counts_its_frames(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -983,20 +620,17 @@ def test_stop_preserves_finalize_failure_cause(
 
     assert worker.wav_file is not None
     wav_file = worker.wav_file
+    assert enqueue_audio(worker, bytes(8), 2) is True
 
     def _fail_close() -> None:
         raise ValueError("close failed")
 
     monkeypatch.setattr(wav_file, "close", _fail_close)
 
-    with pytest.raises(
-        OSError,
-        match="Failed to finalize temporary WAV file: close failed",
-    ) as exc_info:
-        worker.stop()
+    [error], file = worker.finish()
 
-    assert isinstance(exc_info.value.__cause__, ValueError)
-    assert any(
-        "Failed to finalize recording output" in note
-        for note in exc_info.value.__notes__
-    )
+    assert type(error) is OSError
+    assert str(error) == "Failed to finalize WAV file: close failed"
+    assert isinstance(error.__cause__, ValueError)
+    assert file is not None
+    assert file.frame_count == 2

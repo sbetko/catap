@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- `stop()` no longer deletes the audio of a failed recording. When a capture
+  fails (dropped buffers, a vanished tap, a format change, a full disk, or an
+  exception in `on_buffer`), any recorded audio is kept beside the output path
+  in a partial file named like `meeting.wav.3f9a2c1b.partial`, and the error
+  ends with `The recorded audio was kept in <file>`. Multitrack recordings keep
+  every track that recorded audio and delete tracks with none. Existing output
+  files are left untouched. `catap` does not delete kept partial files later,
+  so programs that record to scratch paths may need to delete them after a
+  failure.
+- Recordings are now visible from the start under that `.partial` name instead
+  of a hidden `.tmp` file. A full disk or a killed process leaves a readable
+  file with the audio written so far. If the process was killed, FFmpeg reads
+  it to the end, while Core Audio and `soundfile` stop at 4 GiB. Previously,
+  it appeared empty.
+- When the audio device can't be stopped, `stop()` now still drains audio
+  waiting in the native ring to the partial file and `on_buffer`. The recording
+  still fails.
+- `needs_cleanup` no longer stays `True` when deleting an unused partial file
+  fails. The error is reported once.
+- `capture_failed` now stays `False` after a failed `start()`. Previously it
+  depended on how far `start()` got.
+- Capture failures no longer end with `; discarding output`. `Failed to
+  finalize temporary WAV file` and `Failed to close temporary WAV file` are now
+  `Failed to finalize WAV file` and `Failed to close WAV file`, and `Failed to
+  discard temporary WAV file` is now `Failed to delete unused partial file`.
+
 ## [0.7.0] - 2026-12-22
 
 - `import catap` now imports `catap.events` explicitly and lists `events` in

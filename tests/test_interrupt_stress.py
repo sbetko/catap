@@ -68,8 +68,8 @@ def _summary(case: str, window: float, trials: list[_Trial]) -> str:
 
     ``published`` counts trials that replaced every output file, ``recording``
     trials still recording right after the interrupted call, ``close()``
-    trials that needed ``close()`` to finish cleanup, and ``staging`` trials
-    that left hidden files next to the output path.
+    trials that needed ``close()`` to finish cleanup, and ``leftovers`` trials
+    that left other files beside the output path.
     """
     landed = [trial for trial in trials if trial["landed"]]
 
@@ -84,7 +84,7 @@ def _summary(case: str, window: float, trials: list[_Trial]) -> str:
         f"  published {count(_published)}"
         f"  recording {count(lambda trial: trial['recording_after_call'])}"
         f"  close() {count(lambda trial: trial['close_calls'] > 0)}"
-        f"  staging {count(lambda trial: bool(trial['staging']))}"
+        f"  leftovers {count(lambda trial: bool(trial['leftovers']))}"
         f"  other exceptions {', '.join(sorted(other)) or '-'}"
     )
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import io
 import os
 import re
 import struct
 import subprocess
+import threading
 import wave
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -59,9 +63,6 @@ class _PayloadCountingFile:
 
     def tell(self) -> int:
         return self.position
-
-    def flush(self) -> None:
-        pass
 
     def close(self) -> None:
         self.closed = True
@@ -203,6 +204,66 @@ def test_second_close_does_nothing(tmp_path: Path) -> None:
         assert file.tell() == closed_size
 
 
+def _read_all_frames(path: Path) -> bytes:
+    with wave.open(str(path), "rb") as wav_file:
+        return wav_file.readframes(wav_file.getnframes())
+
+
+def test_unfinished_file_can_be_read_to_its_end(tmp_path: Path) -> None:
+    path = tmp_path / "killed.wav"
+    payload = bytes(index % 251 for index in range(4 * 480))
+
+    with path.open("wb", buffering=0) as file:
+        writer = _WavWriter(file, nchannels=2, sampwidth=2, framerate=48_000)
+        writer.writeframesraw(payload)
+
+        # Nothing has called close(), as when the process is killed.
+        assert _read_all_frames(path) == payload
+
+
+class _FullDisk(io.FileIO):
+    """Unbuffered file on a disk with room for ``capacity`` bytes.
+
+    Like a real full disk, it takes what fits, refuses the rest, and still
+    allows writes over bytes already in the file.
+    """
+
+    capacity: int
+
+    def write(self, data: Any) -> int:
+        room = self.capacity - self.tell()
+        if room <= 0:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return super().write(memoryview(data).cast("B")[:room])
+
+
+@pytest.mark.parametrize("torn_bytes", [0, 1, 2])
+def test_full_disk_leaves_every_whole_frame_readable(
+    tmp_path: Path, torn_bytes: int
+) -> None:
+    path = tmp_path / "full.wav"
+    # 24-bit mono gives an odd data size, so close() also tries to write a pad
+    # byte (which fails with ENOSPC when torn_bytes is 0).
+    payload = bytes(range(1, 31))
+    whole_frames = 7
+
+    with _FullDisk(path, "wb") as file:
+        file.capacity = _HEADER_SIZE + 3 * whole_frames + torn_bytes
+        writer = _WavWriter(
+            cast(BinaryIO, file), nchannels=1, sampwidth=3, framerate=48_000
+        )
+        writer.writeframesraw(payload[:3])
+        with pytest.raises(OSError, match="No space left on device"):
+            writer.writeframesraw(payload[3:])
+        assert writer.frame_count == whole_frames
+        with contextlib.suppress(OSError):
+            writer.close()
+
+    assert _read_all_frames(path) == payload[: 3 * whole_frames]
+    data_header = path.read_bytes()[_HEADER_SIZE - 8 : _HEADER_SIZE]
+    assert data_header == b"data" + struct.pack("<I", 3 * whole_frames)
+
+
 def test_recording_past_4_gib_is_written_as_rf64() -> None:
     # 6 h 12 m 50 s of 48 kHz stereo 16-bit audio, just past the WAV limit.
     data_size = 192_000 * (6 * 3600 + 12 * 60 + 50)
@@ -255,15 +316,14 @@ def test_smallest_rf64_payload_is_promoted_and_padded() -> None:
     assert file.read_kept(72, 80) == b"data" + struct.pack("<I", _U32_MAX)
 
 
-def test_worker_publishes_recording_past_4_gib(
+def test_worker_writes_recording_past_4_gib(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    output_path = tmp_path / "recording.wav"
     counting_file = _PayloadCountingFile()
 
-    def _counting_fdopen(fd: int, mode: str) -> Any:
-        assert mode == "wb"
+    def _counting_fdopen(fd: int, mode: str, *, buffering: int) -> Any:
+        assert (mode, buffering) == ("wb", 0)
         os.close(fd)
         return counting_file
 
@@ -271,11 +331,12 @@ def test_worker_publishes_recording_past_4_gib(
     worker = worker_module._AudioWorker(
         record_accepted_frames=lambda num_frames: None,
         record_dropped_frames=lambda num_frames: None,
-        consume_dropped_stats=lambda: (0, 0),
+        read_dropped_stats=lambda: (0, 0),
+        capture_failure_event=threading.Event(),
     )
     worker.start(
         worker_module._WorkerConfig(
-            output_path=output_path,
+            output_path=tmp_path / "recording.wav",
             on_buffer=None,
             max_pending_buffers=256,
             stream_format=AudioStreamFormat(
@@ -294,11 +355,12 @@ def test_worker_publishes_recording_past_4_gib(
     for _ in range(chunk_count):
         assert enqueue_audio(worker, chunk, len(chunk) // 4)
 
-    worker.stop()
+    errors, file = worker.finish()
 
     data_size = chunk_count * len(chunk)
-    assert output_path.exists()
-    assert list(tmp_path.glob(".recording.wav.*.tmp")) == []
+    assert errors == []
+    assert file is not None
+    assert file.frame_count == data_size // 4
     assert counting_file.closed
     assert counting_file.read_kept(0, 4) == b"RF64"
     assert counting_file.read_kept(12, 48) == b"ds64" + struct.pack(

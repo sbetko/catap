@@ -120,7 +120,11 @@ def test_exit_reports_a_stop_that_fails(tmp_path: Path, exit_threads: bool) -> N
 
     assert result.returncode == 0, result.stderr
     assert "Tap 123 stream format changed during capture" in result.stderr
-    assert list(tmp_path.iterdir()) == []
+    (kept_path,) = tmp_path.iterdir()
+    assert kept_path.suffix == ".partial"
+    assert f"The recorded audio was kept in {kept_path}\n" in result.stderr
+    with wave.open(str(kept_path), "rb") as wav_file:
+        assert wav_file.getnframes() == _FRAME_COUNT
 
 
 def test_exit_waits_for_stop_running_on_another_thread(tmp_path: Path) -> None:
@@ -159,7 +163,12 @@ def test_exit_gives_up_on_stop_blocked_by_callback(tmp_path: Path) -> None:
     result = _run_child("single", "hang", tmp_path, exit_threads=True)
 
     assert result.returncode >= 0, result.stderr
-    assert "1 recording was still stopping at exit" in result.stderr
+    assert (
+        "1 recording was still stopping at exit and may not have been saved. "
+        "Look for a .partial file beside the output path."
+    ) in result.stderr
+    (partial_path,) = tmp_path.iterdir()
+    assert partial_path.suffix == ".partial"
 
 
 @_needs_exit_threads

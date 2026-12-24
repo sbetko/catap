@@ -12,7 +12,7 @@ SCENARIO is:
 - ``end``: exit normally.
 - ``raise``: exit with an uncaught exception.
 - ``dropped``: drop every reference to the recorders, then exit.
-- ``fail``: change the tap format so stop() fails and discards the output.
+- ``fail``: change the tap format so stop() fails and keeps the audio.
 - ``hang``: block forever in the first recorder's buffer callback.
 - ``stopping``: exit while another thread is inside stop().
 - ``starting``: exit while another thread is inside start() (no frames fed).

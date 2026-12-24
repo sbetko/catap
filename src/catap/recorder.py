@@ -64,8 +64,8 @@ class AudioRecorder:
 
     If ``needs_cleanup`` is still true after ``stop()`` or ``close()``, the
     recorder still holds resources it could not safely release (such as a Core
-    Audio object, drain thread, or temporary file). Call ``close()`` again to
-    retry cleanup, and destroy the tap only once cleanup succeeds: a tap with
+    Audio object or the drain thread). Call ``close()`` again to retry
+    cleanup, and destroy the tap only once cleanup succeeds: a tap with
     mute enabled keeps its process muted for as long as the tap exists. The
     higher-level ``RecordingSession`` implements this retry contract
     automatically.
@@ -173,13 +173,14 @@ class AudioRecorder:
         If this method raises while ``needs_cleanup`` is still true, call it
         again to retry the failed cleanup.
 
-        If the recording cannot be moved to ``output_path``, its temporary
-        file stays beside ``output_path`` and the error gives its path.
+        If the capture failed and recorded audio, or if the recording cannot
+        be saved to ``output_path``, the partial file is kept beside
+        ``output_path`` and the error gives its path.
 
         Raises:
-            OSError: If Core Audio cleanup fails or the recording cannot be
-                moved to ``output_path``
-            RuntimeError: If not recording, or the capture must be discarded
+            OSError: If the capture or Core Audio cleanup failed, or the
+                recording cannot be moved to ``output_path``
+            RuntimeError: If not recording, or the capture failed
         """
         self._core.stop()
 
@@ -193,8 +194,8 @@ class AudioRecorder:
         """True when the recorder still holds resources from a failed cleanup.
 
         A failed ``start()``, ``stop()``, or ``close()`` can leave behind a
-        Core Audio object, drain thread, or temporary file. Call ``stop()``
-        or ``close()`` again to retry; ``start()`` is refused until then.
+        Core Audio object or the drain thread. Call ``stop()`` or ``close()``
+        again to retry. ``start()`` is refused until then.
         False while recording (use ``is_recording`` for capture state).
         """
         return self._core.needs_cleanup
@@ -213,9 +214,9 @@ class AudioRecorder:
         """Wait until an asynchronous capture failure is detected.
 
         This method only waits for the passive failure signal. It never stops
-        or cleans up the recorder; the owning thread must still call
-        :meth:`stop`, which reports the detailed failure and discards unsafe
-        output.
+        or cleans up the recorder. The owning thread must still call
+        :meth:`stop`, which reports the detailed failure and where any
+        recorded audio was kept.
         """
         return self._core.wait_for_capture_failure(timeout)
 
