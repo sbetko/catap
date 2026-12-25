@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
 - When the audio device can't be stopped, `stop()` now still drains audio
   waiting in the native ring to the partial file and `on_buffer`. The recording
   still fails.
+- When a second Ctrl-C abandons `stop()`, `close()`, or `start()` on its helper
+  thread and the process then exits, interpreter shutdown now waits up to 30
+  seconds in total for the helper thread to finish and print any error.
+  Previously, the error could be lost, and Python occasionally aborted.
 - `needs_cleanup` no longer stays `True` when deleting an unused partial file
   fails. The error is reported once.
 - `capture_failed` now stays `False` after a failed `start()`. Previously it

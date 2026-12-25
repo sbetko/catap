@@ -16,7 +16,7 @@ import sys
 import threading
 from collections.abc import Callable
 
-from catap._recording_support import _add_secondary_failure
+from catap._recording_support import _HELPER_THREAD_NAME, _add_secondary_failure
 
 
 class _Job:
@@ -72,7 +72,7 @@ def _start_helper_thread(job: _Job) -> None:
     """Start a helper thread for ``job``, or run inline if a thread cannot start."""
     # A daemon thread, so a call stuck behind a callback that never returns
     # can't keep the interpreter from exiting.
-    thread = threading.Thread(target=job.run, name="catap-lifecycle", daemon=True)
+    thread = threading.Thread(target=job.run, name=_HELPER_THREAD_NAME, daemon=True)
     handled = sys.exception()
     try:
         thread.start()
