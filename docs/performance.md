@@ -8,7 +8,10 @@ byte size, and group frame alignment, then copies the audio into a
 preallocated single-producer/single-consumer ring (one chunk per single-track
 callback, or an atomic group for multitrack), updates its counters, and
 returns. It never runs Python, allocates memory, writes files, invokes user
-callbacks, or waits on a worker thread.
+callbacks, or waits on a worker thread. Recent versions of Clang enforce this
+at build time. The IOProc is marked `__attribute__((nonblocking))` with
+`-Wfunction-effects` as an error, so allocating, locking, or calling an
+unverified function fails the build.
 
 `catap` pre-faults the start of every ring slot when recording starts so the
 IOProc takes no page faults on first use. This covers callbacks up to 512

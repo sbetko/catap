@@ -6,6 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Fail the build if the IOProc or any callee could allocate, lock, or call a
+ * function Clang cannot verify as nonblocking. Compilers without the attribute
+ * skip the check. */
+#if defined(__has_attribute)
+#if __has_attribute(nonblocking)
+#pragma clang diagnostic error "-Wfunction-effects"
+#define CATAP_NONBLOCKING __attribute__((nonblocking))
+#endif
+#endif
+#ifndef CATAP_NONBLOCKING
+#define CATAP_NONBLOCKING
+#endif
+
 typedef struct catap_audio_slot {
     uint8_t *data;
     catap_audio_chunk_info_t info;
@@ -441,7 +454,7 @@ OSStatus catap_recorder_io_proc(
     AudioBufferList *output_data,
     const AudioTimeStamp *output_time,
     void *client_data
-) {
+) CATAP_NONBLOCKING {
     (void)device;
     (void)now;
     (void)output_data;

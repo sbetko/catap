@@ -145,6 +145,75 @@ def test_io_proc_takes_no_page_fault_on_a_new_ring(
     assert faults < _FAULT_SLOTS // 4
 
 
+@pytest.mark.parametrize(
+    ("statement", "offender"),
+    [
+        ("free(malloc(4));", "malloc"),
+        ("pthread_mutex_lock(&lock);", "pthread_mutex_lock"),
+        ("callback();", "callback"),
+    ],
+    ids=["allocates", "locks", "calls-back"],
+)
+def test_io_proc_that_could_block_does_not_compile(
+    tmp_path: Path, statement: str, offender: str
+) -> None:
+    native = Path(__file__).resolve().parents[1] / "native" / "catap_coreaudio"
+    source = (native / "src" / "catap_coreaudio.c").read_text()
+    broken = tmp_path / "catap_coreaudio.c"
+
+    def compile_with(added: str) -> subprocess.CompletedProcess[str]:
+        # The IOProc calls this function for each buffer.
+        head, name, body = source.partition("static void catap_audio_ring_fill_slot(")
+        parameters, brace, rest = body.partition(") {\n")
+        assert name
+        assert brace
+        broken.write_text(
+            "#include <pthread.h>\n"
+            "extern pthread_mutex_t lock;\n"
+            "extern void (*callback)(void);\n"
+            f"{head}{name}{parameters}{brace}{added}\n{rest}"
+        )
+        return subprocess.run(
+            [
+                "cc",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                "-I",
+                str(native / "include"),
+                str(broken),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    unchanged = compile_with("")
+    assert unchanged.returncode == 0, unchanged.stderr
+    # Clang 19 accepts the attribute without checking the function.
+    probe = subprocess.run(
+        ["cc", "-Werror=function-effects", "-fsyntax-only", "-xc", "-"],
+        input=(
+            "void f(void);\n"
+            "void g(void) __attribute__((nonblocking));\n"
+            "void g(void) __attribute__((nonblocking)) { f(); }\n"
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "-Wfunction-effects" not in probe.stderr:
+        pytest.skip("this compiler does not check nonblocking functions")
+
+    result = compile_with(statement)
+
+    assert result.returncode != 0
+    assert "-Wfunction-effects" in result.stderr
+    assert offender in result.stderr
+
+
 def test_editable_build_generates_bundled_native_library(tmp_path: Path) -> None:
     project_root = Path(__file__).resolve().parents[1]
     editable_project = tmp_path / "editable-project"
