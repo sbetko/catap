@@ -114,9 +114,12 @@ def test_exit_saves_two_recordings_left_running(tmp_path: Path) -> None:
     _assert_saved(result, tmp_path, ["recording-0.wav", "recording-1.wav"])
 
 
+@pytest.mark.parametrize("scenario", ["fail", "abandoned"])
 @pytest.mark.parametrize("exit_threads", [False, True])
-def test_exit_reports_a_stop_that_fails(tmp_path: Path, exit_threads: bool) -> None:
-    result = _run_child("single", "fail", tmp_path, exit_threads=exit_threads)
+def test_exit_reports_a_stop_that_fails(
+    tmp_path: Path, scenario: str, exit_threads: bool
+) -> None:
+    result = _run_child("single", scenario, tmp_path, exit_threads=exit_threads)
 
     assert result.returncode == 0, result.stderr
     assert "Tap 123 stream format changed during capture" in result.stderr
@@ -194,6 +197,19 @@ class _IdleRecorder:
     def stop(self) -> None:
         self.stop_calls += 1
         self._lifecycle_state = "idle"
+
+
+def test_exit_hook_skips_a_helper_thread_that_never_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(support_module, "_exit_stop_begun", False)
+    monkeypatch.setattr(support_module, "_EXIT_STOP_RECORDERS", weakref.WeakSet())
+    # Ctrl-C during Thread.start() can leave an unstarted thread in
+    # threading.enumerate().
+    helper = threading.Thread(name=support_module._HELPER_THREAD_NAME)
+    monkeypatch.setattr(threading, "enumerate", lambda: [helper])
+
+    support_module._stop_live_recorders_at_exit()
 
 
 def test_exit_hook_waits_for_a_start_that_is_claiming_its_recorder(

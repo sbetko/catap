@@ -69,6 +69,8 @@ def _run_native_drain_loop(
         done_event.set()
 
 
+# Shared with _shield.py so the exit hook can find and join helper threads.
+_HELPER_THREAD_NAME = "catap-lifecycle"
 # Total time the interpreter-exit hook waits for live recorders to stop.
 _EXIT_STOP_TIMEOUT_SECONDS = 30.0
 _EXIT_STOP_RETRY_INTERVAL_SECONDS = 0.01
@@ -178,6 +180,13 @@ def _stop_live_recorders_at_exit() -> None:
         _stop_recorder_at_exit(recorder)
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
+    # Wait for helper threads abandoned by a second Ctrl-C so they can finish
+    # cleanup and print any error after the recorder is already idle.
+    for thread in threading.enumerate():
+        # Skip unstarted threads (for example after Ctrl-C in Thread.start()),
+        # because join() raises RuntimeError on them.
+        if thread.name == _HELPER_THREAD_NAME and thread.is_alive():
+            thread.join(max(0.0, deadline - time.monotonic()))
 
     unfinished = sum(thread.is_alive() for thread in threads)
     if unfinished:

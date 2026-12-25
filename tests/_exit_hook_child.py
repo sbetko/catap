@@ -13,6 +13,8 @@ SCENARIO is:
 - ``raise``: exit with an uncaught exception.
 - ``dropped``: drop every reference to the recorders, then exit.
 - ``fail``: change the tap format so stop() fails and keeps the audio.
+- ``abandoned``: like ``fail``, but calls stop(), abandons it with two
+  Ctrl-Cs, and delays ``threading.excepthook``.
 - ``hang``: block forever in the first recorder's buffer callback.
 - ``stopping``: exit while another thread is inside stop().
 - ``starting``: exit while another thread is inside start() (no frames fed).
@@ -28,6 +30,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import os
+import signal
 import sys
 import threading
 import time
@@ -143,6 +146,41 @@ def _slow_once(buffer: AudioBuffer) -> None:
         time.sleep(1.0)
 
 
+def _abandon_stop(
+    recorder: AudioRecorder | MultitrackAudioRecorder, engine: _SimulatedCaptureEngine
+) -> None:
+    """Send SIGINT twice while stop() runs so the second abandons it."""
+    abandoned = threading.Event()
+    finish_stop = engine.stop
+    print_error = threading.excepthook
+
+    def stop(session: _TapCaptureSession) -> None:
+        while not abandoned.wait(0.05):
+            os.kill(os.getpid(), signal.SIGINT)
+        finish_stop(session)
+
+    def print_error_slowly(args: Any) -> None:
+        time.sleep(0.5)
+        print_error(args)
+
+    engine.stop = stop
+    threading.excepthook = print_error_slowly
+    presses = 0
+
+    def press(signum: int, frame: object) -> None:
+        nonlocal presses
+        del signum, frame
+        presses += 1
+        if presses <= 2:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, press)
+    try:
+        recorder.stop()
+    except KeyboardInterrupt:
+        abandoned.set()
+
+
 def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
     cast(Any, core_module)._CompositeDriftWatch = _no_drift_watch
 
@@ -211,7 +249,7 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
         del recorder, finishing
         recorders.clear()
         gc.collect()
-    if scenario == "fail":
+    if scenario in {"fail", "abandoned"}:
         engines[0].stream_format = _TapStreamFormat(
             44_100.0,
             _CHANNELS,
@@ -220,6 +258,8 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
             bytes_per_frame=_BYTES_PER_FRAME,
             is_signed_integer=True,
         )
+    if scenario == "abandoned":
+        _abandon_stop(recorders[0], engines[0])
     if scenario == "late-start":
         late = AudioRecorder(124, output_dir / "late.wav")
         late._core._capture_engine = _SimulatedCaptureEngine(1)
