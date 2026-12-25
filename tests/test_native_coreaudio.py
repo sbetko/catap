@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import resource
 import shutil
 import subprocess
 import sys
 import tarfile
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
@@ -16,12 +19,15 @@ from _coreaudio_structs import (
     AudioTimeStamp,
     kAudioTimeStampSampleTimeValid,
 )
+from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
 from catap._native_coreaudio import (
     CATAP_STATUS_OK,
     NativeCoreAudioLibrary,
     NativeCoreAudioRecorder,
     load_native_coreaudio,
 )
+
+_FAULT_SLOTS = 256
 
 
 @pytest.fixture(scope="session")
@@ -101,6 +107,42 @@ def test_loads_native_library(native_library_path: Path) -> None:
 
     assert library.abi_version() == 2
     assert library.status_name(CATAP_STATUS_OK) == "OK"
+
+
+def _count_page_faults(library_path: Path, frame_count: int, channels: int) -> int:
+    """Fill a new ring via the IOProc and return the page fault count."""
+    library = load_native_coreaudio(library_path)
+    data = bytes(4 * channels * frame_count)
+    input_data, _keepalive = _audio_buffer_list_pointer((data, channels))
+    with NativeCoreAudioRecorder(
+        slot_count=_FAULT_SLOTS,
+        slot_capacity=4 * channels * _NATIVE_SLOT_FRAME_CAPACITY,
+        expected_channel_count=[channels],
+        bytes_per_frame=[4 * channels],
+        library=library,
+    ) as recorder:
+        before = resource.getrusage(resource.RUSAGE_SELF)
+        for _ in range(_FAULT_SLOTS):
+            assert _call_io_proc(library, recorder, input_data) == 0
+        after = resource.getrusage(resource.RUSAGE_SELF)
+        assert recorder.stats().captured_chunks == _FAULT_SLOTS
+    return after.ru_minflt + after.ru_majflt - before.ru_minflt - before.ru_majflt
+
+
+@pytest.mark.parametrize(("frame_count", "channels"), [(512, 2), (2048, 2), (512, 18)])
+def test_io_proc_takes_no_page_fault_on_a_new_ring(
+    native_library_path: Path, frame_count: int, channels: int
+) -> None:
+    # In a new process, because a ring that reuses the memory of an earlier one
+    # takes no page faults either way.
+    with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as executor:
+        faults = executor.submit(
+            _count_page_faults, native_library_path, frame_count, channels
+        ).result(timeout=60)
+
+    # Python itself can take a few. A ring that has not been written to takes
+    # at least one per slot.
+    assert faults < _FAULT_SLOTS // 4
 
 
 def test_editable_build_generates_bundled_native_library(tmp_path: Path) -> None:

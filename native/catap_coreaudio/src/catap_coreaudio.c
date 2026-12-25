@@ -160,7 +160,10 @@ int32_t catap_audio_ring_create(
         return CATAP_STATUS_OUT_OF_MEMORY;
     }
 
-    ring->storage = calloc((size_t)physical_slot_count, (size_t)slot_capacity);
+    /* Use malloc rather than calloc because calloc zeroes recycled memory from
+     * an earlier ring, committing physical pages for the unused tail of every
+     * slot. */
+    ring->storage = malloc((size_t)physical_slot_count * (size_t)slot_capacity);
     if (ring->storage == NULL) {
         free(ring->slots);
         free(ring);
@@ -170,9 +173,22 @@ int32_t catap_audio_ring_create(
     ring->slot_count = slot_count;
     ring->physical_slot_count = physical_slot_count;
     ring->slot_capacity = slot_capacity;
+    /* macOS faults in new pages on first write. Touch the start of each slot
+     * here so the IOProc doesn't page-fault on first use. With 16,384-frame
+     * slots, slot_capacity / 32 covers 512 frames (Core Audio's default buffer
+     * size). The 16 KiB floor is one Apple silicon page and holds 2,048 float32
+     * stereo frames. */
+    size_t touched_bytes = slot_capacity / 32u;
+    if (touched_bytes < 16384u) {
+        touched_bytes = 16384u;
+    }
+    if (touched_bytes > slot_capacity) {
+        touched_bytes = slot_capacity;
+    }
     for (uint32_t index = 0; index < physical_slot_count; ++index) {
         ring->slots[index].data =
             ring->storage + ((size_t)index * (size_t)slot_capacity);
+        memset(ring->slots[index].data, 0, touched_bytes);
     }
 
     atomic_init(&ring->write_index, 0u);

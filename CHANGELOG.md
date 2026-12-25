@@ -33,6 +33,12 @@ All notable changes to this project will be documented in this file.
   finalize temporary WAV file` and `Failed to close temporary WAV file` are now
   `Failed to finalize WAV file` and `Failed to close WAV file`, and `Failed to
   discard temporary WAV file` is now `Failed to delete unused partial file`.
+- Recording more than once in the same process uses less memory. In local
+  testing, the native ring of a second float32 stereo recording took about
+  4 MiB instead of 32 MiB at the default `max_pending_buffers`.
+- The IOProc no longer causes a page fault the first time it uses each slot of
+  the native ring for callbacks up to 512 frames in any format, or up to 2,048
+  frames in float32 stereo.
 
 ## [0.7.0] - 2026-12-22
 
