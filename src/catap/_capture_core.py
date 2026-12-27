@@ -13,6 +13,8 @@ streams first (when present), then taps in ``tap_ids`` order.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import math
 import os
 import shutil
@@ -58,6 +60,29 @@ from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fou
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 from catap.events import AudioPropertyEvent, kAudioTapPropertyFormat
+
+# Darwin's renamex_np checks the destination and moves in one operation.
+_RENAME_EXCL = 0x00000004  # <sys/stdio.h>
+_renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+_renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+_renamex_np.restype = ctypes.c_int
+
+
+def _restore_file(source: Path, target: Path) -> None:
+    """Refuse to overwrite a file that appeared before a rollback or retry."""
+    if _renamex_np(os.fsencode(source), os.fsencode(target), _RENAME_EXCL) == 0:
+        return
+    error = ctypes.get_errno()
+    if error != errno.ENOTSUP:
+        raise OSError(error, os.strerror(error), source, None, target)
+    # Some volumes lack RENAME_EXCL. Still detect conflicts on a later
+    # cleanup attempt, including dangling symlinks.
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        source.replace(target)
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
 
 
 @dataclass(slots=True)
@@ -1007,13 +1032,13 @@ class _CaptureCore:
                     # retry fail the same way.
                     with contextlib.suppress(FileNotFoundError):
                         entry.file.verify(entry.final_path)
-                        entry.final_path.replace(entry.file.partial_path)
+                        _restore_file(entry.final_path, entry.file.partial_path)
                     entry.published_removed = True
 
                 backup_path = entry.backup_path
                 if entry.original_existed and entry.published:
                     if backup_path is not None and backup_path.exists():
-                        backup_path.replace(entry.final_path)
+                        _restore_file(backup_path, entry.final_path)
                         entry.backup_path = None
                     elif not self._path_exists_including_symlink(entry.final_path):
                         raise OSError(
