@@ -2395,14 +2395,21 @@ def test_rollback_requires_evidence_when_both_output_and_backup_disappear(
 
 
 @pytest.mark.parametrize("exclusive_rename", [True, False], ids=["native", "fallback"])
+@pytest.mark.parametrize("prior", [True, False], ids=["replaced-output", "new-output"])
+@pytest.mark.parametrize("failed", [0, 1], ids=["same-track", "later-track"])
 def test_rollback_never_restores_over_a_wav_hidden_by_a_stale_lookup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exclusive_rename: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exclusive_rename: bool,
+    prior: bool,
+    failed: int,
 ) -> None:
     if not exclusive_rename:
         _disable_exclusive_rename(monkeypatch)
     outputs = _paths(tmp_path, 2)
     output = outputs[0]
-    output.write_bytes(b"original")
+    if prior:
+        output.write_bytes(b"original")
     recorder, _ = _start_with_one_frame_per_track(monkeypatch, outputs)
     partials = _partial_paths(outputs)
     lstat = Path.lstat
@@ -2418,18 +2425,27 @@ def test_rollback_never_restores_over_a_wav_hidden_by_a_stale_lookup(
             patch.setattr(Path, "lstat", missing)
             raise TimeoutError("no rename reply")
 
-        _around_rename(patch, partials[0], after=lose_reply)
-        with pytest.raises(OSError, match="no rename reply"):
-            recorder.stop()
+        _around_rename(patch, partials[failed], after=lose_reply)
+        for _ in range(2):
+            with pytest.raises(OSError, match="no rename reply") as pending:
+                recorder.stop()
+            assert recorder.needs_cleanup
+            assert "Unverified recording paths for track 0" in str(pending.value)
+            assert str(output) in str(pending.value)
+            assert str(partials[0]) in str(pending.value)
 
-    assert recorder.needs_cleanup
-    (backup,) = tmp_path.glob("*.catap-backup")
-    assert backup.read_bytes() == b"original"
+    if prior:
+        (backup,) = tmp_path.glob("*.catap-backup")
+        assert backup.read_bytes() == b"original"
     assert _saved_frames([output, partials[1]]) == [b"\x01\x00", b"\x02\x00"]
-    with pytest.raises(OSError, match="no rename reply"):
+    with pytest.raises(OSError, match="no rename reply") as finished:
         recorder.stop()
     assert not recorder.needs_cleanup
-    assert output.read_bytes() == b"original"
+    assert str(finished.value).endswith(_kept_in(partials))
+    if prior:
+        assert output.read_bytes() == b"original"
+    else:
+        assert not output.exists()
     assert _saved_frames(partials) == [b"\x01\x00", b"\x02\x00"]
 
 
