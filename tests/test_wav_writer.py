@@ -41,7 +41,6 @@ class _PayloadCountingFile:
         self.kept: dict[int, int] = {}
         self.position = 0
         self.size = 0
-        self.closed = False
 
     def write(self, data: bytes | memoryview) -> int:
         view = memoryview(data).cast("B")
@@ -63,9 +62,6 @@ class _PayloadCountingFile:
 
     def tell(self) -> int:
         return self.position
-
-    def close(self) -> None:
-        self.closed = True
 
     def read_kept(self, start: int, stop: int) -> bytes:
         return bytes(self.kept[position] for position in range(start, stop))
@@ -362,14 +358,6 @@ def test_worker_writes_recording_past_4_gib(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    counting_file = _PayloadCountingFile()
-
-    def _counting_fdopen(fd: int, mode: str, *, buffering: int) -> Any:
-        assert (mode, buffering) == ("wb", 0)
-        os.close(fd)
-        return counting_file
-
-    monkeypatch.setattr(worker_module.os, "fdopen", _counting_fdopen)
     worker = worker_module._AudioWorker(
         record_accepted_frames=lambda num_frames: None,
         record_dropped_frames=lambda num_frames: None,
@@ -394,6 +382,15 @@ def test_worker_writes_recording_past_4_gib(
     )
     chunk = bytes(1 << 25)
     chunk_count = 128
+    output = worker.output_file
+    assert output is not None
+    write = output.write
+
+    def skip_payload(data: bytes | memoryview) -> int:
+        # Keep the real file and header patches without writing 4 GiB to disk.
+        return len(data) if len(data) == len(chunk) else write(data)
+
+    monkeypatch.setattr(output, "write", skip_payload)
     for _ in range(chunk_count):
         assert enqueue_audio(worker, chunk, len(chunk) // 4)
 
@@ -403,9 +400,10 @@ def test_worker_writes_recording_past_4_gib(
     assert errors == []
     assert file is not None
     assert file.frame_count == data_size // 4
-    assert counting_file.closed
-    assert counting_file.read_kept(0, 4) == b"RF64"
-    assert counting_file.read_kept(12, 48) == b"ds64" + struct.pack(
+    assert output.closed
+    header = file.partial_path.read_bytes()
+    assert header[:4] == b"RF64"
+    assert header[12:48] == b"ds64" + struct.pack(
         "<IQQQI",
         28,
         72 + data_size,

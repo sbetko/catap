@@ -6,6 +6,7 @@ import contextlib
 import errno
 import os
 import queue
+import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -55,12 +56,70 @@ class _WorkerConfig:
 
 @dataclass(slots=True)
 class _PartialFile:
-    """Paths and frame count for one track's partial file."""
+    """The file one track wrote, even if someone reuses its name."""
 
     partial_path: Path
     final_path: Path
     # Whole frames in the file, set when the worker thread closes it.
     frame_count: int = 0
+    identity: os.stat_result | None = None
+
+    def close(self, file: BinaryIO) -> None:
+        try:
+            # FAT32 and exFAT can assign a new inode when an empty file
+            # first receives data. Use the open file after the last write.
+            self.identity = os.fstat(file.fileno())
+        finally:
+            file.close()
+
+    def verify(self, path: Path) -> None:
+        # A rename or unlink acts on the symlink itself, not its target.
+        if self.identity is None:
+            raise OSError(f"Could not identify partial file: {path}")
+        if not os.path.samestat(self.identity, path.lstat()):
+            raise OSError(f"Partial file was replaced: {path}")
+
+    def recognize_copy(self, source: int) -> None:
+        """A server may move the recording but report an error and a new inode.
+
+        In that case only accept the new identity after comparing all bytes.
+        """
+        original = self.identity
+        if original is None or not os.path.samestat(original, os.fstat(source)):
+            return
+        candidate = self.final_path.lstat()
+        if (
+            os.path.samestat(original, candidate)
+            or not stat.S_ISREG(candidate.st_mode)
+            or candidate.st_size != original.st_size
+        ):
+            return
+        fd = os.open(self.final_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not os.path.samestat(candidate, os.fstat(fd)):
+                return
+            remaining = original.st_size
+            while remaining:
+                chunk = os.read(source, min(remaining, 1024 * 1024))
+                if not chunk or os.read(fd, len(chunk)) != chunk:
+                    return
+                remaining -= len(chunk)
+            self.identity = candidate
+        finally:
+            os.close(fd)
+
+    def delete(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self.verify(self.partial_path)
+            self.partial_path.unlink()
+
+    def location(self) -> Path | None:
+        """Only name a file in an error if we can still identify it."""
+        for path in (self.partial_path, self.final_path):
+            with contextlib.suppress(OSError):
+                self.verify(path)
+                return path
+        return None
 
 
 @dataclass(slots=True)
@@ -235,33 +294,27 @@ class _AudioWorker:
                             os.strerror(errno.EISDIR),
                             str(final_output_path),
                         )
-                    # A random suffix keeps the name unique to this recording
-                    # so a rename or delete only affects this recording's file.
                     partial_path = final_output_path.with_name(
                         f"{final_output_path.name}.{os.urandom(4).hex()}.partial"
                     )
-                    # This file is renamed to the output path on stop, so
-                    # open it with 0o666 (masked by umask) like a normal file
-                    # rather than tempfile.mkstemp's 0o600.
-                    fd = os.open(
-                        partial_path,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                        0o666,
-                    )
+                    partial = _PartialFile(partial_path, final_output_path)
+                    output_file = partial_path.open("xb", buffering=0)
                     stack.callback(
                         self._run_startup_cleanup,
-                        lambda: partial_path.unlink(missing_ok=True),
+                        partial.delete,
                         cleanup_failures,
                     )
-                    output_file = os.fdopen(fd, "wb", buffering=0)
                     stack.callback(
                         self._run_startup_cleanup,
-                        output_file.close,
+                        lambda: partial.close(output_file),
                         cleanup_failures,
                     )
                     # Preserve the existing file's permissions when overwriting it.
                     with contextlib.suppress(FileNotFoundError):
-                        os.fchmod(fd, final_output_path.stat().st_mode & 0o777)
+                        os.fchmod(
+                            output_file.fileno(),
+                            final_output_path.stat().st_mode & 0o777,
+                        )
 
                     wav_file = _WavWriter(
                         output_file,
@@ -295,7 +348,7 @@ class _AudioWorker:
                     state.output_file = output_file
                     state.wav_file = wav_file
                     state.pcm_converter = pcm_converter
-                    state.partial_file = _PartialFile(partial_path, final_output_path)
+                    state.partial_file = partial
 
                 thread = threading.Thread(
                     target=self._worker_loop,
@@ -395,8 +448,9 @@ class _AudioWorker:
                 state.wav_file = None
 
         if state.output_file is not None:
+            assert state.partial_file is not None
             try:
-                state.output_file.close()
+                state.partial_file.close(state.output_file)
             except BaseException as exc:
                 self._record_failure(state, OSError, "Failed to close WAV file", exc)
             finally:

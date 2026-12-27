@@ -421,17 +421,41 @@ def test_start_worker_failure_closes_resources_without_join(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_worker_start_does_not_unlink_a_replacement_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = _make_worker()
+    moved = tmp_path / "moved.wav"
+
+    def fail_after_replacement(*args: object, **kwargs: object) -> None:
+        (partial,) = tmp_path.glob("*.partial")
+        partial.rename(moved)
+        partial.write_bytes(b"unrelated")
+        raise OSError("header failed")
+
+    monkeypatch.setattr(worker_module, "_WavWriter", fail_after_replacement)
+    with pytest.raises(OSError, match="header failed") as raised:
+        worker.start(_make_worker_config(output_path=tmp_path / "recording.wav"))
+
+    assert "Partial file was replaced" in raised.value.__notes__[0]
+    (partial,) = tmp_path.glob("*.partial")
+    assert partial.read_bytes() == b"unrelated"
+    assert moved.read_bytes() == b""
+    assert not worker.needs_cleanup
+
+
 def test_worker_start_preserves_primary_when_unlink_fails(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opened_fds: list[int] = []
-    real_fdopen = os.fdopen
+    real_open = Path.open
     worker = _make_worker()
 
-    def _record_fdopen(fd: int, mode: str, *, buffering: int) -> Any:
-        opened_fds.append(fd)
-        return real_fdopen(fd, mode, buffering=buffering)
+    def _record_open(path: Path, mode: str, *, buffering: int) -> Any:
+        file = real_open(path, mode, buffering=buffering)
+        opened_fds.append(file.fileno())
+        return file
 
     def _fail_converter(*formats: object) -> Any:
         del formats
@@ -441,7 +465,7 @@ def test_worker_start_preserves_primary_when_unlink_fails(
         del path, missing_ok
         raise PermissionError("startup unlink denied")
 
-    monkeypatch.setattr(worker_module.os, "fdopen", _record_fdopen)
+    monkeypatch.setattr(Path, "open", _record_open)
     monkeypatch.setattr(worker_module, "PcmAudioConverter", _fail_converter)
 
     with monkeypatch.context() as patch:

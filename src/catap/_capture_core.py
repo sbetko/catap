@@ -20,7 +20,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from catap._capture_engine import (
@@ -65,13 +65,18 @@ class _OutputPublishEntry:
     """Retryable filesystem state for one track's output path."""
 
     track_index: int
-    final_path: Path
-    partial_path: Path
+    file: _PartialFile
     original_existed: bool = False
     original_signature: tuple[int, int, int, int] | None = None
     backup_path: Path | None = None
+    attempted: bool = False
+    published: bool = False
     published_removed: bool = False
     restored: bool = False
+
+    @property
+    def final_path(self) -> Path:
+        return self.file.final_path
 
 
 @dataclass(slots=True)
@@ -79,8 +84,6 @@ class _OutputPublishTransaction:
     """In-memory transaction retained until commit or rollback completes."""
 
     entries: list[_OutputPublishEntry]
-    attempted_tracks: set[int] = field(default_factory=set)
-    published_tracks: set[int] = field(default_factory=set)
     # Error that stopped saving, or None if every track was saved. Every
     # stop() that rolls back re-raises it wrapped with each track's current
     # path.
@@ -924,13 +927,38 @@ class _CaptureCore:
         output path holds a file that wasn't there before saving. A partial
         file that vanished during recording leaves the output path unchanged.
         """
-        if self._path_exists_including_symlink(entry.partial_path):
+        if entry.file.location() == entry.file.partial_path:
             return False
         try:
             signature = self._path_signature(entry.final_path)
         except FileNotFoundError:
             return False
         return not entry.original_existed or signature != entry.original_signature
+
+    def _publish_track(self, entry: _OutputPublishEntry) -> None:
+        """Keep a read handle across the rename in case its outcome is ambiguous."""
+        file = entry.file
+        with contextlib.ExitStack() as stack:
+            # Read access is optional. A recording can have write-only permissions.
+            source = None
+            with contextlib.suppress(OSError):
+                source = os.open(
+                    file.partial_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+                stack.callback(os.close, source)
+            self._verify_unchanged_output_file(entry)
+            file.verify(file.partial_path)
+            entry.attempted = True
+            try:
+                file.partial_path.replace(file.final_path)
+            except OSError:
+                if source is not None:
+                    with contextlib.suppress(OSError):
+                        if self._rename_took_effect(entry):
+                            entry.published = True
+                            file.recognize_copy(source)
+                raise
+            entry.published = True
 
     def _commit_publication(
         self,
@@ -966,29 +994,24 @@ class _CaptureCore:
         for entry in transaction.entries:
             if entry.restored:
                 continue
-            published = entry.track_index in transaction.published_tracks
             try:
                 # If this track's rename wasn't attempted, any file at its
                 # output path isn't ours even if its partial file is gone.
-                if (
-                    not published
-                    and entry.track_index in transaction.attempted_tracks
-                    and self._rename_took_effect(entry)
-                ):
-                    transaction.published_tracks.add(entry.track_index)
-                    published = True
+                if entry.attempted and not entry.published:
+                    entry.published = self._rename_took_effect(entry)
 
-                if published and not entry.published_removed:
+                if entry.published and not entry.published_removed:
                     # Move the new recording back to partial_path instead of
                     # deleting it. If something else removed it, there is
                     # nothing to move back and raising here would make every
                     # retry fail the same way.
                     with contextlib.suppress(FileNotFoundError):
-                        entry.final_path.replace(entry.partial_path)
+                        entry.file.verify(entry.final_path)
+                        entry.final_path.replace(entry.file.partial_path)
                     entry.published_removed = True
 
                 backup_path = entry.backup_path
-                if entry.original_existed and published:
+                if entry.original_existed and entry.published:
                     if backup_path is not None and backup_path.exists():
                         backup_path.replace(entry.final_path)
                         entry.backup_path = None
@@ -1021,27 +1044,16 @@ class _CaptureCore:
         """
         cause = transaction.failure
         assert cause is not None
-        kept: dict[int, Path] = {}
-        for entry in transaction.entries:
-            if os.path.lexists(entry.partial_path):
-                path = entry.partial_path
-            elif (
-                entry.track_index in transaction.published_tracks
-                and not entry.published_removed
-            ):
-                path = entry.final_path
-            else:
-                continue
-            kept[entry.track_index] = path
+        kept = {entry.track_index: entry.file for entry in transaction.entries}
         message = f"Failed to save the recording: {cause}{self._kept_in(kept)}"
         return _translate_exception(OSError, message, cause)
 
-    def _kept_in(self, paths: dict[int, Path]) -> str:
+    def _kept_in(self, files: dict[int, _PartialFile]) -> str:
         """Return the end of an error message that says where the audio is."""
         names = [
             f"{path} (track {track_index})" if self.track_count > 1 else str(path)
-            for track_index, path in paths.items()
-            if os.path.lexists(path)
+            for track_index, file in files.items()
+            if (path := file.location()) is not None
         ]
         return f". The recorded audio was kept in {', '.join(names)}" if names else ""
 
@@ -1050,19 +1062,20 @@ class _CaptureCore:
         if not self._policy.transactional_publish:
             for track_index, file in self._files.items():
                 try:
+                    file.verify(file.partial_path)
                     file.partial_path.replace(file.final_path)
                 except OSError as exc:
                     self._capture_failure_event.set()
                     message = (
                         f"Failed to save the recording to {file.final_path}: {exc}"
-                        f"{self._kept_in({track_index: file.partial_path})}"
+                        f"{self._kept_in({track_index: file})}"
                     )
                     return [_translate_exception(OSError, message, exc)]
             return []
 
         transaction = _OutputPublishTransaction(
             [
-                _OutputPublishEntry(track_index, file.final_path, file.partial_path)
+                _OutputPublishEntry(track_index, file)
                 for track_index, file in self._files.items()
             ]
         )
@@ -1070,13 +1083,7 @@ class _CaptureCore:
         try:
             self._prepare_publication_backups(transaction)
             for entry in transaction.entries:
-                self._verify_unchanged_output_file(entry)
-                transaction.attempted_tracks.add(entry.track_index)
-                # If the partial file is gone, replace() raises
-                # FileNotFoundError. Whatever is at final_path then is not
-                # this recording.
-                entry.partial_path.replace(entry.final_path)
-                transaction.published_tracks.add(entry.track_index)
+                self._publish_track(entry)
         except BaseException as exc:
             transaction.failure = exc
             self._capture_failure_event.set()
@@ -1087,7 +1094,7 @@ class _CaptureCore:
     @staticmethod
     def _delete_file(file: _PartialFile) -> list[OSError | RuntimeError]:
         try:
-            file.partial_path.unlink(missing_ok=True)
+            file.delete()
         except OSError as exc:
             message = f"Failed to delete unused partial file: {exc}"
             return [_translate_exception(OSError, message, exc)]
@@ -1216,10 +1223,10 @@ class _CaptureCore:
             elif self._reached_recording and not errors:
                 errors.extend(self._save_files())
             else:
-                kept: dict[int, Path] = {}
+                kept: dict[int, _PartialFile] = {}
                 for track_index, file in self._files.items():
                     if self._reached_recording and file.frame_count:
-                        kept[track_index] = file.partial_path
+                        kept[track_index] = file
                     else:
                         cleanup_errors.extend(self._delete_file(file))
                 if where := self._kept_in(kept):

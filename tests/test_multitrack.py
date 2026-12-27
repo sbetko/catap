@@ -1781,6 +1781,34 @@ def test_stop_saves_no_track_when_one_partial_file_is_gone(
     assert list(tmp_path.iterdir()) == [partial_paths[kept]]
 
 
+def test_stop_checks_each_partial_file_just_before_saving_its_track(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    for path in outputs:
+        path.write_bytes(b"older recording")
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, outputs)
+    first, second = _partial_paths(outputs)
+    moved = tmp_path / "moved.wav"
+
+    def replace_second_track() -> None:
+        second.rename(moved)
+        second.write_bytes(b"unrelated")
+
+    _around_rename(monkeypatch, first, after=replace_second_track)
+    with pytest.raises(OSError, match="Partial file was replaced") as raised:
+        recorder.stop()
+
+    assert str(raised.value).endswith(
+        f"The recorded audio was kept in {first} (track 0)"
+    )
+    assert [path.read_bytes() for path in outputs] == [b"older recording"] * 2
+    assert second.read_bytes() == b"unrelated"
+    assert _saved_frames([first, moved]) == [b"\x01\x00", b"\x02\x00"]
+    assert recorder.capture_failed
+    assert not recorder.needs_cleanup
+
+
 def test_stop_leaves_a_file_that_appears_where_a_lost_track_was_to_go(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1835,6 +1863,45 @@ def test_stop_keeps_a_partial_file_when_another_file_lands_at_its_output_path(
     assert output_paths[0].read_bytes() == b"written by someone else"
     assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
     assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, output_paths[0]])
+
+
+def test_stop_never_moves_a_different_file_of_the_same_size_after_a_failed_rename(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    outputs[0].write_bytes(b"older recording")
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, outputs)
+    first, second = _partial_paths(outputs)
+    moved = tmp_path / "moved.wav"
+
+    def lose_the_first_track() -> None:
+        first.rename(moved)
+        outputs[0].write_bytes(moved.read_bytes()[:-2] + b"\x03\x00")
+        raise TimeoutError("no reply from the file server")
+
+    _around_rename(monkeypatch, first, before=lose_the_first_track)
+    with pytest.raises(OSError, match="no reply from the file server") as raised:
+        recorder.stop()
+
+    assert str(raised.value).endswith(
+        f"The recorded audio was kept in {second} (track 1)"
+    )
+    assert not first.exists()
+    assert _saved_frames([outputs[0], moved, second]) == [
+        b"\x03\x00",
+        b"\x01\x00",
+        b"\x02\x00",
+    ]
+    assert recorder.needs_cleanup
+    (backup,) = tmp_path.glob("*.catap-backup")
+    assert backup.read_bytes() == b"older recording"
+
+    outputs[0].unlink()
+    with pytest.raises(OSError, match="no reply from the file server"):
+        recorder.stop()
+
+    assert outputs[0].read_bytes() == b"older recording"
+    assert not recorder.needs_cleanup
 
 
 @pytest.mark.parametrize(
