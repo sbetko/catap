@@ -32,6 +32,7 @@ from catap import (
     list_audio_taps,
     record_tap,
 )
+from catap._recording_support import _BackupCleanupError, _PublicationError
 from catap.session import (
     build_bundle_tap_description,
     build_device_tap_description,
@@ -1107,6 +1108,7 @@ def _run_capture(
         if on_started is not None:
             on_started()
 
+        failure: OSError | RuntimeError | None = None
         try:
             if duration is not None:
                 print(
@@ -1125,11 +1127,22 @@ def _run_capture(
             on_stopped()
             return 0
         except (OSError, RuntimeError) as exc:
-            print(f"Recording error: {exc}", file=sys.stderr)
-            return 1
+            failure = exc
         finally:
-            with contextlib.suppress(OSError, RuntimeError):
+            # close() retries a pending rollback or backup deletion. Report
+            # locations after that retry, while preserving unrelated errors.
+            try:
                 session.close()
+            except (OSError, RuntimeError) as retry:
+                if isinstance(failure, _PublicationError) and isinstance(
+                    retry, _PublicationError
+                ):
+                    failure = retry
+            else:
+                if isinstance(failure, _BackupCleanupError):
+                    failure = OSError("Tracks saved. Backup cleanup succeeded on retry")
+        print(f"Recording error: {failure}", file=sys.stderr)
+        return 1
     finally:
         signal.signal(signal.SIGINT, original_handler)
 
