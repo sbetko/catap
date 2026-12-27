@@ -251,18 +251,20 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
   reserves header space for the RF64 `ds64` chunk, audio data starts at byte
   80 rather than 44, so use a WAV parser instead of skipping a fixed 44-byte
   header.
-- **Saving:** Audio is written to a partial file beside the output path, with a
-  name like `meeting.wav.3f9a2c1b.partial`. When the recording stops cleanly,
+- **While recording**, `catap` writes audio to a partial file beside the output
+  path, named like `meeting.wav.3f9a2c1b.partial`. When recording stops cleanly,
   the file is moved to the output path, replacing any existing file there.
-- **Failed recordings:** If capture fails (dropped buffers, a vanished tap, a
-  format change, a full disk, or an exception in `on_buffer`) or the file
-  can't be saved, `stop()` raises an error and leaves any existing output file
-  untouched. The error names the partial file if `catap` can still locate the
-  recorded audio. Rename the file so it ends in `.wav` to play it. Dropped
-  audio is missing from the file, and audio after a format change can sound
-  wrong. `record_for()` and the CLI stop as soon as a failure is detected.
-- Leave the partial file in place until `stop()` finishes. If another file
-  takes its place, `catap` refuses to save or delete the replacement.
+- **If capture fails** (dropped buffers, a vanished tap, a format change,
+  a full disk, or an exception in `on_buffer`), `stop()` raises and leaves
+  existing outputs untouched. If saving fails, a move may already
+  have taken effect. The error lists the files where `catap` could identify
+  recorded audio. After cleanup, give a kept partial file a `.wav` extension
+  to play it. Dropped audio is missing, and audio after a format change can
+  sound wrong. `record_for()` and the CLI stop when they detect a failure.
+- Leave partial files, backups and output paths alone while `catap` is saving
+  or cleaning up. It checks file identities before moving or deleting files.
+  A name can still change between a check and the operation, and an edit to
+  the same file can go undetected.
 - **Deleting partial files:** On a failed capture, `catap` deletes a partial
   file only if it holds no audio. It also deletes partial files when `start()`
   fails or is interrupted by Ctrl-C. Delete kept partial files yourself when
@@ -293,12 +295,35 @@ print(session.track_labels, session.track_captured_only_silence)
 ```
 
 A missing `output_dir` is created automatically. Explicit `output_paths=`
-entries must point to distinct files in existing directories. If any track
-fails (dropped buffers, a vanished tap, a format change, etc.), no track is
-saved. The error lists the files where `catap` could locate each track's audio.
-If another file blocks restoration, `needs_cleanup` stays true. Move the
-conflicting file aside and call `stop()` again. The retry reports the original
-save error with the updated locations of the recordings.
+entries must point to distinct files in existing directories. A capture failure
+on any track stops all tracks from being saved. The error lists the partial
+files that contain recorded audio.
+
+#### Recovering a failed multitrack save
+
+Before replacing any outputs, `catap` backs up each existing file beside it
+under a hidden name like `.meeting.wav.3f9a2c1b.catap-backup`. If a move fails,
+it tries to return the new recordings to their partial paths and restore the
+previous outputs. Moving to a vacant name requires exclusive rename or hard
+link support. If neither is available, `catap` leaves the files for recovery.
+
+1. **Keep all candidate files.** The error lists identified recordings and
+   original backups separately. An **unverified** path may be missing,
+   temporarily inaccessible or in use by a different file. A move may have
+   succeeded even if the file server timed out.
+2. **Retry in place first.** Restore access to the directory. If
+   `session.needs_cleanup` is true, call `session.stop()` again on the same
+   session. Even a successful rollback raises the original save error with
+   updated locations. Check `needs_cleanup` again. The CLI retries cleanup
+   before printing the error. After the process exits, recovery is manual.
+3. **If recovery is still blocked**, copy the files to a safe location before
+   making changes. Only move a blocker aside if you have independently
+   identified it. Keep the original backup intact. If the filesystem reports
+   a different file identity after reconnecting, automatic recovery may be
+   impossible. Recreating a file under the same name won't resolve this.
+
+If the error says **Tracks saved**, the new WAVs are already in place.
+Retrying backup cleanup only removes backups that `catap` can still verify.
 
 ### Live tap retargeting
 

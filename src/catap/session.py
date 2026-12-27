@@ -1284,8 +1284,12 @@ class MultitrackRecordingSession:
     def stop(self) -> None:
         """Stop recording and destroy every tap.
 
-        If the capture or save failed, each track's recorded audio is kept in
-        a partial file beside its output path and the error lists those paths.
+        A failed capture leaves recorded audio in partial files. A failed
+        save triggers rollback. Keep the recordings and any backups in place.
+        If ``needs_cleanup`` is true, retry on this session after restoring
+        access. A completed rollback still raises the original save error
+        with updated locations. If only backup deletion failed, the tracks
+        are already saved.
 
         Raises:
             RuntimeError: If not recording, or the capture failed
