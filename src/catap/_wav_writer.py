@@ -46,11 +46,14 @@ class _WavWriter:
                 f"{nchannels} channel(s), {sampwidth}-byte samples, {framerate} Hz"
             )
         block_align = nchannels * sampwidth
+        self._file: BinaryIO | None = file
+        self._block_align = block_align
+        self._data_size = 0
         self._start = file.tell()
         # Use the maximum sizes until close() patches in the real ones, so that
         # an unfinished file can be read. With 0, Core Audio and libsndfile
         # find no audio in it.
-        file.write(
+        self._write_all(
             _HEADER.pack(
                 b"RIFF",
                 _U32_MAX,
@@ -69,21 +72,24 @@ class _WavWriter:
                 _U32_MAX,
             )
         )
-        self._file: BinaryIO | None = file
-        self._block_align = block_align
-        self._data_size = 0
 
-    def writeframesraw(self, data: bytes | memoryview) -> None:
-        """Append already-encoded PCM frames."""
+    def _write_all(self, data: bytes | memoryview, *, audio: bool = False) -> None:
         file = self._file
         if file is None:
             raise ValueError("WAV writer is closed")
         view = memoryview(data).cast("B")
-        # An unbuffered write can stop short, for example on a full disk.
         while view:
             written = file.write(view)
-            self._data_size += written
+            if not written:
+                raise OSError("WAV write made no progress")
+            if audio:
+                # Count each short write in case the next one fails.
+                self._data_size += written
             view = view[written:]
+
+    def writeframesraw(self, data: bytes | memoryview) -> None:
+        """Append already-encoded PCM frames."""
+        self._write_all(data, audio=True)
 
     @property
     def frame_count(self) -> int:
@@ -128,4 +134,4 @@ class _WavWriter:
 
     def _patch(self, file: BinaryIO, offset: int, data: bytes) -> None:
         file.seek(self._start + offset)
-        file.write(data)
+        self._write_all(data)

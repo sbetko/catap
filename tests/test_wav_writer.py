@@ -221,6 +221,48 @@ def test_unfinished_file_can_be_read_to_its_end(tmp_path: Path) -> None:
         assert _read_all_frames(path) == payload
 
 
+@pytest.mark.parametrize("data_size", [12, 1 << 32], ids=["riff", "rf64"])
+def test_short_header_writes_produce_the_same_file(
+    monkeypatch: pytest.MonkeyPatch, data_size: int
+) -> None:
+    expected = _write_counted_file(nchannels=1, sampwidth=2, data_size=data_size)
+    write = _PayloadCountingFile.write
+
+    def short_write(file: _PayloadCountingFile, data: bytes | memoryview) -> int:
+        return write(file, data[:3] if file.tell() < _HEADER_SIZE else data)
+
+    monkeypatch.setattr(_PayloadCountingFile, "write", short_write)
+    actual = _write_counted_file(nchannels=1, sampwidth=2, data_size=data_size)
+
+    assert actual.size == expected.size
+    assert actual.kept == expected.kept
+
+
+@pytest.mark.parametrize("stage", ["audio", "pad"])
+def test_write_that_makes_no_progress_fails(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    file = io.BytesIO()
+    writer = _WavWriter(file, nchannels=1, sampwidth=1, framerate=48_000)
+    write = file.write
+
+    def stall_once(data: bytes | memoryview) -> int:
+        if file.tell() >= _HEADER_SIZE:
+            monkeypatch.setattr(file, "write", write)
+            return 0
+        return write(data)
+
+    writer.writeframesraw(b"\x01")
+    monkeypatch.setattr(file, "write", stall_once)
+    if stage == "audio":
+        with pytest.raises(OSError, match="no progress"):
+            writer.writeframesraw(b"\x02")
+    else:
+        with pytest.raises(OSError, match="no progress"):
+            writer.close()
+    assert writer.frame_count == 1
+
+
 class _FullDisk(io.FileIO):
     """Unbuffered file on a disk with room for ``capacity`` bytes.
 

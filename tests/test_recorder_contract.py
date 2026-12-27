@@ -20,7 +20,7 @@ import struct
 import threading
 import time
 import wave
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1782,6 +1782,62 @@ def test_start_that_fails_shows_nothing_of_the_previous_recording(
     assert recorder.stream_format is None
 
 
+@contextlib.contextmanager
+def _limit_file_size(limit: int) -> Generator[None]:
+    # Like a full disk, this cuts one write short and refuses the next.
+    # Python ignores the SIGXFSZ that comes with it.
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limits[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+
+def test_start_fails_if_the_wav_header_does_not_fit(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    recorder, tap = simulate(output_path)
+
+    # Leave room for only 75 of the 80 header bytes.
+    with pytest.raises(OSError, match=os.strerror(errno.EFBIG)), _limit_file_size(75):
+        recorder.start()
+
+    assert tap.released
+    assert not recorder.needs_cleanup
+    assert output_path.read_bytes() == b"earlier recording"
+    assert _names(tmp_path) == ["recording.wav"]
+
+
+def test_stop_keeps_the_partial_file_if_the_data_size_write_falls_short(
+    simulate: _Simulator, tmp_path: Path
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"earlier recording")
+    recorder, tap = simulate(output_path, stream_format=_integer_pcm(16))
+    recorder.start()
+    partial = _partial_path(output_path)
+    header_size = partial.stat().st_size
+    payload = b"\x01\x00\x02\x00"
+    tap.deliver(payload)
+    _wait_until(lambda: partial.stat().st_size == header_size + len(payload))
+
+    # Refuse the last byte of the data size when stop() patches the header.
+    with (
+        pytest.raises(OSError, match="Failed to finalize WAV file") as raised,
+        _limit_file_size(header_size - 1),
+    ):
+        recorder.stop()
+
+    assert str(raised.value).endswith(f"The recorded audio was kept in {partial}")
+    assert recorder.capture_failed
+    assert not recorder.needs_cleanup
+    assert output_path.read_bytes() == b"earlier recording"
+    assert partial.read_bytes()[header_size:] == payload
+
+
 def test_full_disk_keeps_the_audio_written_before_it_filled(
     simulate: _Simulator, tmp_path: Path
 ) -> None:
@@ -1789,20 +1845,14 @@ def test_full_disk_keeps_the_audio_written_before_it_filled(
     recorder, tap = simulate(output_path)
     recorder.start()
     kept_path = _partial_path(output_path)
-    # Limit the size of any file this process writes, partway through a frame of
-    # the second buffer. Like a full disk, that cuts one write short and then
-    # refuses the next. Python ignores the SIGXFSZ that comes with it.
+    # Run out of space partway through a frame of the second buffer.
     header_size = kept_path.stat().st_size
-    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (header_size + 4 * 20_000 + 2, limits[1]))
-    try:
+    with _limit_file_size(header_size + 4 * 20_000 + 2):
         tap.deliver(_silence(16_000))
         tap.deliver(_silence(16_000))
         assert recorder.wait_for_capture_failure(timeout=5) is True
         with pytest.raises(OSError, match=r"^Failed to write WAV data: ") as raised:
             recorder.stop()
-    finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
 
     assert str(raised.value).endswith(f". The recorded audio was kept in {kept_path}")
     assert isinstance(raised.value.__cause__, OSError)
