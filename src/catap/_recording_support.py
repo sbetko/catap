@@ -84,6 +84,14 @@ class _NotRecordingError(RuntimeError):
     """stop() was called with nothing recording and nothing left to clean up."""
 
 
+class _PublicationError(OSError):
+    """A multitrack save failed. Retrying cleanup can change the recovery paths."""
+
+
+class _BackupCleanupError(_PublicationError):
+    """All tracks were saved, but a previous output's backup needs cleanup."""
+
+
 class _ExitStoppable(Protocol):
     _lifecycle_state: str
 

@@ -77,9 +77,9 @@ class _PartialFile:
         if self.identity is None:
             raise OSError(f"Could not identify partial file: {path}")
         if not os.path.samestat(self.identity, path.lstat()):
-            raise OSError(f"Partial file was replaced: {path}")
+            raise OSError(f"Partial file was replaced or its identity changed: {path}")
 
-    def recognize_copy(self, source: int) -> None:
+    def recognize_copy(self, source: int, candidate: os.stat_result) -> None:
         """A server may move the recording but report an error and a new inode.
 
         In that case only accept the new identity after comparing all bytes.
@@ -87,7 +87,6 @@ class _PartialFile:
         original = self.identity
         if original is None or not os.path.samestat(original, os.fstat(source)):
             return
-        candidate = self.final_path.lstat()
         if (
             os.path.samestat(original, candidate)
             or not stat.S_ISREG(candidate.st_mode)
