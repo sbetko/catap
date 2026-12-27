@@ -296,6 +296,9 @@ A missing `output_dir` is created automatically. Explicit `output_paths=`
 entries must point to distinct files in existing directories. If any track
 fails (dropped buffers, a vanished tap, a format change, etc.), no track is
 saved. The error lists the files where `catap` could locate each track's audio.
+If another file blocks restoration, `needs_cleanup` stays true. Move the
+conflicting file aside and call `stop()` again. The retry reports the original
+save error with the updated locations of the recordings.
 
 ### Live tap retargeting
 

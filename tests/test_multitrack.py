@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import gc
 import threading
 import time
@@ -1109,18 +1110,18 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
     _around_rename(
         monkeypatch, kept_paths[1], before=_raise(OSError("second publish failed"))
     )
-    real_replace = Path.replace
+    real_restore = core_module._restore_file
     restore_attempts = 0
 
-    def fail_first_restore(source: Path, target: Path) -> Path:
+    def fail_first_restore(source: Path, target: Path) -> None:
         nonlocal restore_attempts
         if source.name.endswith(".catap-backup"):
             restore_attempts += 1
             if restore_attempts == 1:
                 raise OSError("backup restore failed")
-        return real_replace(source, target)
+        real_restore(source, target)
 
-    monkeypatch.setattr(Path, "replace", fail_first_restore)
+    monkeypatch.setattr(core_module, "_restore_file", fail_first_restore)
 
     with pytest.raises(OSError, match="second publish failed") as raised:
         recorder.stop()
@@ -1134,6 +1135,19 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
     assert list(tmp_path.glob("*.catap-backup"))
     assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
 
+    # A new file can appear before the user retries stop().
+    output_paths[0].write_bytes(b"new file")
+    with pytest.raises(OSError, match="second publish failed") as conflict:
+        recorder.stop()
+
+    assert "FileExistsError" in conflict.value.__notes__[1]
+    assert recorder.needs_cleanup
+    assert output_paths[0].read_bytes() == b"new file"
+    (backup,) = tmp_path.glob("*.catap-backup")
+    assert backup.read_bytes() == original_contents[0]
+    assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
+    output_paths[0].unlink()
+
     # The retry finishes the rollback and reports the unsaved recording again.
     with pytest.raises(OSError, match="second publish failed") as retried:
         recorder.stop()
@@ -1141,7 +1155,7 @@ def test_rollback_retries_backup_restore_and_preserves_originals(
     assert str(retried.value) == str(raised.value)
     assert retried.value.__notes__ == ["Failed to stop recording cleanly"]
     assert [path.read_bytes() for path in output_paths] == original_contents
-    assert restore_attempts == 2
+    assert restore_attempts == 3
     assert recorder.needs_cleanup is False
     assert _saved_frames(kept_paths) == [b"\x01\x00", b"\x02\x00"]
     assert sorted(tmp_path.iterdir()) == sorted([*kept_paths, *output_paths])
@@ -1653,22 +1667,20 @@ def test_a_track_that_cannot_be_moved_back_is_named_where_it_is_until_a_retry_mo
     output_paths = _paths(tmp_path, 2)
     recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
     kept_paths = _partial_paths(output_paths)
-    real_replace = Path.replace
+    _around_rename(
+        monkeypatch, kept_paths[1], before=_raise(PermissionError("publish denied"))
+    )
+    real_restore = core_module._restore_file
     moves_back = 0
 
-    def fail_the_second_track_and_the_first_move_back(
-        source: Path, target: Path
-    ) -> Path:
+    def fail_first_move_back(source: Path, target: Path) -> None:
         nonlocal moves_back
-        if target == output_paths[1]:
-            raise PermissionError("publish denied")
-        if source == output_paths[0]:
-            moves_back += 1
-            if moves_back == 1:
-                raise PermissionError("move back failed")
-        return real_replace(source, target)
+        moves_back += 1
+        if moves_back == 1:
+            raise PermissionError("move back failed")
+        real_restore(source, target)
 
-    monkeypatch.setattr(Path, "replace", fail_the_second_track_and_the_first_move_back)
+    monkeypatch.setattr(core_module, "_restore_file", fail_first_move_back)
 
     with pytest.raises(OSError, match="publish denied") as raised:
         recorder.stop()
@@ -1697,6 +1709,44 @@ def test_a_track_that_cannot_be_moved_back_is_named_where_it_is_until_a_retry_mo
     assert sorted(tmp_path.iterdir()) == sorted(kept_paths)
     with pytest.raises(RuntimeError, match="Not recording"):
         recorder.stop()
+
+
+@pytest.mark.parametrize("exclusive_rename", [True, False], ids=["native", "fallback"])
+def test_rollback_does_not_overwrite_a_reused_partial_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exclusive_rename: bool
+) -> None:
+    def unsupported(source: bytes, target: bytes, flags: int) -> int:
+        ctypes.set_errno(errno.ENOTSUP)
+        return -1
+
+    if not exclusive_rename:
+        monkeypatch.setattr(core_module, "_renamex_np", unsupported)
+
+    outputs = _paths(tmp_path, 2)
+    recorder, _ = _start_with_one_frame_per_track(monkeypatch, outputs)
+    first, second = _partial_paths(outputs)
+
+    def fail_after_first_name_is_reused() -> None:
+        first.symlink_to(tmp_path / "does-not-exist")
+        raise PermissionError("publish denied")
+
+    _around_rename(monkeypatch, second, before=fail_after_first_name_is_reused)
+    with pytest.raises(OSError, match="publish denied") as raised:
+        recorder.stop()
+
+    assert str(raised.value).endswith(_kept_in([outputs[0], second]))
+    assert "FileExistsError" in raised.value.__notes__[1]
+    assert first.is_symlink()
+    assert _saved_frames([outputs[0], second]) == [b"\x01\x00", b"\x02\x00"]
+    assert recorder.needs_cleanup
+
+    first.unlink()
+    with pytest.raises(OSError, match="publish denied") as retried:
+        recorder.stop()
+
+    assert str(retried.value).endswith(_kept_in([first, second]))
+    assert _saved_frames([first, second]) == [b"\x01\x00", b"\x02\x00"]
+    assert not recorder.needs_cleanup
 
 
 def test_stop_finishes_its_rollback_when_a_published_track_has_been_removed(
