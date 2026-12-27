@@ -17,7 +17,6 @@ import ctypes
 import errno
 import math
 import os
-import shutil
 import stat
 import tempfile
 import threading
@@ -46,11 +45,13 @@ from catap._native_coreaudio import (
 )
 from catap._recording_support import (
     _add_secondary_failure,
+    _BackupCleanupError,
     _combine_errors,
     _exit_stop_registered,
     _LifecycleBusyError,
     _NotRecordingError,
     _output_path_key,
+    _PublicationError,
     _run_native_drain_loop,
     _translate_exception,
 )
@@ -63,26 +64,106 @@ from catap.events import AudioPropertyEvent, kAudioTapPropertyFormat
 
 # Darwin's renamex_np checks the destination and moves in one operation.
 _RENAME_EXCL = 0x00000004  # <sys/stdio.h>
-_renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+_libc = ctypes.CDLL(None, use_errno=True)
+_renamex_np = _libc.renamex_np
 _renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
 _renamex_np.restype = ctypes.c_int
 
+# Copy directly into the descriptor returned by mkstemp. Reopening its name
+# could truncate another file before we have a chance to check its identity.
+_COPYFILE_STAT = 1 << 1  # <copyfile.h>
+_COPYFILE_DATA = 1 << 3
+_fcopyfile = _libc.fcopyfile
+_fcopyfile.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+_fcopyfile.restype = ctypes.c_int
 
-def _restore_file(source: Path, target: Path) -> None:
-    """Refuse to overwrite a file that appeared before a rollback or retry."""
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    """Treat only a missing name as absent. A failed lookup must stop recovery."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _unchanged_file(
+    expected: os.stat_result | None, actual: os.stat_result | None
+) -> bool:
+    return (
+        expected is not None
+        and actual is not None
+        and stat.S_ISREG(actual.st_mode)
+        and os.path.samestat(expected, actual)
+        and expected.st_size == actual.st_size
+        and expected.st_mtime_ns == actual.st_mtime_ns
+    )
+
+
+def _open_for_reading(path: Path) -> int:
+    # Refuse symlinks and avoid blocking if a FIFO took the file's place.
+    return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _matches_snapshot(
+    path: Path, expected: os.stat_result | None, current: os.stat_result | None
+) -> bool:
+    """Confirm a matching lookup before relying on an output or backup.
+
+    A stale directory entry can describe the original even after a rename
+    replaced it. Check what actually opens under that name as well.
+    """
+    if not _unchanged_file(expected, current):
+        return False
+    fd = _open_for_reading(path)
+    try:
+        return _unchanged_file(expected, os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
+def _move_exclusive(source: Path, target: Path, identity: os.stat_result) -> None:
+    """Move to a vacant name without overwriting a concurrent arrival."""
     if _renamex_np(os.fsencode(source), os.fsencode(target), _RENAME_EXCL) == 0:
         return
     error = ctypes.get_errno()
     if error != errno.ENOTSUP:
         raise OSError(error, os.strerror(error), source, None, target)
-    # Some volumes lack RENAME_EXCL. Still detect conflicts on a later
-    # cleanup attempt, including dangling symlinks.
-    try:
-        target.lstat()
-    except FileNotFoundError:
-        source.replace(target)
-    else:
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
+    # A lookup followed by replace() can clobber another file, even without
+    # a concurrent writer if the lookup is stale. A hard link also claims
+    # the name exclusively. If neither operation is supported, keep the files.
+    os.link(source, target, follow_symlinks=False)
+    if not _unchanged_file(identity, target.lstat()) or not _unchanged_file(
+        identity, source.lstat()
+    ):
+        raise OSError(f"Could not verify linked files: {source}, {target}")
+    source.unlink()
+
+
+@dataclass(slots=True)
+class _OutputBackup:
+    """The copy of a previous output. Only the file we created is ours."""
+
+    path: Path
+    identity: os.stat_result | None = None
+    complete: bool = False
+
+    def verify(self) -> os.stat_result:
+        current = self.path.lstat()
+        if not _matches_snapshot(self.path, self.identity, current):
+            raise OSError(f"Unverified backup at {self.path}")
+        return current
+
+    def discard(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self.verify()
+            self.path.unlink()
+
+    def label(self) -> str:
+        if self.complete:
+            with contextlib.suppress(OSError):
+                self.verify()
+                return "Original backup"
+        return "Unverified backup path"
 
 
 @dataclass(slots=True)
@@ -91,17 +172,42 @@ class _OutputPublishEntry:
 
     track_index: int
     file: _PartialFile
-    original_existed: bool = False
-    original_signature: tuple[int, int, int, int] | None = None
-    backup_path: Path | None = None
+    original: os.stat_result | None = None
+    backup: _OutputBackup | None = None
     attempted: bool = False
-    published: bool = False
-    published_removed: bool = False
     restored: bool = False
 
     @property
     def final_path(self) -> Path:
         return self.file.final_path
+
+    def publish(self) -> None:
+        if self.original is None:
+            assert self.file.identity is not None
+            _move_exclusive(self.file.partial_path, self.final_path, self.file.identity)
+        else:
+            self.file.partial_path.replace(self.final_path)
+
+    def recognize_moved_copy(self, source: int) -> None:
+        """Only compare a possible copy when the rename consumed the partial."""
+        if _lstat_if_present(self.file.partial_path) is not None:
+            return
+        candidate = self.final_path.lstat()
+        if not _unchanged_file(self.original, candidate):
+            self.file.recognize_copy(source, candidate)
+
+    def discard_backup(self) -> None:
+        if self.backup is not None:
+            self.backup.discard()
+            self.backup = None
+
+    def backup_details(self) -> str:
+        if self.backup is None:
+            return ""
+        return (
+            f". {self.backup.label()} for track {self.track_index} "
+            f"({self.final_path}) at {self.backup.path}"
+        )
 
 
 @dataclass(slots=True)
@@ -892,73 +998,58 @@ class _CaptureCore:
         self._aggregate_device_id = None
         return errors
 
-    @staticmethod
-    def _path_exists_including_symlink(path: Path) -> bool:
-        return os.path.lexists(path)
-
-    @staticmethod
-    def _path_signature(path: Path) -> tuple[int, int, int, int]:
-        path_stat = path.lstat()
-        return (
-            path_stat.st_dev,
-            path_stat.st_ino,
-            path_stat.st_size,
-            path_stat.st_mtime_ns,
-        )
-
     def _prepare_publication_backups(
         self,
         transaction: _OutputPublishTransaction,
     ) -> None:
         """Snapshot every existing output file before replacing any of them."""
         for entry in transaction.entries:
-            if not self._path_exists_including_symlink(entry.final_path):
+            original = _lstat_if_present(entry.final_path)
+            if original is None:
                 continue
-            path_stat = entry.final_path.lstat()
-            if not stat.S_ISREG(path_stat.st_mode):
+            if not stat.S_ISREG(original.st_mode):
                 raise OSError(f"Output path is not a regular file: {entry.final_path}")
-            entry.original_existed = True
-            entry.original_signature = self._path_signature(entry.final_path)
-            file_descriptor, backup_name = tempfile.mkstemp(
-                dir=entry.final_path.parent,
-                prefix=f".{entry.final_path.name}.",
-                suffix=".catap-backup",
-            )
-            entry.backup_path = Path(backup_name)
-            os.close(file_descriptor)
-            shutil.copy2(entry.final_path, entry.backup_path)
+            entry.original = original
+            with contextlib.ExitStack() as stack:
+                source = _open_for_reading(entry.final_path)
+                stack.callback(os.close, source)
+                if not _unchanged_file(original, os.fstat(source)):
+                    raise OSError(
+                        f"Output file changed while saving: {entry.final_path}"
+                    )
+                fd, name = tempfile.mkstemp(
+                    dir=entry.final_path.parent,
+                    prefix=f".{entry.final_path.name}.",
+                    suffix=".catap-backup",
+                )
+                stack.callback(os.close, fd)
+                backup = _OutputBackup(Path(name))
+                entry.backup = backup
+                try:
+                    if _fcopyfile(source, fd, None, _COPYFILE_DATA | _COPYFILE_STAT):
+                        error = ctypes.get_errno()
+                        raise OSError(error, os.strerror(error), entry.final_path)
+                finally:
+                    # Even a partial copy must be identified before cleanup.
+                    backup.identity = os.fstat(fd)
+                if backup.identity.st_size != original.st_size:
+                    raise OSError(f"Incomplete backup of {entry.final_path}")
+            backup.complete = True
 
     def _verify_unchanged_output_file(self, entry: _OutputPublishEntry) -> None:
         """Refuse to overwrite an output file changed after its snapshot."""
-        exists = self._path_exists_including_symlink(entry.final_path)
-        if entry.original_existed:
-            if (
-                not exists
-                or self._path_signature(entry.final_path) != entry.original_signature
-            ):
+        if entry.backup is not None:
+            entry.backup.verify()
+        current = _lstat_if_present(entry.final_path)
+        if entry.original is not None:
+            if not _matches_snapshot(entry.final_path, entry.original, current):
                 raise RuntimeError(
                     f"Output file changed while saving: {entry.final_path}"
                 )
-        elif exists:
+        elif current is not None:
             raise RuntimeError(
                 f"A file appeared at the output path while saving: {entry.final_path}"
             )
-
-    def _rename_took_effect(self, entry: _OutputPublishEntry) -> bool:
-        """True when a track's replace() raised after moving the partial file.
-
-        A rename can take effect and still raise, as on a network volume that
-        loses the server's reply. The partial file is then gone, and the
-        output path holds a file that wasn't there before saving. A partial
-        file that vanished during recording leaves the output path unchanged.
-        """
-        if entry.file.location() == entry.file.partial_path:
-            return False
-        try:
-            signature = self._path_signature(entry.final_path)
-        except FileNotFoundError:
-            return False
-        return not entry.original_existed or signature != entry.original_signature
 
     def _publish_track(self, entry: _OutputPublishEntry) -> None:
         """Keep a read handle across the rename in case its outcome is ambiguous."""
@@ -967,23 +1058,18 @@ class _CaptureCore:
             # Read access is optional. A recording can have write-only permissions.
             source = None
             with contextlib.suppress(OSError):
-                source = os.open(
-                    file.partial_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                )
+                source = _open_for_reading(file.partial_path)
                 stack.callback(os.close, source)
             self._verify_unchanged_output_file(entry)
             file.verify(file.partial_path)
             entry.attempted = True
             try:
-                file.partial_path.replace(file.final_path)
+                entry.publish()
             except OSError:
                 if source is not None:
                     with contextlib.suppress(OSError):
-                        if self._rename_took_effect(entry):
-                            entry.published = True
-                            file.recognize_copy(source)
+                        entry.recognize_moved_copy(source)
                 raise
-            entry.published = True
 
     def _commit_publication(
         self,
@@ -992,18 +1078,66 @@ class _CaptureCore:
         """Delete backup files after every track is saved."""
         errors: list[BaseException] = []
         for entry in transaction.entries:
-            backup_path = entry.backup_path
-            if backup_path is None:
-                continue
             try:
-                backup_path.unlink(missing_ok=True)
+                entry.discard_backup()
             except BaseException as exc:
                 errors.append(exc)
-            else:
-                entry.backup_path = None
         if not errors:
             self._publish_transaction = None
+        elif isinstance(errors[0], OSError):
+            message = f"Tracks saved, but backup cleanup failed: {errors[0]}"
+            backups = "".join(entry.backup_details() for entry in transaction.entries)
+            errors[0] = _translate_exception(
+                _BackupCleanupError, message + backups, errors[0]
+            )
         return errors
+
+    @staticmethod
+    def _rollback_track(entry: _OutputPublishEntry) -> None:
+        """Reconcile the files we can identify on this attempt.
+
+        A server can perform a rename and lose its reply. Missing paths
+        cannot tell us whether that happened, even on a later stop().
+        """
+        if not entry.attempted:
+            entry.discard_backup()
+            return
+
+        current = _lstat_if_present(entry.final_path)
+        backup = entry.backup
+        if backup is not None and (
+            _matches_snapshot(entry.final_path, entry.original, current)
+            or _matches_snapshot(entry.final_path, backup.identity, current)
+        ):
+            # The original is still in place, or a prior restore took effect
+            # without a reply. Only now is the backup redundant.
+            entry.discard_backup()
+            return
+
+        if current is not None:
+            identity = entry.file.identity
+            if identity is not None and os.path.samestat(identity, current):
+                partial = entry.file.partial_path
+                if current.st_nlink > 1 and _unchanged_file(
+                    current, _lstat_if_present(partial)
+                ):
+                    # The link succeeded but removing the old name failed.
+                    entry.file.verify(entry.final_path)
+                    entry.final_path.unlink()
+                else:
+                    _move_exclusive(entry.final_path, partial, current)
+            elif backup is None and entry.file.location() == entry.file.partial_path:
+                # The rename failed and an unrelated file appeared. We have
+                # no previous output to restore and our recording is safe.
+                return
+            else:
+                raise FileExistsError(
+                    errno.EEXIST, "Unverified file at output path", entry.final_path
+                )
+
+        if backup is not None:
+            _move_exclusive(backup.path, entry.final_path, backup.verify())
+            entry.backup = None
 
     def _rollback_publication(
         self,
@@ -1015,70 +1149,51 @@ class _CaptureCore:
         errors. A retry that finishes the rollback still returns the first
         error so the final exception lists each track's current file path.
         """
-        errors: list[BaseException] = []
+        errors: dict[int, BaseException] = {}
         for entry in transaction.entries:
             if entry.restored:
                 continue
             try:
-                # If this track's rename wasn't attempted, any file at its
-                # output path isn't ours even if its partial file is gone.
-                if entry.attempted and not entry.published:
-                    entry.published = self._rename_took_effect(entry)
-
-                if entry.published and not entry.published_removed:
-                    # Move the new recording back to partial_path instead of
-                    # deleting it. If something else removed it, there is
-                    # nothing to move back and raising here would make every
-                    # retry fail the same way.
-                    with contextlib.suppress(FileNotFoundError):
-                        entry.file.verify(entry.final_path)
-                        _restore_file(entry.final_path, entry.file.partial_path)
-                    entry.published_removed = True
-
-                backup_path = entry.backup_path
-                if entry.original_existed and entry.published:
-                    if backup_path is not None and backup_path.exists():
-                        _restore_file(backup_path, entry.final_path)
-                        entry.backup_path = None
-                    elif not self._path_exists_including_symlink(entry.final_path):
-                        raise OSError(
-                            "Original multitrack output backup disappeared: "
-                            f"{entry.final_path}"
-                        )
-                    entry.restored = True
-                else:
-                    if backup_path is not None:
-                        backup_path.unlink(missing_ok=True)
-                        entry.backup_path = None
-                    entry.restored = True
+                self._rollback_track(entry)
             except BaseException as exc:
-                errors.append(exc)
+                errors[entry.track_index] = exc
+            else:
+                entry.restored = True
 
-        if not errors and all(entry.restored for entry in transaction.entries):
+        if not errors:
             self._publish_transaction = None
-        return [self._unsaved_recording_error(transaction), *errors]
+        return [self._unsaved_recording_error(transaction, errors), *errors.values()]
 
     def _unsaved_recording_error(
         self,
         transaction: _OutputPublishTransaction,
+        errors: dict[int, BaseException],
     ) -> Exception:
-        """Build the OSError for a failed save, naming each track's file.
-
-        Lists each track's partial file, or its output path if rollback hasn't
-        moved it back yet. Omits tracks missing from both locations.
-        """
+        """Report recovery information in str(error), which is what the CLI prints."""
         cause = transaction.failure
         assert cause is not None
-        kept = {entry.track_index: entry.file for entry in transaction.entries}
-        message = f"Failed to save the recording: {cause}{self._kept_in(kept)}"
-        return _translate_exception(OSError, message, cause)
+        message = [f"Failed to save the recording: {cause}"]
+        kept: dict[int, Path | None] = {}
+        for entry in transaction.entries:
+            index = entry.track_index
+            kept[index] = entry.file.location()
+            if index in errors:
+                message.append(f". Recovery pending for track {index}: {errors[index]}")
+                message.append(entry.backup_details())
+                if entry.attempted and kept[index] is None:
+                    message.append(
+                        f". Unverified recording paths for track {index}: "
+                        f"{entry.file.partial_path}, {entry.final_path}"
+                    )
+        message.append(self._kept_in(kept))
+        return _translate_exception(_PublicationError, "".join(message), cause)
 
-    def _kept_in(self, files: dict[int, _PartialFile]) -> str:
+    def _kept_in(self, locations: dict[int, Path | None]) -> str:
         """Return the end of an error message that says where the audio is."""
         names = [
             f"{path} (track {track_index})" if self.track_count > 1 else str(path)
-            for track_index, file in files.items()
-            if (path := file.location()) is not None
+            for track_index, path in locations.items()
+            if path is not None
         ]
         return f". The recorded audio was kept in {', '.join(names)}" if names else ""
 
@@ -1093,7 +1208,7 @@ class _CaptureCore:
                     self._capture_failure_event.set()
                     message = (
                         f"Failed to save the recording to {file.final_path}: {exc}"
-                        f"{self._kept_in({track_index: file})}"
+                        f"{self._kept_in({track_index: file.location()})}"
                     )
                     return [_translate_exception(OSError, message, exc)]
             return []
@@ -1248,10 +1363,10 @@ class _CaptureCore:
             elif self._reached_recording and not errors:
                 errors.extend(self._save_files())
             else:
-                kept: dict[int, _PartialFile] = {}
+                kept: dict[int, Path | None] = {}
                 for track_index, file in self._files.items():
                     if self._reached_recording and file.frame_count:
-                        kept[track_index] = file
+                        kept[track_index] = file.location()
                     else:
                         cleanup_errors.extend(self._delete_file(file))
                 if where := self._kept_in(kept):
