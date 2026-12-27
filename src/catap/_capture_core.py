@@ -23,6 +23,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from catap._capture_engine import (
     _TapCaptureEngine,
@@ -174,8 +175,9 @@ class _OutputPublishEntry:
     file: _PartialFile
     original: os.stat_result | None = None
     backup: _OutputBackup | None = None
-    attempted: bool = False
-    restored: bool = False
+    # A move is unconfirmed until it returns or we can see a candidate at
+    # the destination. Seeing a file does not establish its identity.
+    state: Literal["untouched", "unconfirmed", "observed", "restored"] = "untouched"
 
     @property
     def final_path(self) -> Path:
@@ -1062,7 +1064,7 @@ class _CaptureCore:
                 stack.callback(os.close, source)
             self._verify_unchanged_output_file(entry)
             file.verify(file.partial_path)
-            entry.attempted = True
+            entry.state = "unconfirmed"
             try:
                 entry.publish()
             except OSError:
@@ -1070,6 +1072,7 @@ class _CaptureCore:
                     with contextlib.suppress(OSError):
                         entry.recognize_moved_copy(source)
                 raise
+            entry.state = "observed"
 
     def _commit_publication(
         self,
@@ -1099,7 +1102,7 @@ class _CaptureCore:
         A server can perform a rename and lose its reply. Missing paths
         cannot tell us whether that happened, even on a later stop().
         """
-        if not entry.attempted:
+        if entry.state == "untouched":
             entry.discard_backup()
             return
 
@@ -1115,6 +1118,7 @@ class _CaptureCore:
             return
 
         if current is not None:
+            entry.state = "observed"
             identity = entry.file.identity
             if identity is not None and os.path.samestat(identity, current):
                 partial = entry.file.partial_path
@@ -1134,6 +1138,18 @@ class _CaptureCore:
                 raise FileExistsError(
                     errno.EEXIST, "Unverified file at output path", entry.final_path
                 )
+        elif backup is None:
+            if entry.state == "unconfirmed":
+                # No reply and neither name visible can mean an outage.
+                entry.file.verify(entry.file.partial_path)
+            # Without a backup to move, no exclusive rename will catch a
+            # stale negative lookup for a previously published track.
+            try:
+                fd = _open_for_reading(entry.final_path)
+            except FileNotFoundError:
+                return
+            os.close(fd)
+            raise OSError(f"Conflicting lookups at output path: {entry.final_path}")
 
         if backup is not None:
             _move_exclusive(backup.path, entry.final_path, backup.verify())
@@ -1151,14 +1167,14 @@ class _CaptureCore:
         """
         errors: dict[int, BaseException] = {}
         for entry in transaction.entries:
-            if entry.restored:
+            if entry.state == "restored":
                 continue
             try:
                 self._rollback_track(entry)
             except BaseException as exc:
                 errors[entry.track_index] = exc
             else:
-                entry.restored = True
+                entry.state = "restored"
 
         if not errors:
             self._publish_transaction = None
@@ -1180,7 +1196,7 @@ class _CaptureCore:
             if index in errors:
                 message.append(f". Recovery pending for track {index}: {errors[index]}")
                 message.append(entry.backup_details())
-                if entry.attempted and kept[index] is None:
+                if entry.state != "untouched" and kept[index] is None:
                     message.append(
                         f". Unverified recording paths for track {index}: "
                         f"{entry.file.partial_path}, {entry.final_path}"
