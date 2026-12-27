@@ -1385,6 +1385,62 @@ def test_stop_does_not_take_an_older_file_for_a_recording_whose_partial_file_is_
     assert _names(tmp_path) == ["recording.wav"]
 
 
+@pytest.mark.parametrize("symlink", [False, True], ids=["file", "symlink-to-recording"])
+def test_stop_refuses_to_save_a_replacement_at_the_partial_path(
+    simulate: _Simulator, tmp_path: Path, symlink: bool
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    output_path.write_bytes(b"older recording")
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    partial = _partial_path(output_path)
+    moved = partial.rename(tmp_path / "moved.wav")
+    if symlink:
+        partial.symlink_to(moved)
+    else:
+        partial.write_bytes(b"unrelated")
+    tap.deliver(_silence(2))
+
+    with pytest.raises(OSError, match="Partial file was replaced") as raised:
+        recorder.stop()
+
+    assert str(partial) in str(raised.value)
+    assert "kept in" not in str(raised.value)
+    assert recorder.capture_failed
+    assert not recorder.needs_cleanup
+    assert tap.released
+    assert output_path.read_bytes() == b"older recording"
+    assert _saved_frames(moved) == 2
+    if symlink:
+        assert partial.readlink() == moved
+    else:
+        assert partial.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("frames", [0, 2])
+def test_failed_capture_neither_deletes_nor_reports_a_replacement_as_kept(
+    simulate: _Simulator, tmp_path: Path, frames: int
+) -> None:
+    output_path = tmp_path / "recording.wav"
+    recorder, tap = simulate(output_path)
+    recorder.start()
+    partial = _partial_path(output_path)
+    moved = partial.rename(tmp_path / "moved.wav")
+    partial.write_bytes(b"unrelated")
+    if frames:
+        tap.deliver(_silence(frames))
+    tap.before["stop"] = _raise(OSError("device stop failed"))
+
+    with pytest.raises(OSError, match="device stop failed") as raised:
+        recorder.stop()
+
+    assert "kept in" not in str(raised.value)
+    assert partial.read_bytes() == b"unrelated"
+    assert _saved_frames(moved) == frames
+    assert not output_path.exists()
+    assert not recorder.needs_cleanup
+
+
 def test_stop_saves_the_buffer_the_device_delivers_while_it_stops(
     simulate: _Simulator, tmp_path: Path
 ) -> None:

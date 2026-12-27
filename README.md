@@ -256,11 +256,13 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
   the file is moved to the output path, replacing any existing file there.
 - **Failed recordings:** If capture fails (dropped buffers, a vanished tap, a
   format change, a full disk, or an exception in `on_buffer`) or the file
-  can't be saved, `stop()` raises an error naming the partial file, keeps any
-  recorded audio there, and leaves any existing output file untouched. Rename
-  the file so it ends in `.wav` to play it. Dropped audio is missing from the
-  file, and audio after a format change can sound wrong. `record_for()` and
-  the CLI stop as soon as a failure is detected.
+  can't be saved, `stop()` raises an error and leaves any existing output file
+  untouched. The error names the partial file if `catap` can still locate the
+  recorded audio. Rename the file so it ends in `.wav` to play it. Dropped
+  audio is missing from the file, and audio after a format change can sound
+  wrong. `record_for()` and the CLI stop as soon as a failure is detected.
+- Leave the partial file in place until `stop()` finishes. If another file
+  takes its place, `catap` refuses to save or delete the replacement.
 - **Deleting partial files:** On a failed capture, `catap` deletes a partial
   file only if it holds no audio. It also deletes partial files when `start()`
   fails or is interrupted by Ctrl-C. Delete kept partial files yourself when
@@ -293,8 +295,7 @@ print(session.track_labels, session.track_captured_only_silence)
 A missing `output_dir` is created automatically. Explicit `output_paths=`
 entries must point to distinct files in existing directories. If any track
 fails (dropped buffers, a vanished tap, a format change, etc.), no track is
-saved. Each track's recorded audio is kept in its partial file, and the error
-lists those paths.
+saved. The error lists the files where `catap` could locate each track's audio.
 
 ### Live tap retargeting
 
