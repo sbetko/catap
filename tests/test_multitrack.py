@@ -18,6 +18,7 @@ import pytest
 
 import catap._capture_core as core_module
 import catap._capture_engine as capture_module
+import catap.cli as cli
 from _fakes import CtrlC, FakeCaptureEngine, enqueue_audio
 from catap._capture_core import _anchor_output_paths
 from catap._multitrack import MultitrackAudioRecorder
@@ -1330,6 +1331,87 @@ def test_commit_does_not_delete_a_backup_modified_in_place(
     recorder.stop()
     assert not recorder.needs_cleanup
     assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
+@pytest.mark.parametrize("still_blocked", [False, True], ids=["resolved", "pending"])
+def test_cli_reports_locations_after_its_cleanup_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    rollback: bool,
+    still_blocked: bool,
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    outputs[0].write_bytes(b"previous take")
+    recorder, _ = _two_track_recorder(monkeypatch, outputs)
+    restore = core_module._move_exclusive
+    unlink = Path.unlink
+    attempts = 0
+
+    def interrupt(path: Path) -> None:
+        nonlocal attempts
+        if not path.name.endswith(".catap-backup"):
+            return
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("backup busy")
+        if still_blocked and attempts == 2:
+            raise TimeoutError("backup unavailable on retry")
+
+    def restore_backup(source: Path, target: Path, identity: os.stat_result) -> None:
+        interrupt(source)
+        restore(source, target, identity)
+
+    def unlink_backup(path: Path, missing_ok: bool = False) -> None:
+        interrupt(path)
+        unlink(path, missing_ok=missing_ok)
+
+    def on_started() -> None:
+        _give_each_track_one_frame(recorder)
+        if rollback:
+            _around_rename(
+                monkeypatch,
+                _partial_paths(outputs)[1],
+                before=_raise(OSError("publish denied")),
+            )
+
+    monkeypatch.setattr(core_module, "_move_exclusive", restore_backup)
+    monkeypatch.setattr(Path, "unlink", unlink_backup)
+    result = cli._run_capture(
+        recorder,
+        0,
+        on_started=on_started,
+        on_stopped=lambda: pytest.fail("save failed"),
+    )
+    error = capsys.readouterr().err
+    assert result == 1
+    assert attempts == 2
+    assert "backup busy" not in error
+    if still_blocked:
+        assert recorder.needs_cleanup
+        (backup,) = tmp_path.glob("*.catap-backup")
+        assert "backup unavailable on retry" in error
+        assert str(backup) in error
+        assert backup.read_bytes() == b"previous take"
+        if rollback:
+            with pytest.raises(OSError, match="publish denied"):
+                recorder.stop()
+        else:
+            recorder.stop()
+    else:
+        assert ".catap-backup" not in error
+    assert not recorder.needs_cleanup
+    assert not list(tmp_path.glob("*.catap-backup"))
+    if rollback:
+        assert "publish denied" in error
+        assert _kept_in(_partial_paths(outputs)) in error
+        assert outputs[0].read_bytes() == b"previous take"
+    else:
+        assert "Tracks saved" in error
+        if not still_blocked:
+            assert "cleanup succeeded on retry" in error
+        assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
 
 
 def test_backup_copy_cannot_write_through_a_reused_name(
