@@ -232,6 +232,11 @@ class AudioRecorder:
         return self._core.captured_only_silence
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Input sample time jumps of at least one frame, including resets."""
+        return self._core.sample_time_discontinuities
+
+    @property
     def frames_recorded(self) -> int:
         """Number of queued audio frames drained by the worker thread so far."""
         return self._core.frames_recorded

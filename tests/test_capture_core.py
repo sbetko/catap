@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import threading
 import time
+import wave
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -79,10 +80,16 @@ class _FakeNativeRecorder:
         self._lock = threading.Lock()
         self._queued: list[NativeAudioChunk] = []
 
-    def deliver(self, tracks: Sequence[bytes], frame_count: int = 1) -> None:
+    def deliver(
+        self,
+        tracks: Sequence[bytes],
+        frame_count: int = 1,
+        *,
+        sample_time: float | None = None,
+    ) -> None:
         """Queue one buffer per track, matching a single IOProc callback."""
         group = [
-            NativeAudioChunk(data, frame_count, None, index)
+            NativeAudioChunk(data, frame_count, sample_time, index)
             for index, data in enumerate(tracks)
         ]
         with self._lock:
@@ -287,6 +294,29 @@ def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
 
 def _names(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.iterdir())
+
+
+def test_sample_time_jumps_are_counted_once_per_group_and_keep_both_wavs(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build()
+    rig.core.start()
+    # Observed on a 48 kHz mic-clocked aggregate as a tap changed rate.
+    # The second timestamp is 4,072 frames past the expected start.
+    for i, start in enumerate((78_604, 83_188, 83_700, 0)):
+        rig.native.deliver(
+            [bytes([i, t]) * 512 for t in range(2)], 512, sample_time=start
+        )
+    rig.core.stop()
+
+    assert rig.core.sample_time_discontinuities == 2
+    assert rig.core.frames_recorded == 4 * 512
+    assert not rig.core.capture_failed
+    for track in range(2):
+        with wave.open(str(tmp_path / f"track-{track}.wav"), "rb") as wav:
+            assert wav.getnframes() == 4 * 512
+            for i in range(4):
+                assert wav.readframes(512) == bytes([i, track]) * 512
 
 
 @_BOTH_RECORDERS

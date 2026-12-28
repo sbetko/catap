@@ -251,6 +251,11 @@ class MultitrackAudioRecorder:
         return self._core.wait_for_capture_failure(timeout)
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Sample time jumps of at least one frame on the shared input clock."""
+        return self._core.sample_time_discontinuities
+
+    @property
     def frames_recorded(self) -> int:
         """Frames delivered to the first track's worker thread so far."""
         return self._core.frames_recorded

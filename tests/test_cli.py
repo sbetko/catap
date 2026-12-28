@@ -38,6 +38,7 @@ class _SuccessfulSession:
         self.output = output
         self.tap_id = 42
         self.duration_seconds = 0.01
+        self.sample_time_discontinuities = 0
         self.captured_only_silence = False
         self._capture_failure_event = threading.Event()
 
@@ -916,6 +917,24 @@ _RECORDING_COMMANDS = [
     pytest.param(["record", "Music", "Zoom"], id="record"),
     pytest.param(["record-multitrack", "Music", "Zoom"], id="record-multitrack"),
 ]
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+def test_recording_warns_about_sample_time_jumps_after_saving(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    signals = _FakeSignalModule()
+    session = _InterruptibleSession(on_wait=signals.interrupt)
+    session.sample_time_discontinuities = 2
+    _install_interruptible_recording(monkeypatch, session, signals)
+
+    assert main(argv) == 0
+    captured = capsys.readouterr()
+    assert "Saved" in captured.out
+    assert "2 input sample time jumps" in captured.err
+    assert "may contain gaps" in captured.err
 
 
 @pytest.mark.parametrize("argv", _RECORDING_COMMANDS)

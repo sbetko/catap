@@ -618,6 +618,12 @@ class RecordingSession:
         return recorder.wait_for_capture_failure(timeout)
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Input sample time jumps of at least one frame, including resets."""
+        recorder = self._recorder
+        return recorder.sample_time_discontinuities if recorder is not None else 0
+
+    @property
     def frames_recorded(self) -> int:
         """Number of frames recorded in the current or most recent capture."""
         if self._recorder is None:
@@ -1187,6 +1193,12 @@ class MultitrackRecordingSession:
         if not recorder.is_recording:
             raise RuntimeError("Not recording")
         return recorder.wait_for_capture_failure(timeout)
+
+    @property
+    def sample_time_discontinuities(self) -> int:
+        """Sample time jumps of at least one frame on the shared input clock."""
+        recorder = self._recorder
+        return recorder.sample_time_discontinuities if recorder is not None else 0
 
     @property
     def frames_recorded(self) -> int:

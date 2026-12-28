@@ -196,6 +196,19 @@ During a long capture, background failures (such as queue overflow or a
 vanished tap) set `session.capture_failed` and wake
 `session.wait_for_capture_failure()`, and `stop()` then raises the error.
 
+### Checking for gaps
+
+A device change can skip audio even when every track stays at the same
+sample rate. Check `session.sample_time_discontinuities` during or after a
+recording. The CLI warns after a successful recording if this count is
+nonzero. The WAV contains the frames received, with no silence added.
+
+The count increases once per buffer group when the input sample time jumps
+forward or backward by at least one frame from the expected next position.
+A clock reset also counts, so a jump alone cannot tell you how many frames
+are missing. A missing timestamp breaks the comparison. Zero means no jumps
+were observed. The count resets on the next capture.
+
 ### Capture variants
 
 Session builders accept `mute=` (a `bool` or `TapMuteBehavior`), `mono=True`,

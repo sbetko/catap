@@ -350,6 +350,8 @@ class _CaptureCore:
         self._publish_transaction: _OutputPublishTransaction | None = None
 
         self._stats_lock = threading.Lock()
+        self._next_sample_time: float | None = None
+        self._sample_time_discontinuities = 0
         self._accepted_frames = [0] * track_count
         self._dropped_buffers = [0] * track_count
         self._dropped_frames = [0] * track_count
@@ -661,7 +663,19 @@ class _CaptureCore:
             # The clock or layout can change while read() is in progress.
             if abort_event.is_set():
                 return drained
+            self._check_sample_time(first_chunk)
             self._enqueue_native_group(group)
+
+    def _check_sample_time(self, chunk: NativeAudioChunk) -> None:
+        """Count whole-frame jumps once per group, before any worker drops."""
+        # Only the drain thread advances this clock. A missing timestamp breaks
+        # the comparison. A clock reset tells us nothing about frames lost.
+        start = chunk.input_sample_time
+        expected = self._next_sample_time
+        self._next_sample_time = None if start is None else start + chunk.frame_count
+        if start is not None and expected is not None and abs(start - expected) >= 1:
+            with self._stats_lock:
+                self._sample_time_discontinuities += 1
 
     def _validate_native_group(self, group: Sequence[NativeAudioChunk]) -> None:
         """Enforce the native all-buffers/same-timeline contract again."""
@@ -896,8 +910,10 @@ class _CaptureCore:
             # start() can't leave stale stream formats behind.
             self._stream_formats = []
             self._public_formats = []
+            self._next_sample_time = None
             with self._stats_lock:
                 track_count = self.track_count
+                self._sample_time_discontinuities = 0
                 self._accepted_frames = [0] * track_count
                 self._dropped_buffers = [0] * track_count
                 self._dropped_frames = [0] * track_count
@@ -1469,6 +1485,12 @@ class _CaptureCore:
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait for failure without stopping or cleaning up any capture state."""
         return self._capture_failure_event.wait(timeout)
+
+    @property
+    def sample_time_discontinuities(self) -> int:
+        """Number of observed jumps in the aggregate input sample clock."""
+        with self._stats_lock:
+            return self._sample_time_discontinuities
 
     @property
     def frames_recorded(self) -> int:
