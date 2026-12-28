@@ -270,7 +270,7 @@ def test_record_system_audio_smoke(tmp_path) -> None:
 
 
 def test_record_multitrack_smoke(tmp_path) -> None:
-    """Two players recorded as separate sample-synchronized tracks."""
+    """Two players produce separate files with equal frame counts."""
     if not RUN_INTEGRATION:
         pytest.skip("set CATAP_RUN_INTEGRATION=1 to run integration smoke tests")
 
@@ -323,14 +323,14 @@ def test_record_multitrack_smoke(tmp_path) -> None:
             assert wav_file.getframerate() > 0
             frame_counts.add(wav_file.getnframes())
     assert len(frame_counts) == 1, (
-        f"multitrack outputs are not sample-locked: {frame_counts}"
+        f"multitrack outputs have different frame counts: {frame_counts}"
     )
 
 
 def test_record_multitrack_with_microphone_delivers_aligned_tracks(
     tmp_path,
 ) -> None:
-    """A real microphone track stays aligned with a non-silent tap track."""
+    """Check track lengths, rates, microphone activity and the digital tone."""
     if not RUN_TONE_INTEGRATION:
         pytest.skip(
             "set CATAP_RUN_TONE_INTEGRATION=1 to run the microphone multitrack test"

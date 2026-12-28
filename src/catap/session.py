@@ -936,13 +936,11 @@ def _derive_track_paths(
 
 
 class MultitrackRecordingSession:
-    """Record several sources as sample-synchronized tracks.
+    """Record separate tracks on one aggregate device clock.
 
-    One tap is created per source and every tap is captured through a
-    single aggregate device, so all tracks share one clock. Optionally a
-    hardware input device (microphone) records alongside the taps as extra
-    tracks. Track order is the aggregate's stream order: input-device
-    tracks first, then taps.
+    Each source has its own tap. Optional input-device tracks come first,
+    followed by the taps in aggregate stream order. Sources can have
+    different delays even when their sample times match.
 
     If any track fails (a dropped buffer group, a vanished tap, or a format
     change), no track is saved. Each track's recorded audio is kept in a
@@ -1535,7 +1533,7 @@ def record_multitrack(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> MultitrackRecordingSession:
     """
-    Create a session recording each app as its own synchronized track.
+    Create a session recording apps on separate tracks with a shared clock.
 
     Optionally records an input device (microphone) alongside the apps.
     See ``MultitrackRecordingSession.from_processes`` for details.

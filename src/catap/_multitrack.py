@@ -34,11 +34,10 @@ _POLICY = _CapturePolicy(
 
 
 class MultitrackAudioRecorder:
-    """Record several Core Audio taps (plus an optional input device) as
-    sample-synchronized tracks.
+    """Record multiple taps and an optional input device on one clock.
 
-    This recorder reads all tracks through a single private aggregate device
-    so they share a clock. It can write a WAV file per track, pass buffers to
+    A private aggregate device groups the tracks. Latency can differ between
+    sources. The recorder can write a WAV file per track, pass buffers to
     an ``on_track_buffer`` callback, or both. If capture fails on any track,
     recorded audio stays in partial files.
     """

@@ -214,7 +214,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     multitrack_parser = subparsers.add_parser(
         "record-multitrack",
-        help="Record each app as its own synchronized track",
+        help="Record apps on separate tracks with a shared clock",
     )
     multitrack_parser.add_argument(
         "app_names",

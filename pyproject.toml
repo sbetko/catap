@@ -1,7 +1,7 @@
 [project]
 name = "catap"
 version = "0.7.0"
-description = "Python bindings and recorder for Apple's Core Audio process taps"
+description = "Record and stream macOS system audio and individual apps with Core Audio process taps"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,6 +17,8 @@ keywords = [
     "capture",
     "process-audio",
     "system-audio",
+    "multitrack",
+    "process-taps",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -54,6 +56,7 @@ Homepage = "https://github.com/sbetko/catap"
 Documentation = "https://github.com/sbetko/catap#readme"
 Repository = "https://github.com/sbetko/catap"
 Issues = "https://github.com/sbetko/catap/issues"
+Changelog = "https://github.com/sbetko/catap/blob/main/CHANGELOG.md"
 
 [project.scripts]
 catap = "catap.cli:main"
