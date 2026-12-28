@@ -11,6 +11,9 @@ All notable changes to this project will be documented in this file.
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a
   hardware input clocks the recording no longer fails the capture.
+- Sessions and recorders expose `sample_time_discontinuities`. The CLI
+  warns about jumps in the input sample clock, which can indicate gaps
+  even when the recording finishes successfully.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path

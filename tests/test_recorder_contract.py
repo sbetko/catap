@@ -404,6 +404,7 @@ def test_public_names() -> None:
         "max_pending_buffers",
         "needs_cleanup",
         "output_path",
+        "sample_time_discontinuities",
         "start",
         "stop",
         "stream_format",
@@ -890,6 +891,32 @@ def test_frames_recorded_and_duration_seconds_count_captured_audio(
 
     assert recorder.frames_recorded == 5
     assert recorder.duration_seconds == 5 / 48_000
+
+
+def test_sample_time_discontinuities_count_jumps_without_filling_gaps(
+    simulate: _Simulator,
+) -> None:
+    received: list[AudioBuffer] = []
+    recorder, tap = simulate(on_buffer=received.append)
+    assert recorder.sample_time_discontinuities == 0
+    recorder.start()
+    # A clock reset, a missing timestamp and a small fractional correction.
+    # Only the reset is a jump of at least one frame between adjacent clocks.
+    times = [100.5, 102.5, 0.0, None, 900.0, 902.25, 904.25]
+    for timestamp in times:
+        tap.deliver(_silence(2), sample_time=timestamp)
+    _wait_until(lambda: recorder.frames_recorded == 2 * len(times))
+    assert recorder.sample_time_discontinuities == 1
+    assert not recorder.capture_failed
+    recorder.stop()
+
+    assert recorder.sample_time_discontinuities == 1
+    assert [buf.input_sample_time for buf in received] == times
+    recorder.start()
+    tap.deliver(_silence(3), sample_time=10_000.0)
+    tap.deliver(_silence(1), sample_time=10_003.0)
+    recorder.stop()
+    assert recorder.sample_time_discontinuities == 0
 
 
 def test_captured_only_silence_turns_false_at_the_first_nonzero_sample(

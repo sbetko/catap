@@ -70,6 +70,7 @@ class _FakeRecorder:
         self.undo_start_calls = 0
         self.stop_calls = 0
         self.frames_recorded = 24_000
+        self.sample_time_discontinuities = 2
         self.duration_seconds = 0.5
         self._capture_failed = False
         self.failure_wait_timeouts: list[float | None] = []
@@ -210,6 +211,7 @@ class _FakeMultitrackRecorder:
             True for _ in range(input_stream_count + len(tap_ids))
         )
         self.frames_recorded = 48_000
+        self.sample_time_discontinuities = 3
         self.duration_seconds = 1.0
         self._capture_failed = False
         self.failure_wait_timeouts: list[float | None] = []
@@ -460,6 +462,7 @@ def test_record_process_context_manager_manages_lifecycle(
     assert session.tap_description.is_private is True
     assert session.tap_description.mute_behavior == "muted"
     assert backend.created_recorders == []
+    assert session.sample_time_discontinuities == 0
 
     with session as active_session:
         assert active_session.tap_id == 77
@@ -472,6 +475,7 @@ def test_record_process_context_manager_manages_lifecycle(
     assert session.tap_id is None
     assert session.is_recording is False
     assert session.duration_seconds == 0.5
+    assert session.sample_time_discontinuities == 2
     assert recorder.start_calls == 1
     assert recorder.stop_calls == 1
     assert destroyed_tap_ids == [77]
@@ -1700,6 +1704,7 @@ def test_multitrack_session_creates_taps_on_start_and_destroys_on_stop(
     session.start()
 
     assert session.tap_ids == [101, 102]
+    assert session.sample_time_discontinuities == 3
     assert session.is_recording is True
     assert len(backend.created_multitrack_recorders) == 1
     recorder = backend.created_multitrack_recorders[0]

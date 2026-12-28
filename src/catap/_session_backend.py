@@ -42,6 +42,9 @@ class _RecorderLike(Protocol):
     def frames_recorded(self) -> int: ...
 
     @property
+    def sample_time_discontinuities(self) -> int: ...
+
+    @property
     def duration_seconds(self) -> float: ...
 
     @property
@@ -76,6 +79,9 @@ class _MultitrackRecorderLike(Protocol):
 
     @property
     def frames_recorded(self) -> int: ...
+
+    @property
+    def sample_time_discontinuities(self) -> int: ...
 
     @property
     def duration_seconds(self) -> float: ...
