@@ -260,6 +260,7 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
             native.reads_allowed.set()
         with contextlib.suppress(BaseException):
             rig.core.close()
+        assert rig.core not in core_module._NATIVE_OWNERS
 
 
 class _ImpatientJoin:
@@ -531,6 +532,7 @@ def test_stop_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
     assert rig.native.abandoned
     assert not rig.native.closed
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
     assert rig.core._lifecycle_state == "cleanup_failed"
 
@@ -626,6 +628,7 @@ def test_stop_keeps_a_capture_session_that_lost_its_aggregate_but_not_its_io_pro
     # Core Audio may still call the IOProc, which reads the native state.
     assert rig.native.abandoned
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
 
     core_audio.destroy_io_proc_status = 0
@@ -653,6 +656,7 @@ def test_failed_start_keeps_native_state_alive_when_the_io_proc_is_not_destroyed
     assert rig.native.abandoned
     assert not rig.native.closed
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
     assert rig.core._lifecycle_state == "cleanup_failed"
 

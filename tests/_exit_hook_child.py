@@ -12,6 +12,7 @@ SCENARIO is:
 - ``end``: exit normally.
 - ``raise``: exit with an uncaught exception.
 - ``dropped``: drop every reference to the recorders, then exit.
+- ``failed-drain``: do the same after the drain thread exits on a bad timestamp.
 - ``fail``: change the tap format so stop() fails and keeps the audio.
 - ``abandoned``: like ``fail``, but calls stop(), abandons it with two
   Ctrl-Cs, and delays ``threading.excepthook``.
@@ -40,7 +41,11 @@ from typing import Any, cast
 
 import catap._capture_core as core_module
 import catap._recording_support as support_module
-from _coreaudio_structs import AudioBuffer as CoreAudioBuffer
+from _coreaudio_structs import (
+    AudioBuffer as CoreAudioBuffer,
+    AudioTimeStamp,
+    kAudioTimeStampSampleTimeValid,
+)
 from _fakes import FakeCaptureEngine
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._multitrack import MultitrackAudioRecorder
@@ -94,7 +99,11 @@ def _no_drift_watch(*args: object) -> None:
     raise OSError("simulated capture registers no Core Audio listeners")
 
 
-def _feed(engine: _SimulatedCaptureEngine, frame_count: int) -> None:
+def _feed(
+    engine: _SimulatedCaptureEngine,
+    frame_count: int,
+    timestamp: AudioTimeStamp | None = None,
+) -> None:
     """Deliver ``frame_count`` frames the way Core Audio calls the IOProc."""
 
     class _AudioBufferList(ctypes.Structure):
@@ -120,7 +129,7 @@ def _feed(engine: _SimulatedCaptureEngine, frame_count: int) -> None:
             0,
             None,
             ctypes.byref(buffer_list),
-            None,
+            ctypes.byref(timestamp) if timestamp is not None else None,
             None,
             None,
             engine.client_data,
@@ -244,7 +253,24 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
 
     if scenario == "raise":
         raise RuntimeError("script failed before calling stop()")
-    if scenario == "dropped":
+    if scenario == "failed-drain":
+        _feed(
+            engines[0],
+            1,
+            AudioTimeStamp(
+                mSampleTime=float("nan"), mFlags=kAudioTimeStampSampleTimeValid
+            ),
+        )
+        # Neither the drain nor a helper finishing start() should still
+        # hold the owner when we drop the application's references.
+        drain = recorders[0]._core._drain_thread
+        assert drain is not None
+        for thread in threading.enumerate():
+            if thread is drain or thread.name == support_module._HELPER_THREAD_NAME:
+                thread.join(5.0)
+                assert not thread.is_alive()
+        assert recorders[0].capture_failed
+    if scenario in {"dropped", "failed-drain"}:
         # From here on only catap itself can still reach the recorders.
         del recorder, finishing
         recorders.clear()

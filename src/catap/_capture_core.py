@@ -69,6 +69,12 @@ from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 from catap.events import AudioPropertyEvent, kAudioObjectSystemObject
 
+# A live IOProc outlasts its drain thread if a read fails. Property
+# listeners are optional, and the exit registry holds only weak references.
+# Keep the owner reachable until native teardown or safe abandonment.
+_NATIVE_OWNERS: set[_CaptureCore] = set()
+_NATIVE_OWNERS_LOCK = threading.Lock()
+
 # Darwin's renamex_np checks the destination and moves in one operation.
 _RENAME_EXCL = 0x00000004  # <sys/stdio.h>
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -825,6 +831,8 @@ class _CaptureCore:
                         (capture_session, native_recorder)
                     )
             native_recorder.abandon()
+        with _NATIVE_OWNERS_LOCK:
+            _NATIVE_OWNERS.discard(self)
         self._native_recorder = None
         if safe_to_close:
             return []
@@ -910,6 +918,8 @@ class _CaptureCore:
 
             native_recorder = self._create_native_recorder()
             self._native_recorder = native_recorder
+            with _NATIVE_OWNERS_LOCK:
+                _NATIVE_OWNERS.add(self)
 
             capture_session = self._capture_engine.attach_io_proc(
                 aggregate_id,
