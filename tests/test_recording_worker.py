@@ -17,6 +17,7 @@ import pytest
 
 import catap._recording_worker as worker_module
 from _fakes import enqueue_audio
+from catap._native_coreaudio import NativeAudioChunk
 from catap.audio_buffer import (
     AudioBuffer as PublicAudioBuffer,
     AudioStreamFormat,
@@ -28,27 +29,9 @@ _tracked_workers: list[worker_module._AudioWorker] = []
 
 def _make_worker(
     *,
-    record_accepted_frames: Callable[[int], None] | None = None,
-    record_dropped_frames: Callable[[int], None] | None = None,
-    read_dropped_stats: Callable[[], tuple[int, int]] | None = None,
     capture_failure_event: threading.Event | None = None,
 ) -> worker_module._AudioWorker:
-    worker = worker_module._AudioWorker(
-        record_accepted_frames=(
-            (lambda num_frames: None)
-            if record_accepted_frames is None
-            else record_accepted_frames
-        ),
-        record_dropped_frames=(
-            (lambda num_frames: None)
-            if record_dropped_frames is None
-            else record_dropped_frames
-        ),
-        read_dropped_stats=(
-            (lambda: (0, 0)) if read_dropped_stats is None else read_dropped_stats
-        ),
-        capture_failure_event=capture_failure_event or threading.Event(),
-    )
+    worker = worker_module._AudioWorker(0, capture_failure_event or threading.Event())
     _tracked_workers.append(worker)
     return worker
 
@@ -320,31 +303,29 @@ def test_worker_rejects_double_start(tmp_path) -> None:
 def test_finish_reports_dropped_audio_when_worker_queue_overflows() -> None:
     callback_started = threading.Event()
     allow_callback_to_finish = threading.Event()
-    dropped_frames: list[int] = []
 
     def on_buffer(buffer: PublicAudioBuffer) -> None:
         del buffer
         callback_started.set()
         assert allow_callback_to_finish.wait(timeout=1)
 
-    worker = _make_worker(
-        record_dropped_frames=dropped_frames.append,
-        read_dropped_stats=lambda: (len(dropped_frames), sum(dropped_frames)),
+    event = threading.Event()
+    callbacks = worker_module._WorkerGroup("callback", event)
+    callbacks.start_track(
+        0, _make_worker_config(on_buffer=on_buffer, max_pending_buffers=1)
     )
-    config = _make_worker_config(on_buffer=on_buffer, max_pending_buffers=1)
-    worker.start(config)
-
-    assert enqueue_audio(worker, b"\x00\x01", 1)
-    assert callback_started.wait(timeout=1)
-    assert not enqueue_audio(worker, b"\x02\x03", 2)
-
-    allow_callback_to_finish.set()
-
-    [error], _ = worker.finish()
-
+    errors: list[BaseException] = []
+    try:
+        assert callbacks.enqueue([NativeAudioChunk(b"\x00\x01", 1, None)])
+        assert callback_started.wait(timeout=1)
+        assert not callbacks.enqueue([NativeAudioChunk(b"\x02\x03" * 2, 2, None)])
+        assert event.is_set()
+    finally:
+        allow_callback_to_finish.set()
+        callbacks.finish(errors, {})
+    [error] = errors
     assert type(error) is RuntimeError
-    assert str(error).startswith("Dropped 1 audio buffer(s) (2 frame(s))")
-    assert config.max_pending_buffers == 1
+    assert str(error).startswith("Dropped 1 callback buffer(s) (2 frame(s))")
 
 
 def test_finish_returns_the_file_and_releases_the_worker(tmp_path) -> None:
@@ -502,22 +483,27 @@ def test_worker_keeps_writing_after_system_exit_from_callback(
         callback_seen.set()
         raise SystemExit("callback requested exit")
 
-    worker = _make_worker()
-    worker.start(
-        _make_worker_config(output_path=tmp_path / "recording.wav", on_buffer=on_buffer)
-    )
-
-    assert enqueue_audio(worker, b"\x00\x01\x02\x03", 1)
-    assert callback_seen.wait(timeout=1)
-    assert enqueue_audio(worker, b"\x04\x05\x06\x07", 1)
-
-    [error], file = worker.finish()
-
+    failure = threading.Event()
+    writers = worker_module._WorkerGroup("WAV", failure)
+    callbacks = worker_module._WorkerGroup("callback", failure)
+    writers.start_track(0, _make_worker_config(output_path=tmp_path / "recording.wav"))
+    errors: list[BaseException] = []
+    files: dict[int, worker_module._PartialFile] = {}
+    try:
+        callbacks.start_track(0, _make_worker_config(on_buffer=on_buffer))
+        for index in (0, 4):
+            group = [NativeAudioChunk(bytes(range(index, index + 4)), 1, None)]
+            assert writers.enqueue(group)
+            assert callbacks.enqueue(group)
+            assert callback_seen.wait(timeout=1)
+    finally:
+        writers.finish(errors, files)
+        callbacks.finish(errors, files)
+    [error] = errors
     assert type(error) is RuntimeError
     assert str(error) == "Audio buffer callback failed: callback requested exit"
     assert isinstance(error.__cause__, SystemExit)
-    assert file is not None
-    assert file.frame_count == 2
+    assert files[0].frame_count == 2
 
 
 def test_worker_records_keyboard_interrupt_from_converter(
@@ -577,17 +563,17 @@ def test_callback_failure_wakes_owner_and_keeps_its_cause() -> None:
     assert isinstance(error.__cause__, ValueError)
 
 
-def test_unexpected_worker_failure_wakes_owner_and_is_retained() -> None:
+def test_unexpected_worker_failure_wakes_owner_and_is_retained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     capture_failure = threading.Event()
 
     def fail_accepted_frames(num_frames: int) -> None:
         del num_frames
         raise SystemExit("accepted-frame bookkeeping failed")
 
-    worker = _make_worker(
-        record_accepted_frames=fail_accepted_frames,
-        capture_failure_event=capture_failure,
-    )
+    worker = _make_worker(capture_failure_event=capture_failure)
+    monkeypatch.setattr(worker, "_record_accepted_frames", fail_accepted_frames)
     worker.start(_make_worker_config(on_buffer=lambda buffer: None))
 
     assert enqueue_audio(worker, b"\x01\x02", 1) is True

@@ -358,12 +358,7 @@ def test_worker_writes_recording_past_4_gib(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    worker = worker_module._AudioWorker(
-        record_accepted_frames=lambda num_frames: None,
-        record_dropped_frames=lambda num_frames: None,
-        read_dropped_stats=lambda: (0, 0),
-        capture_failure_event=threading.Event(),
-    )
+    worker = worker_module._AudioWorker(0, threading.Event())
     worker.start(
         worker_module._WorkerConfig(
             output_path=tmp_path / "recording.wav",

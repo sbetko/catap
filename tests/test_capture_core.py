@@ -319,6 +319,114 @@ def test_sample_time_jumps_are_counted_once_per_group_and_keep_both_wavs(
                 assert wav.readframes(512) == bytes([i, track]) * 512
 
 
+@pytest.mark.parametrize("stream_first_track", [False, True])
+def test_slow_callback_cannot_drop_wav_groups(
+    build: _Build, tmp_path: Path, stream_first_track: bool
+) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    seen: list[list[bytes]] = [[], []]
+
+    def callback(track: int, buffer: AudioBuffer) -> None:
+        seen[track].append(buffer.data)
+        if track == 0:
+            held.set()
+            assert release.wait(5)
+
+    rig = build(on_track_buffer=callback, max_pending_buffers=2)
+    if stream_first_track:
+        rig.core.output_paths[0] = None
+    rig.core.start()
+    try:
+        rig.native.deliver([b"01", b"11"])
+        assert held.wait(5)
+        rig.native.deliver([b"02", b"12"])
+        _wait_until(
+            lambda: all(
+                worker.wav_file.frame_count == 2
+                for worker in rig.core._workers
+                if worker.wav_file is not None
+            )
+        )
+        _wait_until(lambda: len(seen[1]) == 2)
+        rig.native.deliver([b"03", b"13"])
+        assert rig.core.wait_for_capture_failure(timeout=5)
+        _wait_until(lambda: rig.core.frames_recorded == 3)
+    finally:
+        release.set()
+
+    with pytest.raises(RuntimeError, match="Dropped 1 callback buffer group") as error:
+        rig.core.stop()
+
+    assert seen == [[b"01", b"02"], [b"11", b"12"]]
+    assert rig.core.frames_recorded == 3
+    assert not rig.core.needs_cleanup
+    assert "unequal frame totals" not in str(error.value.__notes__)
+    tracks = (1,) if stream_first_track else (0, 1)
+    assert len(list(tmp_path.iterdir())) == len(tracks)
+    for track in tracks:
+        [path] = tmp_path.glob(f"track-{track}.wav.*.partial")
+        assert str(path) in str(error.value)
+        with wave.open(str(path), "rb") as wav:
+            assert wav.getnframes() == 3
+            assert wav.readframes(3) == f"{track}1{track}2{track}3".encode()
+
+
+def test_callback_thread_start_failure_cleans_up_the_writers(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None)
+    start = core_module._AudioWorker.start
+    threads: list[threading.Thread] = []
+
+    def start_until_last_callback(
+        worker: core_module._AudioWorker, config: core_module._WorkerConfig
+    ) -> None:
+        if worker.track_index == 1 and config.on_buffer is not None:
+            raise RuntimeError("second callback thread failed to start")
+        start(worker, config)
+        assert worker.thread is not None
+        threads.append(worker.thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core_module._AudioWorker, "start", start_until_last_callback)
+        with pytest.raises(RuntimeError, match="second callback thread failed"):
+            rig.core.start()
+
+    assert len(threads) == 3
+    assert all(not t.is_alive() for t in threads)
+    assert not rig.core.needs_cleanup
+    assert not rig.core.capture_failed
+    assert _names(tmp_path) == []
+
+    rig.core.start()
+    rig.core.stop()
+    assert _names(tmp_path) == ["track-0.wav", "track-1.wav"]
+
+
+def test_interrupted_callback_join_preserves_finalized_wavs_for_retry(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None)
+    rig.core.start()
+    rig.native.deliver([b"01", b"11"])
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            rig.core._callbacks.workers[0], "finish", _raise(KeyboardInterrupt())
+        )
+        with pytest.raises(KeyboardInterrupt):
+            rig.core.stop()
+
+    assert rig.core.needs_cleanup
+    assert len(list(tmp_path.glob("*.partial"))) == 2
+    rig.core.stop()
+    assert not rig.core.needs_cleanup
+    assert _names(tmp_path) == ["track-0.wav", "track-1.wav"]
+    for i in range(2):
+        with wave.open(str(tmp_path / f"track-{i}.wav"), "rb") as wav:
+            assert wav.readframes(1) == f"{i}1".encode()
+
+
 @_BOTH_RECORDERS
 def test_stop_reports_a_drain_that_failed(
     build: _Build,
@@ -774,7 +882,7 @@ def test_failed_start_reports_a_file_it_cannot_delete(
     [
         "_stop_drain",
         "_close_capture_session",
-        "_read_dropped_stats",
+        "_finish_workers",
         "finish",
         "_frame_total_errors",
     ],
@@ -864,7 +972,7 @@ def test_failed_start_whose_cleanup_was_cut_short_leaves_no_files(
     rig = build(formats, policy=policy)
     with monkeypatch.context() as patch:
         patch.setattr(rig.engine, "start", _raise(OSError("start failed")))
-        patch.setattr(rig.core._workers[-1], "finish", _raise(KeyboardInterrupt()))
+        patch.setattr(core_module._AudioWorker, "finish", _raise(KeyboardInterrupt()))
         with pytest.raises(OSError, match="start failed"):
             rig.core.start()
     assert rig.core.needs_cleanup is True

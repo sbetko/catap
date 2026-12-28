@@ -63,8 +63,7 @@ def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
         [_stream_format()] * recorder.track_count, 48_000.0
     )
     output_paths = _anchor_output_paths(recorder.output_paths)
-    for index, worker in enumerate(recorder._core._workers):
-        worker.start(recorder._core._make_worker_config(index, output_paths[index]))
+    recorder._core._start_workers(output_paths)
     recorder._core._is_recording = True
     recorder._core._reached_recording = True
     recorder._core._lifecycle_state = "recording"
@@ -269,6 +268,21 @@ def test_output_paths_changed_between_recordings_receive_the_next_one(
     assert all(path.exists() for path in retake)
     # Saving over the first take would have replaced its files.
     assert [path.stat().st_ino for path in first] == first_take
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_changing_paths_cannot_leave_a_track_without_an_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remove: bool
+) -> None:
+    recorder = _simulated_recorder(monkeypatch, _paths(tmp_path, 2))
+    if remove:
+        recorder.output_paths.pop()
+    else:
+        recorder.output_paths[0] = None
+    with pytest.raises(ValueError, match="output path"):
+        recorder.start()
+    assert not recorder.needs_cleanup
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("in_place", [False, True], ids=["reassigned", "in place"])
@@ -697,10 +711,10 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
         worker_errors: list[BaseException] = []
         recorder._core._finish_workers(worker_errors)
 
-    assert len(worker_errors) == 2
-    assert all("Dropped 1 audio buffer" in str(error) for error in worker_errors)
+    [error] = worker_errors
+    assert "Dropped 1 callback buffer group(s) (1 frame(s) per track)" in str(error)
     assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
-    assert recorder._core._accepted_frames == [1, 1]
+    assert [w.accepted_frames for w in recorder._core._workers] == [1, 1]
 
 
 def _last_group() -> list[NativeAudioChunk]:
@@ -1171,15 +1185,16 @@ def test_tracks_share_one_anchor_when_directory_changes_between_workers(
     later_contents = {path: path.read_bytes() for path in later_directory.iterdir()}
     monkeypatch.chdir(start_directory)
     recorder = _simulated_recorder(monkeypatch, relative_paths)
-    first_worker_start = recorder._core._workers[0].start
+    start = core_module._AudioWorker.start
 
-    def start_then_change_directory(config: Any) -> None:
-        first_worker_start(config)
-        monkeypatch.chdir(later_directory)
+    def start_then_change_directory(
+        worker: core_module._AudioWorker, config: Any
+    ) -> None:
+        start(worker, config)
+        if worker.track_index == 0:
+            monkeypatch.chdir(later_directory)
 
-    monkeypatch.setattr(
-        recorder._core._workers[0], "start", start_then_change_directory
-    )
+    monkeypatch.setattr(core_module._AudioWorker, "start", start_then_change_directory)
 
     recorder.start()
     recorder.stop()
@@ -2862,7 +2877,7 @@ def test_stop_keeps_every_track_when_their_frame_totals_differ(
     recorder, _ = _start_with_one_frame_per_track(monkeypatch, output_paths)
     kept_paths = _partial_paths(output_paths)
     # Buffers are admitted as whole groups, so only a bug makes the totals differ.
-    recorder._core._accepted_frames[1] += 1
+    recorder._core._workers[1]._record_accepted_frames(1)
 
     with pytest.raises(
         RuntimeError,

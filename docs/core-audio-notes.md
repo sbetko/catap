@@ -29,8 +29,9 @@
   send a rate notification even when its rate stays the same. With a hardware
   input as the clock, the tap and its virtual stream can report a different
   rate while the delivered rate and PCM layout stay unchanged.
-- Drop and report audio when the native ring or a worker thread falls behind;
-  in multitrack, whole callback groups drop together so tracks never tear.
+- Report dropped buffers when the native ring or a worker queue fills.
+  A native drop affects all tracks and outputs. The WAV queues admit or
+  skip a whole group together, independently of the callback queues.
 - `capture_failed` and `wait_for_capture_failure()` expose a sticky failure
   flag so `record_for()` and the CLI can wake early while keeping cleanup on
   the owning thread.
