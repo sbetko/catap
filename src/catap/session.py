@@ -515,15 +515,15 @@ class RecordingSession:
         """
         Create a session recording apps by bundle ID (macOS 26+).
 
-        Unlike process-object taps, bundle-ID taps do not require the target
-        apps to be running audio clients yet, and with ``restore`` enabled
-        the tap re-attaches to apps that exit and restart during the capture.
+        With the default ``restore=True``, apps can start or restart during
+        capture. With ``restore=False``, start the apps playing first. A tap
+        can keep delivering silence after the app exits.
 
         Args:
             bundle_ids: One or more bundle IDs to tap (for example,
                 ``"com.apple.Music"``)
             output_path: Path to write a WAV file, or None for streaming mode
-            restore: Let the tap re-attach to apps when they restart
+            restore: Follow apps that start or restart during capture
             mute: Mute behavior for the tapped audio
             mono: Mix the capture down to mono instead of stereo
             visible: Make the tap visible to other audio clients
@@ -814,7 +814,19 @@ class RecordingSession:
             # Allow teardown while looking up processes.
             sources = update(description)
             with self._tap_lock:
-                self._backend.set_tap_description(live_tap(), description)
+                tap_id = live_tap()
+                live = description
+                if self._owns_tap and sources is None:
+                    # A mute change must not save Core Audio's transient
+                    # process or bundle list as the next take's selection.
+                    requested = self.tap_description
+                    description.is_exclusive = requested.is_exclusive
+                    description.processes = requested.processes
+                    if description.bundle_ids or requested.bundle_ids:
+                        description.bundle_ids = requested.bundle_ids
+                    live = self._backend.get_tap_description(tap_id)
+                    live.mute_behavior = description.mute_behavior
+                self._backend.set_tap_description(tap_id, live)
                 self.tap_description = description
                 if sources is not None:
                     self.source_processes = sources
@@ -829,12 +841,13 @@ class RecordingSession:
         continues seamlessly with the new process set. Accepts a single app
         name or a sequence. This operation is limited to inclusive process-list
         taps: on an exclusive tap the process list means exclusions, while
-        bundle-ID taps use a separate target list. Requires System Audio
-        Recording permission.
+        bundle-ID taps use a separate target list. For an existing tap
+        opened via ``from_tap``, the live description determines which edits
+        are allowed. Requires System Audio Recording permission.
 
         Raises:
             RuntimeError: If the tap is unavailable, busy or changed during the update
-            ValueError: If the live tap is exclusive or targets bundle IDs
+            ValueError: If the session uses an exclusion list or bundle IDs
             AudioProcessNotFoundError: If a named app cannot be found
             PermissionError: If Core Audio refuses the modification
         """
@@ -844,18 +857,23 @@ class RecordingSession:
         targets = tuple(_as_sequence(processes))
 
         def retarget(description: TapDescription) -> tuple[AudioProcess, ...]:
-            if description.bundle_ids:
+            requested = self.tap_description if self._owns_tap else description
+            if requested.bundle_ids:
                 raise ValueError(
                     "set_processes() cannot retarget a bundle-ID tap; create a "
                     "new bundle-ID session instead"
                 )
-            if description.is_exclusive:
+            if requested.is_exclusive or description.is_exclusive:
                 raise ValueError(
                     "set_processes() only supports inclusive taps; this tap's "
                     "process list represents exclusions"
                 )
 
             resolved = _resolve_processes(targets, self._backend)
+            # Core Audio can add bundle IDs even to a process-list tap.
+            # Leaving them in place would keep the previous apps selected.
+            if description.bundle_ids:
+                description.bundle_ids = []
             description.processes = [process.audio_object_id for process in resolved]
             return tuple(resolved)
 

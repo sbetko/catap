@@ -84,6 +84,11 @@ Microphone capture is experimental and requires a multitrack session.
 `catap` does not create a virtual input device for other apps.
 See [supported formats and limitations](https://github.com/sbetko/catap/blob/main/docs/core-audio-notes.md).
 
+For bundle IDs, keep the default `restore=True` if the app might start
+or restart during capture. With `restore=False` or `--no-restore`, start
+playback before recording. A tap can keep delivering silent buffers after
+the app quits.
+
 Name searches skip the calling process. They prefer exact names and bundle
 IDs, then try a unique partial name. To exclude your own Python process,
 use `process = catap.find_process_by_pid(os.getpid())`. If it returns
@@ -98,8 +103,8 @@ are separate sources.
 For a uv project, prefix each command with `uv run`. For a one-off command,
 use `uvx catap` in place of `catap`.
 
-Exclusions apply to the audio processes found at setup. They do not cover
-new processes or app restarts. If you only want audio from specific apps,
+Exclusions apply to the audio processes found at setup. An app can restart
+under a different ID. If you only want audio from specific apps,
 select those apps directly. Every exclusion must match one audio process
 before recording starts. The 0.7.0 CLI warns about a missing process and
 records without that exclusion.
@@ -476,7 +481,9 @@ in the background.
 
 `set_processes` only works on inclusive process-list taps. It raises
 `ValueError` on bundle-ID taps and exclusion-list taps (such as system-audio
-taps).
+taps). For a tap opened with `record_tap()`, the live description
+determines which edits are allowed. An app's bundle ID may disappear
+from that description when the app quits.
 
 At a lower level, `get_tap_description(tap_id)` and
 `set_tap_description(tap_id, description)` expose the same Core Audio property

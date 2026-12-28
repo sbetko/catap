@@ -1693,6 +1693,166 @@ def test_set_processes_rejects_targets_with_different_list_semantics(
     session.close()
 
 
+@pytest.mark.parametrize("device", [False, True])
+def test_retarget_removes_the_old_bundle_added_by_core_audio(
+    monkeypatch: pytest.MonkeyPatch, device: bool
+) -> None:
+    old = AudioProcess(11, 111, "com.example.A", "A", True)
+    new = AudioProcess(12, 222, "com.example.B", "B", True)
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "get_tap_description",
+        lambda _: _FakeTapDescription([11], bundle_ids=["com.example.A"]),
+    )
+    if device:
+        session = session_module.record_device(
+            _output_device_stream(), "demo.wav", include=[old]
+        )
+    else:
+        session = session_module.record_process(old, "demo.wav")
+    with session:
+        session.set_mute_behavior(False)
+        session.set_processes([new])
+        _, live = backend.tap_descriptions_set[-1]
+        assert live.bundle_ids == []
+        assert live.processes == [12]
+        assert session.source_processes == (new,)
+
+
+def test_mute_keeps_exclusions_for_the_next_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Backend(_FakeSessionBackend):
+        def get_tap_description(self, tap_id: int) -> _FakeTapDescription:
+            if not self.taps_described:
+                self.taps_described.append(tap_id)
+                return _FakeTapDescription([11, 12], exclusive=True)
+            return _FakeTapDescription([12], exclusive=True)
+
+    backend = Backend()
+    _install_backend(monkeypatch, backend)
+    requested = cast(TapDescription, _FakeTapDescription([11, 12], exclusive=True))
+    with session_module.RecordingSession(requested, "demo.wav") as session:
+        session.set_mute_behavior(True)
+        assert backend.tap_descriptions_set[-1][1].processes == [12]
+        assert session.tap_description.processes == [11, 12]
+
+
+def test_borrowed_bundle_cannot_be_cleared_by_a_process_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "get_tap_description",
+        lambda _: _FakeTapDescription([11], bundle_ids=["com.example.A"]),
+    )
+    app = AudioProcess(12, 222, "com.example.B", "B", True)
+    with (
+        session_module.record_tap(77, "demo.wav") as session,
+        pytest.raises(ValueError, match="cannot retarget a bundle-ID tap"),
+    ):
+        session.set_processes([app])
+    assert not backend.tap_descriptions_set
+
+
+def test_exited_bundle_still_rejects_process_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend, "get_tap_description", lambda _: _FakeTapDescription([])
+    )
+    app = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    with (
+        session_module.record_bundle_ids(
+            "com.example.Player", "demo.wav", restore=False
+        ) as session,
+        pytest.raises(ValueError, match="cannot retarget a bundle-ID tap"),
+    ):
+        session.set_processes([app])
+    assert not backend.tap_descriptions_set
+
+
+@pytest.mark.parametrize("remaining", [[], ["com.example.B"]])
+def test_mute_after_app_exit_preserves_bundle_selection_for_next_take(
+    monkeypatch: pytest.MonkeyPatch,
+    remaining: list[str],
+) -> None:
+    requested = ["com.example.A", "com.example.B"]
+    playing = [11] if remaining else []
+    starts = []
+
+    class Backend(_FakeSessionBackend):
+        def create_process_tap(self, description: _FakeTapDescription) -> int:
+            starts.append((description.bundle_ids, description.processes))
+            return super().create_process_tap(description)
+
+        def get_tap_description(self, tap_id: int) -> _FakeTapDescription:
+            return _FakeTapDescription(list(playing), bundle_ids=remaining)
+
+    backend = Backend()
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_bundle_ids(requested, "demo.wav", restore=False)
+    original = session.tap_description
+    with session:
+        session.set_mute_behavior(True)
+        _, live = backend.tap_descriptions_set[0]
+        assert live.bundle_ids == remaining
+        assert live.processes == playing
+        assert live.mute_behavior is TapMuteBehavior.MUTED
+        assert session.tap_description.mute_behavior is TapMuteBehavior.MUTED
+        assert original.mute_behavior is not TapMuteBehavior.MUTED
+    with session:
+        assert starts == [(requested, []), (requested, [])]
+
+
+def test_bundle_mute_uses_latest_targets_when_app_quits_during_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested = ["com.example.Player"]
+    snapshots = iter(
+        [
+            _FakeTapDescription([11], bundle_ids=requested),
+            _FakeTapDescription([]),
+        ]
+    )
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(backend, "get_tap_description", lambda _: next(snapshots))
+    with session_module.record_bundle_ids(
+        requested, "demo.wav", restore=False
+    ) as session:
+        session.set_mute_behavior(True)
+        _, live = backend.tap_descriptions_set[0]
+        assert live.bundle_ids == live.processes == []
+        assert session.tap_description.bundle_ids == requested
+        assert session.tap_description.processes == []
+
+
+def test_borrowed_tap_edits_follow_the_live_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshots = iter(
+        [
+            _FakeTapDescription([], bundle_ids=["com.example.Player"]),
+            _FakeTapDescription([12]),
+        ]
+    )
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(backend, "get_tap_description", lambda _: next(snapshots))
+    app = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    with session_module.record_tap(77, "demo.wav") as session:
+        session.set_processes([app])
+    assert backend.tap_descriptions_set[0][1].processes == [11]
+    assert not backend.created_tap_ids
+
+
 def test_overlapping_tap_changes_cannot_overwrite_one_another(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1832,11 +1992,12 @@ def test_set_mute_behavior_updates_live_tap(
 
     session.set_mute_behavior(True)
 
-    assert backend.taps_described == [77]
+    assert backend.taps_described == [77, 77]
     tap_id, description = backend.tap_descriptions_set[0]
     assert tap_id == 77
     assert description.mute_behavior is TapMuteBehavior.MUTED
-    assert session.tap_description is description
+    assert session.tap_description.mute_behavior is TapMuteBehavior.MUTED
+    assert session.tap_description.processes == [11]
 
     session.close()
 

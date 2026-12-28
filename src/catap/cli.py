@@ -345,7 +345,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-restore",
         dest="no_restore",
         action="store_true",
-        help="Do not let a bundle-ID tap re-attach to apps when they restart",
+        help=(
+            "Do not follow apps across restarts. Start playback before "
+            "recording or the tap may capture silence."
+        ),
     )
     record_parser.add_argument(
         "--output",
