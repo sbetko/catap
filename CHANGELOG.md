@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Process and device names made up entirely of whitespace no longer
+  select an app or device by partial match.
 - Prevented a mute change and a process change from overwriting each other.
   Concurrent live tap changes on one session can now raise `RuntimeError`.
   A single Ctrl-C on the main thread lets an update finish before raising.

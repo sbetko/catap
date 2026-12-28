@@ -185,9 +185,9 @@ def find_process_by_name(name: str) -> AudioProcess | None:
     Exact name and bundle ID matches take precedence over partial name
     matches. Matching is case-insensitive, and the calling process is
     excluded. Raises AmbiguousAudioProcessError when multiple processes match
-    at the same precedence level. Returns None for an empty query.
+    at the same precedence level. Returns None for a blank query.
     """
-    if not name:
+    if not name or name.isspace():
         return None
 
     query = name.casefold()

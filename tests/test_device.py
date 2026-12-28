@@ -217,6 +217,7 @@ def test_find_audio_device_by_name_prefers_exact_matches(
 
     assert device_module.find_audio_device_by_name("Built-in Speakers") is speaker
     assert device_module.find_audio_device_by_name("headphones") is headphones
+    assert device_module.find_audio_device_by_name(" ") is None
     assert device_module.find_audio_device_by_uid("speaker") is speaker
     assert device_module.find_audio_device_by_uid("") is None
 
