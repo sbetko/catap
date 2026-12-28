@@ -659,7 +659,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
     def on_track_buffer(track_index: int, buffer: object) -> None:
         audio_buffer = cast(Any, buffer)
         seen.append((track_index, audio_buffer.data))
-        if track_index == 0:
+        if track_index == 1:
             slow_callback_started.set()
             assert release_slow_callback.wait(timeout=2)
         else:
@@ -695,17 +695,22 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
 
         # Confirm the fast track has returned its reservation while the slow
         # track still owns its only slot.
+        fast = recorder._core._workers[0]
         deadline = time.monotonic() + 1
-        while not recorder._core._workers[1].try_reserve_audio_slot():
+        while not fast.try_reserve_audio_slot():
             if time.monotonic() >= deadline:
                 pytest.fail("fast track did not return its worker reservation")
             threading.Event().wait(0.001)
-        recorder._core._workers[1].cancel_reserved_audio_slot()
+        fast.cancel_reserved_audio_slot()
 
         assert recorder._core._drain_native_recorder(
             cast(Any, second_group), threading.Event()
         )
         assert recorder.capture_failed is True
+        # The first track's reservation must be returned when the last
+        # track cannot take the group. Otherwise the next group also fails.
+        assert fast.try_reserve_audio_slot()
+        fast.cancel_reserved_audio_slot()
     finally:
         release_slow_callback.set()
         worker_errors: list[BaseException] = []

@@ -343,6 +343,29 @@ def test_slow_callback_cannot_drop_wav_groups(
             assert wav.readframes(3) == f"{track}1{track}2{track}3".encode()
 
 
+def test_callback_enqueue_failure_keeps_wavs_and_returns_unused_slots(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None, max_pending_buffers=1)
+    rig.core.start()
+    first, second = rig.core._callbacks.workers
+    failure = MemoryError("queue allocation failed")
+    monkeypatch.setattr(first, "enqueue_reserved", _raise(failure))
+    rig.native.deliver([b"01", b"11"])
+    assert rig.core.wait_for_capture_failure(timeout=5)
+    assert second.try_reserve_audio_slot()
+    second.cancel_reserved_audio_slot()
+
+    with pytest.raises(RuntimeError, match="queue allocation failed") as error:
+        rig.core.stop()
+    assert error.value.__cause__ is failure
+    assert not rig.core.needs_cleanup
+    for track in range(2):
+        [path] = tmp_path.glob(f"track-{track}.wav.*.partial")
+        with wave.open(str(path), "rb") as wav:
+            assert wav.readframes(1) == f"{track}1".encode()
+
+
 def test_callback_thread_start_failure_cleans_up_the_writers(
     build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
