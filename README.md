@@ -127,9 +127,11 @@ option requires macOS 26+. Use `record` to mix apps into one file or
 `record-multitrack` to save separate files. Pick a fresh directory for
 each take. Existing tracks with the same names will be replaced.
 
-Without `-d`, recording continues until Ctrl-C or a failure. Ctrl-C
-requests a stop and save, even during startup. This can replace an
-earlier file with an empty take. Use Ctrl-C to end `catap watch` too.
+Without `-d`, recording continues until Ctrl-C or a failure. Ctrl-C during
+startup cancels the take and leaves earlier files alone. Once the CLI
+starts announcing the recording, Ctrl-C stops and saves it, even if no
+frames arrived. Version 0.7.0 can save an empty take even during startup.
+Use Ctrl-C to end `catap watch` too.
 
 Run `catap record --help` and `catap record-multitrack --help` for the full
 option set.

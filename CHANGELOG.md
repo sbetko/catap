@@ -47,6 +47,9 @@ All notable changes to this project will be documented in this file.
   also fixes a hang in `start()`, `stop()`, or `close()`.
 - The CLI no longer risks hanging when Ctrl-C interrupts the watch command
   as it starts waiting or interrupts an earlier Ctrl-C handler.
+- Ctrl-C during CLI startup no longer replaces an earlier recording with
+  a short or empty take. Once the CLI announces the recording, Ctrl-C
+  still stops and saves it.
 - If a pipe breaks while the CLI announces a recording, it keeps any
   audio in partial files and leaves previous recordings untouched.
   Ctrl-C still saves the take if the pipe closes at the same time.

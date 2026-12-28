@@ -1013,6 +1013,38 @@ def test_recording_warns_about_sample_time_jumps_after_saving(
 
 
 @pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+def test_ctrl_c_during_startup_closes_without_publishing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    signals = _FakeSignalModule()
+    calls: list[str] = []
+
+    class _Session(_InterruptibleSession):
+        def start(self) -> None:
+            signals.interrupt()
+
+        def _mark_incomplete(self) -> None:
+            calls.append("incomplete")
+
+        def stop(self) -> None:
+            calls.append("stop")
+
+        def close(self) -> None:
+            calls.append("close")
+
+    session = _Session()
+    _install_interruptible_recording(monkeypatch, session, signals)
+
+    assert main(argv) == 1
+    assert "canceled during startup" in capsys.readouterr().err
+    assert calls == ["incomplete", "close"]
+    assert session.wait_calls == 0
+    assert signals.handlers[-1] == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
 def test_recording_interrupt_handler_only_requests_stop(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],

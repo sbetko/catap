@@ -1061,6 +1061,8 @@ def _run_capture(
         failure: OSError | RuntimeError | ValueError | None = None
         wait_finished = False
         try:
+            if not stop.empty():
+                raise RuntimeError("Recording canceled during startup")
             if on_started is not None:
                 on_started()
 
