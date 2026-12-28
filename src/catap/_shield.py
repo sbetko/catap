@@ -71,13 +71,13 @@ class _Job:
             raise self.error
 
 
-def _start_on_cpython_314(thread: threading.Thread) -> None:
+def _start_registered_thread(thread: threading.Thread) -> None:
     """Keep Thread.start() out of the reach of Python signal handlers.
 
-    On CPython 3.14 an interrupt can leak the thread registry lock just as
-    Thread.start() acquires it (python/cpython#148874). The helper then
-    waits forever for the main thread, which is waiting for the helper.
-    Only registration needs the extra thread. The helper remains a normal
+    An interrupt between registration and launch can leave an unstarted
+    thread holding the job and its owner forever. CPython 3.14 can also
+    leak the registry lock (python/cpython#148874), deadlocking the helper.
+    Only registration needs the extra thread. Keep the helper a normal
     Thread so the exit hook can join it and threading.excepthook still runs.
     """
     result: SimpleQueue[BaseException | None] = SimpleQueue()
@@ -109,10 +109,7 @@ def _start_helper_thread(job: _Job) -> None:
     thread = threading.Thread(target=job.run, name=_HELPER_THREAD_NAME, daemon=True)
     handled = sys.exception()
     try:
-        if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14):
-            _start_on_cpython_314(thread)
-        else:
-            thread.start()
+        _start_registered_thread(thread)
         return
     except RuntimeError as exc:
         # Thread.start() waits on an Event. Ctrl-C during Condition.wait() can

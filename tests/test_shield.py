@@ -33,23 +33,23 @@ def test_work_runs_on_a_helper_thread_when_called_on_the_main_thread() -> None:
     assert workers[0].name == "catap-lifecycle"
 
 
-_cpython_314 = pytest.mark.skipif(
-    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 14),
-    reason="Only CPython 3.14 starts the helper from a separate thread",
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython", reason="Uses CPython's thread registry"
 )
-
-
-@_cpython_314
-def test_interrupt_while_registering_the_helper_does_not_deadlock() -> None:
+@pytest.mark.parametrize("window", ["acquired", "registered"])
+def test_interrupt_during_helper_registration_leaves_no_threads(window: str) -> None:
     # A leaked registry lock can also hang interpreter shutdown.
     subprocess.run(
-        [sys.executable, str(Path(__file__).with_name("_shield_start_child.py"))],
+        [
+            sys.executable,
+            str(Path(__file__).with_name("_shield_start_child.py")),
+            window,
+        ],
         check=True,
         timeout=_TIMEOUT_SECONDS,
     )
 
 
-@_cpython_314
 def test_helper_inherits_the_same_context_as_an_ordinary_thread() -> None:
     value = ContextVar("value", default="unset")
     token = value.set("caller")
@@ -65,7 +65,6 @@ def test_helper_inherits_the_same_context_as_an_ordinary_thread() -> None:
     assert seen[0] == seen[1]
 
 
-@_cpython_314
 def test_unavailable_starter_thread_runs_the_work_inline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

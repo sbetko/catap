@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- On CPython 3.14, pressing Ctrl-C just as a lifecycle helper starts could
-  hang `start()`, `stop()`, or `close()` indefinitely. These calls now start
-  the helper from a short-lived thread on that version.
+- Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
+  unstarted thread holding the recorder in memory. On CPython 3.14, this
+  also fixes a hang in `start()`, `stop()`, or `close()`.
 - Multitrack recording now signals a detected aggregate sample rate or
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a

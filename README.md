@@ -182,8 +182,9 @@ Exceptions raised by other signal handlers, such as `SystemExit` from a
 `SIGTERM` handler, are handled the same way.
 
 This protection runs the call on a helper thread while the main thread waits.
-On CPython 3.14, a short-lived thread starts the helper to avoid a
-[deadlock during thread registration](https://github.com/python/cpython/issues/148874).
+A short-lived thread starts the helper so an interrupt during registration
+cannot leave Python holding a reference to the recorder or
+[deadlock the helper on CPython 3.14](https://github.com/python/cpython/issues/148874).
 If Python cannot start a required thread, the call falls back to the main thread
 and Ctrl-C can interrupt it partway. That happens if the process hits its
 thread limit, or during shutdown on Python 3.12.0 through 3.12.2, which
