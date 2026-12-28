@@ -299,6 +299,14 @@ entries must point to distinct files in existing directories. A capture failure
 on any track stops all tracks from being saved. The error lists the partial
 files that contain recorded audio.
 
+When a microphone sets the recording clock, a tap can change its own rate
+while Core Audio keeps delivering all tracks at the original rate. Recording
+continues in that case. If `catap` detects a change to the shared clock rate
+or the audio layout, `wait_for_capture_failure()` wakes and `stop()` raises
+even if the original format returns. Call `stop()` promptly if you manage
+the recording yourself. Core Audio notifications can arrive late, so the
+end of a partial file may already contain audio in the changed format.
+
 #### Recovering a failed multitrack save
 
 Before replacing any outputs, `catap` backs up each existing file beside it

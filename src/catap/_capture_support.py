@@ -6,14 +6,20 @@ import contextlib
 import math
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
-from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
+from catap._capture_engine import (
+    _TapCaptureSession,
+    _TapStreamFormat,
+    kAudioStreamPropertyVirtualFormat,
+)
 from catap._native_coreaudio import (
     NativeCoreAudioRecorder,
     NativeCoreAudioRecorderStats,
 )
 from catap._recording_support import _combine_errors
 from catap.bindings._audiotoolbox import kAudioFormatLinearPCM
+from catap.bindings.device import kAudioDevicePropertyNominalSampleRate
 from catap.events import (
     AudioPropertyEvent,
     AudioPropertyWatch,
@@ -146,27 +152,54 @@ def _validate_tap_stream_format(stream_format: _TapStreamFormat) -> None:
         )
 
 
+def _stream_format_change(
+    stream: str,
+    expected: _TapStreamFormat,
+    current: _TapStreamFormat,
+    *,
+    resampled: bool,
+) -> str | None:
+    """Compare every PCM field, allowing a resampled tap its own valid rate."""
+    if current == expected:
+        return None
+    message = f"{stream} format changed during capture"
+    if replace(current, sample_rate=expected.sample_rate) == expected:
+        rate = current.sample_rate
+        if resampled and math.isfinite(rate) and rate > 0:
+            return None
+        return f"{message} ({expected.sample_rate:g} Hz to {rate:g} Hz)"
+    if current.num_channels != expected.num_channels:
+        return f"{message} ({expected.num_channels} to {current.num_channels} channels)"
+    return message
+
+
 class _CompositeDriftWatch:
-    """Pairs per-tap format watches and the tap-list watch for one capture."""
+    """Own the tap and aggregate property watches for one capture."""
 
     def __init__(
         self,
         tap_ids: Sequence[int],
         callback: Callable[[AudioPropertyEvent], None],
+        aggregate_id: int | None = None,
+        stream_ids: Sequence[int] = (),
     ) -> None:
+        properties = [(tap_id, kAudioTapPropertyFormat) for tap_id in tap_ids]
+        properties.append((kAudioObjectSystemObject, kAudioHardwarePropertyTapList))
+        if aggregate_id is not None:
+            properties.append((aggregate_id, kAudioDevicePropertyNominalSampleRate))
+            properties.extend(
+                (stream_id, kAudioStreamPropertyVirtualFormat)
+                for stream_id in stream_ids
+            )
         self._watches: list[AudioPropertyWatch] = []
         try:
-            for tap_id in tap_ids:
-                self._watches.append(
-                    AudioPropertyWatch(tap_id, [kAudioTapPropertyFormat], callback)
-                )
-            self._watches.append(
-                AudioPropertyWatch(
-                    kAudioObjectSystemObject,
-                    [kAudioHardwarePropertyTapList],
-                    callback,
-                )
-            )
+            for object_id, selector in properties:
+                # An unsupported listener must not disable the others. stop()
+                # checks the properties again even if registration failed.
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    self._watches.append(
+                        AudioPropertyWatch(object_id, [selector], callback)
+                    )
         except BaseException:
             with contextlib.suppress(BaseException):
                 self.close()

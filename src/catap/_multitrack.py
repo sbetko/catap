@@ -203,8 +203,9 @@ class MultitrackAudioRecorder:
     def stop(self) -> None:
         """Stop the capture, finalizing every track's output together.
 
-        Any capture failure (a dropped buffer group, a tap format change, a
-        native callback rejection, or a worker thread error) fails every track.
+        Any capture failure (a dropped buffer group, a change to the aggregate
+        clock rate or PCM layout, a native callback rejection, or a worker
+        thread error) fails every track.
         Each track's recorded audio is kept in a partial file beside its output
         path, and the error lists those paths. A track with no recorded audio
         leaves no file.

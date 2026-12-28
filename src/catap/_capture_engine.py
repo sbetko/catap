@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -289,6 +290,14 @@ class _TapCaptureEngine:
         """Destroy an aggregate device created by this engine."""
         _destroy_aggregate_device(device_id)
 
+    def aggregate_input_stream_ids(self, device_id: int) -> list[int]:
+        """Return the aggregate's input stream objects in IOProc buffer order."""
+        return get_property_object_ids(
+            device_id,
+            kAudioDevicePropertyStreams,
+            scope=kAudioObjectPropertyScopeInput,
+        )
+
     def describe_aggregate_input_streams(
         self,
         device_id: int,
@@ -299,13 +308,8 @@ class _TapCaptureEngine:
         IOProc receives for the matching buffer of the input
         AudioBufferList.
         """
-        stream_ids = get_property_object_ids(
-            device_id,
-            kAudioDevicePropertyStreams,
-            scope=kAudioObjectPropertyScopeInput,
-        )
         formats: list[_TapStreamFormat] = []
-        for stream_id in stream_ids:
+        for stream_id in self.aggregate_input_stream_ids(device_id):
             asbd = get_property_struct(
                 stream_id,
                 kAudioStreamPropertyVirtualFormat,
@@ -327,7 +331,7 @@ class _TapCaptureEngine:
         """
         data = get_property_bytes(device_id, kAudioDevicePropertyNominalSampleRate)
         rate = ctypes.c_double.from_buffer_copy(data).value
-        if rate <= 0:
+        if not math.isfinite(rate) or rate <= 0:
             raise OSError(f"Aggregate device reported sample rate {rate}")
         return rate
 

@@ -67,6 +67,10 @@ class FakeCaptureEngine(_TapCaptureEngine):
     def destroy_aggregate_device(self, device_id: int) -> None:
         del device_id
 
+    def aggregate_input_stream_ids(self, device_id: int) -> list[int]:
+        del device_id
+        return list(range(100, 100 + self.track_count))
+
     def describe_aggregate_input_streams(
         self,
         device_id: int,
