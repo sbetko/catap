@@ -225,7 +225,10 @@ print("Detected audio" if detected else "No nonzero audio in five seconds")
 
 During `stop()`, any already-queued buffers are still delivered to `on_buffer`,
 and `stop()` waits for any in-progress callback to finish before returning.
-Keep callbacks quick. A blocked callback can hang `stop()`.
+Keep callbacks quick. A blocked callback can hang `stop()`. Check
+`capture_failed` inside a callback. If the callback tries to wait indefinitely
+for its own recording to fail, `wait_for_capture_failure()` raises
+`RuntimeError` when no failure has been signaled yet.
 
 Let one thread or task manage a session. A `with` block closes the session
 when it exits, even if you called `stop()` earlier and started a new take

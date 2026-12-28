@@ -1503,7 +1503,18 @@ class _CaptureCore:
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait for failure without stopping or cleaning up any capture state."""
-        return self._capture_failure_event.wait(timeout)
+        failure = self._capture_failure_event
+        # A clean stop joins callbacks before it wakes failure waiters.
+        if (
+            timeout is None
+            and not failure.failed
+            and threading.current_thread() in self._shield.worker_rejections
+        ):
+            raise RuntimeError(
+                "Cannot wait indefinitely inside a recording callback. "
+                "Check capture_failed instead."
+            )
+        return failure.wait(timeout)
 
     @property
     def sample_time_discontinuities(self) -> int:

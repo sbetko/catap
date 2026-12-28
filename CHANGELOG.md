@@ -75,6 +75,9 @@ All notable changes to this project will be documented in this file.
   ends, even on a clean stop. Restarting cannot change the result of an
   earlier wait. Interrupting a wait no longer risks blocking failure
   reporting and shutdown.
+- Calling `wait_for_capture_failure()` from the recording's own callback
+  now raises `RuntimeError` if it would wait indefinitely. Check
+  `capture_failed` there to avoid holding up `stop()`.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path

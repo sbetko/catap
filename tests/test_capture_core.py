@@ -1042,6 +1042,37 @@ def test_drain_thread_has_the_name_that_thread_dumps_show(build: _Build) -> None
     rig.core.stop()
 
 
+@_BOTH_RECORDERS
+def test_callback_can_poll_but_cannot_wait_for_its_own_shutdown(
+    build: _Build, policy: _CapturePolicy, formats: list[_TapStreamFormat]
+) -> None:
+    polls: dict[int, bool] = {}
+    refusals: dict[int, str] = {}
+
+    def receive(index: int, buffer: AudioBuffer) -> None:
+        del buffer
+        polls[index] = rig.core.wait_for_capture_failure(0)
+        try:
+            rig.core.wait_for_capture_failure()
+        except RuntimeError as exc:
+            refusals[index] = str(exc)
+
+    rig = build(formats, policy=policy, on_track_buffer=receive)
+    rig.core.start()
+    failure = rig.core._capture_failure_event
+    rig.native.deliver([b"\x01\x00"] * len(formats))
+    try:
+        _wait_until(lambda: len(refusals) == len(formats) or bool(failure._waiters))
+        assert not failure._waiters
+        assert polls == dict.fromkeys(range(len(formats)), False)
+        assert all("capture_failed" in message for message in refusals.values())
+    finally:
+        if len(refusals) != len(formats):
+            failure.set()  # Release any stuck callback before teardown.
+    rig.core.stop()
+    assert not rig.core.capture_failed
+
+
 def test_stop_is_refused_inside_on_track_buffer(build: _Build) -> None:
     refusals: dict[int, str] = {}
 
