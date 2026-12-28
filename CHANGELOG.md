@@ -4,9 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Fixed `set_processes()` rejecting process taps when Core Audio added a
-  bundle ID. A bundle-ID session still refuses process changes after the
-  app quits. Changing mute now keeps the requested sources for the next take.
+- A recording session now refuses to start when a newly created tap is
+  missing a requested process exclusion. This can happen if an excluded
+  app has quit since the session was built. Create a fresh session after
+  an app restarts.
+- Fixed `set_processes()` rejecting a session's own process tap when Core
+  Audio added a bundle ID. A bundle-ID session still refuses process
+  changes after the app quits. Changing mute now keeps the requested
+  sources for the next take.
 - Process and device names made up entirely of whitespace no longer
   select an app or device by partial match.
 - Prevented a mute change and a process change from overwriting each other.

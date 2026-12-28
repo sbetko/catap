@@ -84,6 +84,11 @@ Microphone capture is experimental and requires a multitrack session.
 `catap` does not create a virtual input device for other apps.
 See [supported formats and limitations](https://github.com/sbetko/catap/blob/main/docs/core-audio-notes.md).
 
+Process selections refer to the apps resolved when you build the
+session. If an app quits or restarts, look it up again and create a
+fresh session for your next take. Reusing a stale selection can give you
+a silent recording.
+
 For bundle IDs, keep the default `restore=True` if the app might start
 or restart during capture. With `restore=False` or `--no-restore`, start
 playback before recording. A tap can keep delivering silent buffers after
@@ -103,11 +108,14 @@ are separate sources.
 For a uv project, prefix each command with `uv run`. For a one-off command,
 use `uvx catap` in place of `catap`.
 
-Exclusions apply to the audio processes found at setup. An app can restart
-under a different ID. If you only want audio from specific apps,
-select those apps directly. Every exclusion must match one audio process
-before recording starts. The 0.7.0 CLI warns about a missing process and
-records without that exclusion.
+Exclusions apply to the audio processes found at setup. If Core Audio
+leaves out a requested process ID when creating the tap, the session
+refuses to start. This check runs at startup. An app can restart under a
+different ID or play through a helper. Resolve the apps again before a
+new take. If you only want audio from specific apps, select them directly.
+
+The CLI requires every exclusion to match an audio process. The 0.7.0
+CLI warns about a missing process and records without that exclusion.
 
 ```bash
 catap list-apps
@@ -482,8 +490,8 @@ in the background.
 `set_processes` only works on inclusive process-list taps. It raises
 `ValueError` on bundle-ID taps and exclusion-list taps (such as system-audio
 taps). For a tap opened with `record_tap()`, the live description
-determines which edits are allowed. An app's bundle ID may disappear
-from that description when the app quits.
+determines which edits are allowed. Core Audio can add a bundle ID to a
+process tap. A borrowed tap with a bundle ID refuses process updates.
 
 At a lower level, `get_tap_description(tap_id)` and
 `set_tap_description(tap_id, description)` expose the same Core Audio property

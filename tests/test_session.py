@@ -865,6 +865,82 @@ def test_record_system_audio_tracks_excluded_processes(
     assert session.tap_description.mute_behavior == "unmuted"
 
 
+@pytest.mark.parametrize("device", [False, True])
+def test_reuse_refuses_a_missing_exclusion_before_creating_the_recorder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, device: bool
+) -> None:
+    a = AudioProcess(11, 111, "com.example.A", "A", True)
+    b = AudioProcess(12, 222, "com.example.B", "B", True)
+    live = iter(
+        [
+            _FakeTapDescription([12, 11], exclusive=True),
+            _FakeTapDescription([12], exclusive=True),
+        ]
+    )
+    backend = _SequentialTapBackend()
+    _install_backend(monkeypatch, backend)
+    monkeypatch.setattr(backend, "get_tap_description", lambda _: next(live))
+    path = tmp_path / "mix.wav"
+    if device:
+        session = session_module.record_device(
+            _output_device_stream(), path, exclude=[a, b, a]
+        )
+    else:
+        session = session_module.record_system_audio(path, exclude=[a, b, a])
+    session.start()
+    session.close()
+    path.write_bytes(b"save this")
+
+    with pytest.raises(RuntimeError, match="exclusion"):
+        session.start()
+
+    assert backend.destroyed_tap_ids == [101, 102]
+    assert len(backend.created_recorders) == 1
+    assert session.tap_id is None
+    assert not session.needs_cleanup
+    assert path.read_bytes() == b"save this"
+
+
+def test_exclusion_failure_keeps_tap_owned_if_cleanup_needs_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend(destroy_error=OSError("busy"))
+    _install_backend(monkeypatch, backend)
+    # The same process is present, but an inclusive list would capture it.
+    requested = cast(TapDescription, _FakeTapDescription([77], exclusive=True))
+    session = session_module.RecordingSession(requested, "mix.wav")
+    with pytest.raises(RuntimeError, match="exclusion"):
+        session.start()
+    assert session.tap_id == 77
+    assert session.needs_cleanup
+    assert not backend.created_recorders
+    backend.destroy_error = None
+    session.close()
+    assert session.tap_id is None
+    assert not session.needs_cleanup
+
+
+def test_unreadable_exclusion_releases_all_new_multitrack_taps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Backend(_SequentialTapBackend):
+        def get_tap_description(self, tap_id: int) -> _FakeTapDescription:
+            assert tap_id == 102
+            raise OSError("cannot verify this tap")
+
+    backend = Backend()
+    _install_backend(monkeypatch, backend)
+    one = cast(TapDescription, _FakeTapDescription([11]))
+    two = cast(TapDescription, _FakeTapDescription([12], exclusive=True))
+    session = session_module.MultitrackRecordingSession(
+        [one, two], ["one.wav", "mix.wav"]
+    )
+    with pytest.raises(OSError, match="cannot verify"):
+        session.start()
+    assert backend.destroyed_tap_ids == [101, 102]
+    assert not backend.created_multitrack_recorders
+
+
 def test_record_for_starts_and_closes_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1738,6 +1814,9 @@ def test_mute_keeps_exclusions_for_the_next_take(
         session.set_mute_behavior(True)
         assert backend.tap_descriptions_set[-1][1].processes == [12]
         assert session.tap_description.processes == [11, 12]
+    with pytest.raises(RuntimeError, match="exclusion"):
+        session.start()
+    assert len(backend.created_recorders) == 1
 
 
 def test_borrowed_bundle_cannot_be_cleared_by_a_process_update(

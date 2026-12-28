@@ -130,6 +130,22 @@ def _resolve_device_stream(
     )
 
 
+def _verify_exclusions(
+    backend: _SessionBackend,
+    tap_id: int,
+    requested: TapDescription,
+) -> None:
+    # Core Audio can create a tap successfully while silently dropping
+    # process IDs that have expired. Check before the recorder sees audio.
+    if requested.is_exclusive and (expected := requested.processes):
+        live = backend.get_tap_description(tap_id)
+        if not live.is_exclusive or not set(expected).issubset(live.processes):
+            raise RuntimeError(
+                "Core Audio did not apply every exclusion. "
+                "Check the running apps and create a new recording session."
+            )
+
+
 def _recorder_requires_cleanup(
     recorder: _RecorderLike | _MultitrackRecorderLike | None,
 ) -> bool:
@@ -684,7 +700,7 @@ class RecordingSession:
 
         Raises:
             OSError: If the tap or recorder cannot be started
-            RuntimeError: If already recording
+            RuntimeError: If already recording or an exclusion is missing
         """
         self._shield.run(self._start, undo=self._stop)
 
@@ -696,14 +712,17 @@ class RecordingSession:
                 "Session has pending tap cleanup; call close() before restarting"
             )
 
+        requested = self.tap_description
         try:
             if self._existing_tap_id is not None:
                 tap_id = self._existing_tap_id
             else:
-                tap_id = self._backend.create_process_tap(self.tap_description)
+                tap_id = self._backend.create_process_tap(requested)
             # Core Audio can reuse an ID. Publish a fresh identity first.
             self._tap_owner = object()
             self._tap_id = tap_id
+            if self._owns_tap:
+                _verify_exclusions(self._backend, tap_id, requested)
             recorder = self._backend.create_recorder(
                 tap_id,
                 self.output_path,
@@ -1231,7 +1250,8 @@ class MultitrackRecordingSession:
 
         Raises:
             OSError: If the taps or recorder cannot be started
-            RuntimeError: If already recording or cleanup is pending
+            RuntimeError: If already recording, cleanup is pending or an
+                exclusion is missing
         """
         self._shield.run(self._start, undo=self._stop)
 
@@ -1250,6 +1270,7 @@ class MultitrackRecordingSession:
             for tap_description in self.tap_descriptions:
                 tap_id = self._backend.create_process_tap(tap_description)
                 tap_ids.append(tap_id)
+                _verify_exclusions(self._backend, tap_id, tap_description)
             self._tap_ids = tap_ids
 
             recorder = self._backend.create_multitrack_recorder(
