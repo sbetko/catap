@@ -12,9 +12,12 @@ handler, are handled the same way.
 
 from __future__ import annotations
 
+import _thread
 import sys
 import threading
 from collections.abc import Callable
+from contextvars import copy_context
+from queue import SimpleQueue
 
 from catap._recording_support import _HELPER_THREAD_NAME, _add_secondary_failure
 
@@ -68,6 +71,37 @@ class _Job:
             raise self.error
 
 
+def _start_on_cpython_314(thread: threading.Thread) -> None:
+    """Keep Thread.start() out of the reach of Python signal handlers.
+
+    On CPython 3.14 an interrupt can leak the thread registry lock just as
+    Thread.start() acquires it (python/cpython#148874). The helper then
+    waits forever for the main thread, which is waiting for the helper.
+    Only registration needs the extra thread. The helper remains a normal
+    Thread so the exit hook can join it and threading.excepthook still runs.
+    """
+    result: SimpleQueue[BaseException | None] = SimpleQueue()
+    # A raw thread starts with an empty context, even on free-threaded builds
+    # where Thread.start() normally copies the caller's context.
+    context = copy_context()
+
+    def start() -> None:
+        try:
+            context.run(thread.start)
+        except BaseException as exc:
+            result.put(exc)
+        else:
+            result.put(None)
+
+    _thread.start_new_thread(start, ())
+    error = result.get()
+    if error is not None:
+        try:
+            raise error
+        finally:
+            del error  # Break the reference cycle through this frame.
+
+
 def _start_helper_thread(job: _Job) -> None:
     """Start a helper thread for ``job``, or run inline if a thread cannot start."""
     # A daemon thread, so a call stuck behind a callback that never returns
@@ -75,7 +109,10 @@ def _start_helper_thread(job: _Job) -> None:
     thread = threading.Thread(target=job.run, name=_HELPER_THREAD_NAME, daemon=True)
     handled = sys.exception()
     try:
-        thread.start()
+        if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14):
+            _start_on_cpython_314(thread)
+        else:
+            thread.start()
         return
     except RuntimeError as exc:
         # Thread.start() waits on an Event. Ctrl-C during Condition.wait() can
