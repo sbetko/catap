@@ -4,10 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
+  unstarted thread holding the recorder in memory. On CPython 3.14, this
+  also fixes a hang in `start()`, `stop()`, or `close()`.
 - Multitrack recording now signals a detected aggregate sample rate or
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a
   hardware input clocks the recording no longer fails the capture.
+- Sessions and recorders expose `sample_time_discontinuities`. The CLI
+  warns about jumps in the input sample clock, which can indicate gaps
+  even when the recording finishes successfully.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path
@@ -22,6 +28,10 @@ All notable changes to this project will be documented in this file.
   file with the audio written so far. If the process was killed, FFmpeg reads
   it to the end, while Core Audio and `soundfile` stop at 4 GiB. Previously,
   it appeared empty.
+- WAV writing and callbacks now have separate queues and threads when both
+  are requested. A slow callback can overflow its queue while the WAV keeps
+  all the audio. `stop()` reports the affected queue and keeps recorded
+  audio in partial files as with other capture failures.
 - When the audio device can't be stopped, `stop()` now still drains audio
   waiting in the native ring to the partial file and `on_buffer`. The recording
   still fails.

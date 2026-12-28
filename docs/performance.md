@@ -19,14 +19,24 @@ frames in any format, or up to 2,048 frames in float32 stereo, using 16 KiB per
 slot (more above 8 float32 channels) or about 4 MiB per track at the default
 `max_pending_buffers`.
 
-A Python drain thread reads the native ring and routes chunks to one worker
-thread per track. WAV writing and callbacks run outside the Core Audio
-real-time path. The worker thread writes to an unbuffered file (`buffering=0`)
-as each buffer arrives so little audio is lost if the process is killed.
+A Python drain thread reads the native ring. A file-only or callback-only
+track has one worker thread. A track with both outputs has two. Its queues
+share an immutable chunk, so adding a callback requires no second copy of
+the audio. Each writer uses an unbuffered file (`buffering=0`) to limit the
+audio lost if the process is killed.
 
-If the native ring fills, `catap` drops the incoming buffer or callback group
-and fails the capture. `max_pending_buffers` controls native and worker queue
-depth.
+`max_pending_buffers` limits the native ring in groups and each worker queue
+in buffers, including work in progress. Two workers can retain different
+buffers, so budget for up to twice that many pending buffers per track in
+Python when using both outputs. The limit excludes audio retained by your
+own code.
+
+The drain never waits for a queue to make room. It reserves a slot on every
+WAV track before delivering a group to any writer. It does the same for
+callbacks, independently. An overflow fails the capture and skips that group
+for the affected output. The other output can keep up. If the native ring
+fills, both outputs miss the group. Python code that holds the GIL too long
+can still starve the entire drain on builds with the GIL enabled.
 
 The native dylib is required for recording. If it is missing or has an
 incompatible ABI version, recording fails at startup.

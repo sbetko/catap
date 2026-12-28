@@ -7,6 +7,7 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from sys import is_finalizing
 from typing import Final
 
 _LIBRARY_NAME: Final = "libcatap_coreaudio.dylib"
@@ -284,6 +285,10 @@ class NativeCoreAudioRecorder:
         self.close()
 
     def __del__(self) -> None:
+        # After the exit hook times out, module teardown can drop the last
+        # owner while Core Audio still holds the client-data pointer.
+        if is_finalizing():
+            return
         if hasattr(self, "_handle") and hasattr(self, "_library"):
             self.close()
 

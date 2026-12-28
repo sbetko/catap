@@ -107,6 +107,23 @@ def test_exit_saves_a_recording_whose_recorder_the_script_dropped(
     _assert_saved(result, tmp_path, names)
 
 
+@pytest.mark.parametrize(("kind", "tracks"), [("single", 1), ("multitrack", 2)])
+def test_exit_finds_a_dropped_recorder_even_if_its_drain_failed(
+    tmp_path: Path, kind: str, tracks: int
+) -> None:
+    result = _run_child(kind, "failed-drain", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "non-finite input sample time" in result.stderr
+    kept = list(tmp_path.iterdir())
+    assert len(kept) == tracks
+    for path in kept:
+        assert path.suffix == ".partial"
+        assert str(path) in result.stderr
+        with wave.open(str(path), "rb") as wav_file:
+            assert wav_file.getnframes() == _FRAME_COUNT
+
+
 def test_exit_saves_two_recordings_left_running(tmp_path: Path) -> None:
     result = _run_child("pair", "end", tmp_path)
 

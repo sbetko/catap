@@ -182,19 +182,43 @@ Exceptions raised by other signal handlers, such as `SystemExit` from a
 `SIGTERM` handler, are handled the same way.
 
 This protection runs the call on a helper thread while the main thread waits.
-If Python cannot start that thread, the call falls back to the main thread
+A short-lived thread starts the helper so an interrupt during registration
+cannot leave Python holding a reference to the recorder or
+[deadlock the helper on CPython 3.14](https://github.com/python/cpython/issues/148874).
+If Python cannot start a required thread, the call falls back to the main thread
 and Ctrl-C can interrupt it partway. That happens if the process hits its
 thread limit, or during shutdown on Python 3.12.0 through 3.12.2, which
 cannot start new threads while exiting.
 
-By default, `catap` queues up to 256 pending audio buffers before treating a
-slow writer or callback as a capture failure. Tune this with
-`max_pending_buffers=...` on session builders, `RecordingSession`, or
-`AudioRecorder`.
+When you request both a WAV and a callback, they run on separate threads
+with separate queues. A slow callback can miss buffers while the WAV keeps
+all its audio. A slow disk can leave gaps in the WAV while callbacks keep
+up. In a multitrack session, the file queues accept or skip a group together.
+The callback queues make that decision independently.
+
+`max_pending_buffers` defaults to 256 per queue, including the buffer in
+progress. A full queue skips the incoming buffer or group and signals a
+capture failure. `stop()` reports which queue overflowed and how many
+buffers and frames it missed. Even if only callbacks fell behind, recorded
+audio stays in [partial files](#output-files) and existing outputs are left
+untouched.
 
 During a long capture, background failures (such as queue overflow or a
 vanished tap) set `session.capture_failed` and wake
 `session.wait_for_capture_failure()`, and `stop()` then raises the error.
+
+### Checking for gaps
+
+A device change can skip audio even when every track stays at the same
+sample rate. Check `session.sample_time_discontinuities` during or after a
+recording. The CLI warns after a successful recording if this count is
+nonzero. The WAV contains the frames received, with no silence added.
+
+The count increases once per buffer group when the input sample time jumps
+forward or backward by at least one frame from the expected next position.
+A clock reset also counts, so a jump alone cannot tell you how many frames
+are missing. A missing timestamp breaks the comparison. Zero means no jumps
+were observed. The count resets on the next capture.
 
 ### Capture variants
 
@@ -461,9 +485,9 @@ system-audio-capture entitlement.
    aggregate when recording stops.
 4. Audio capture: registers the bundled native dylib's `AudioDeviceIOProc`
    and copies tap audio into a preallocated native ring.
-5. Worker output: a Python drain thread feeds one worker thread per track.
-   Worker threads write WAV data and invoke optional `on_buffer` or
-   `on_track_buffer` callbacks outside the Core Audio real-time path.
+5. A Python drain thread feeds a worker for each requested WAV and a worker
+   for each callback track. Both workers share immutable audio bytes when
+   a track goes to both destinations.
 
 See [`docs/core-audio-notes.md`](docs/core-audio-notes.md) for Core Audio
 details and [`docs/performance.md`](docs/performance.md) for the callback and

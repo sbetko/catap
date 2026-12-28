@@ -306,6 +306,24 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
     assert any(member.endswith("catap_coreaudio.h") for member in members)
 
 
+def test_finalization_leaves_native_state_for_the_os(
+    monkeypatch: pytest.MonkeyPatch, native_library: NativeCoreAudioLibrary
+) -> None:
+    # If shutdown interrupts the exit hook, the IOProc can still have the
+    # pointer. Only explicit close following a safe detach may release it.
+    with NativeCoreAudioRecorder(
+        slot_count=2,
+        slot_capacity=32,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
+        library=native_library,
+    ) as recorder:
+        monkeypatch.setattr("catap._native_coreaudio.is_finalizing", lambda: True)
+        recorder.__del__()
+        assert recorder.handle.value is not None
+    assert recorder.handle.value is None
+
+
 def test_abandoned_recorder_handle_is_not_destroyed() -> None:
     destroyed_handles: list[int] = []
 

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import _thread
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -26,6 +31,50 @@ def test_work_runs_on_a_helper_thread_when_called_on_the_main_thread() -> None:
 
     assert workers[0] is not threading.main_thread()
     assert workers[0].name == "catap-lifecycle"
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython", reason="Uses CPython's thread registry"
+)
+@pytest.mark.parametrize("window", ["acquired", "registered"])
+def test_interrupt_during_helper_registration_leaves_no_threads(window: str) -> None:
+    # A leaked registry lock can also hang interpreter shutdown.
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("_shield_start_child.py")),
+            window,
+        ],
+        check=True,
+        timeout=_TIMEOUT_SECONDS,
+    )
+
+
+def test_helper_inherits_the_same_context_as_an_ordinary_thread() -> None:
+    value = ContextVar("value", default="unset")
+    token = value.set("caller")
+    seen: list[str] = []
+    try:
+        thread = threading.Thread(target=lambda: seen.append(value.get()))
+        thread.start()
+        thread.join(_TIMEOUT_SECONDS)
+        _LifecycleShield().run(lambda: seen.append(value.get()))
+    finally:
+        value.reset(token)
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+
+
+def test_unavailable_starter_thread_runs_the_work_inline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable(*args: object) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(_thread, "start_new_thread", unavailable)
+    workers: list[threading.Thread] = []
+    _LifecycleShield().run(lambda: workers.append(threading.current_thread()))
+    assert workers == [threading.main_thread()]
 
 
 def test_work_runs_on_the_calling_thread_off_the_main_thread() -> None:

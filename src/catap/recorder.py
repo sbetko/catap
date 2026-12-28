@@ -87,12 +87,11 @@ class AudioRecorder:
             output_path: Path to write the WAV file, or None for streaming mode
             on_buffer: Optional callback invoked with an ``AudioBuffer`` for
                 each captured buffer. The bytes are safe to retain.
-                The callback runs on catap's worker thread, so Core Audio's
-                real-time callback stays lightweight.
-            max_pending_buffers: Maximum number of audio buffers to queue for
-                the worker thread before new buffers are dropped and the
-                capture fails on stop. Higher values trade memory for tolerance
-                of slow disk writes or ``on_buffer`` callbacks.
+                Runs on a dedicated thread, independently of WAV writes.
+            max_pending_buffers: Limit per queue, including the buffer in
+                progress. The WAV writer and callback have independent
+                queues. If either fills, new buffers for that output are
+                dropped and ``stop()`` reports the failure.
             drift_compensation_quality: Optional aggregate-device resampling
                 quality. ``None`` preserves Core Audio's default.
         Raises:
@@ -232,8 +231,13 @@ class AudioRecorder:
         return self._core.captured_only_silence
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Input sample time jumps of at least one frame, including resets."""
+        return self._core.sample_time_discontinuities
+
+    @property
     def frames_recorded(self) -> int:
-        """Number of queued audio frames drained by the worker thread so far."""
+        """Frames accepted by the WAV writer, or by the callback worker if streaming."""
         return self._core.frames_recorded
 
     @property
@@ -249,7 +253,7 @@ class AudioRecorder:
 
     @property
     def max_pending_buffers(self) -> int:
-        """Maximum number of queued audio buffers before overflow."""
+        """Buffer limit per queue, including work in progress."""
         return self._core.max_pending_buffers
 
     def close(self) -> None:

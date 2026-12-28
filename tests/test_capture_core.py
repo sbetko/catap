@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import threading
 import time
+import wave
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -79,10 +80,16 @@ class _FakeNativeRecorder:
         self._lock = threading.Lock()
         self._queued: list[NativeAudioChunk] = []
 
-    def deliver(self, tracks: Sequence[bytes], frame_count: int = 1) -> None:
+    def deliver(
+        self,
+        tracks: Sequence[bytes],
+        frame_count: int = 1,
+        *,
+        sample_time: float | None = None,
+    ) -> None:
         """Queue one buffer per track, matching a single IOProc callback."""
         group = [
-            NativeAudioChunk(data, frame_count, None, index)
+            NativeAudioChunk(data, frame_count, sample_time, index)
             for index, data in enumerate(tracks)
         ]
         with self._lock:
@@ -253,6 +260,7 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
             native.reads_allowed.set()
         with contextlib.suppress(BaseException):
             rig.core.close()
+        assert rig.core not in core_module._NATIVE_OWNERS
 
 
 class _ImpatientJoin:
@@ -287,6 +295,160 @@ def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
 
 def _names(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.iterdir())
+
+
+def test_sample_time_jumps_are_counted_once_per_group_and_keep_both_wavs(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build()
+    rig.core.start()
+    # Observed on a 48 kHz mic-clocked aggregate as a tap changed rate.
+    # The second timestamp is 4,072 frames past the expected start.
+    for i, start in enumerate((78_604, 83_188, 83_700, 0)):
+        rig.native.deliver(
+            [bytes([i, t]) * 512 for t in range(2)], 512, sample_time=start
+        )
+    rig.core.stop()
+
+    assert rig.core.sample_time_discontinuities == 2
+    assert rig.core.frames_recorded == 4 * 512
+    assert not rig.core.capture_failed
+    for track in range(2):
+        with wave.open(str(tmp_path / f"track-{track}.wav"), "rb") as wav:
+            assert wav.getnframes() == 4 * 512
+            for i in range(4):
+                assert wav.readframes(512) == bytes([i, track]) * 512
+
+
+@pytest.mark.parametrize("stream_first_track", [False, True])
+def test_slow_callback_cannot_drop_wav_groups(
+    build: _Build, tmp_path: Path, stream_first_track: bool
+) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    seen: list[list[bytes]] = [[], []]
+
+    def callback(track: int, buffer: AudioBuffer) -> None:
+        seen[track].append(buffer.data)
+        if track == 0:
+            held.set()
+            assert release.wait(5)
+
+    rig = build(on_track_buffer=callback, max_pending_buffers=2)
+    if stream_first_track:
+        rig.core.output_paths[0] = None
+    rig.core.start()
+    try:
+        rig.native.deliver([b"01", b"11"])
+        assert held.wait(5)
+        rig.native.deliver([b"02", b"12"])
+        _wait_until(
+            lambda: all(
+                worker.wav_file.frame_count == 2
+                for worker in rig.core._workers
+                if worker.wav_file is not None
+            )
+        )
+        _wait_until(lambda: len(seen[1]) == 2)
+        rig.native.deliver([b"03", b"13"])
+        assert rig.core.wait_for_capture_failure(timeout=5)
+        _wait_until(lambda: rig.core.frames_recorded == 3)
+    finally:
+        release.set()
+
+    with pytest.raises(RuntimeError, match="Dropped 1 callback buffer group") as error:
+        rig.core.stop()
+
+    assert seen == [[b"01", b"02"], [b"11", b"12"]]
+    assert rig.core.frames_recorded == 3
+    assert not rig.core.needs_cleanup
+    assert "unequal frame totals" not in str(error.value.__notes__)
+    tracks = (1,) if stream_first_track else (0, 1)
+    assert len(list(tmp_path.iterdir())) == len(tracks)
+    for track in tracks:
+        [path] = tmp_path.glob(f"track-{track}.wav.*.partial")
+        assert str(path) in str(error.value)
+        with wave.open(str(path), "rb") as wav:
+            assert wav.getnframes() == 3
+            assert wav.readframes(3) == f"{track}1{track}2{track}3".encode()
+
+
+def test_callback_enqueue_failure_keeps_wavs_and_returns_unused_slots(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None, max_pending_buffers=1)
+    rig.core.start()
+    first, second = rig.core._callbacks.workers
+    failure = MemoryError("queue allocation failed")
+    monkeypatch.setattr(first, "enqueue_reserved", _raise(failure))
+    rig.native.deliver([b"01", b"11"])
+    assert rig.core.wait_for_capture_failure(timeout=5)
+    assert second.try_reserve_audio_slot()
+    second.cancel_reserved_audio_slot()
+
+    with pytest.raises(RuntimeError, match="queue allocation failed") as error:
+        rig.core.stop()
+    assert error.value.__cause__ is failure
+    assert not rig.core.needs_cleanup
+    for track in range(2):
+        [path] = tmp_path.glob(f"track-{track}.wav.*.partial")
+        with wave.open(str(path), "rb") as wav:
+            assert wav.readframes(1) == f"{track}1".encode()
+
+
+def test_callback_thread_start_failure_cleans_up_the_writers(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None)
+    start = core_module._AudioWorker.start
+    threads: list[threading.Thread] = []
+
+    def start_until_last_callback(
+        worker: core_module._AudioWorker, config: core_module._WorkerConfig
+    ) -> None:
+        if worker.track_index == 1 and config.on_buffer is not None:
+            raise RuntimeError("second callback thread failed to start")
+        start(worker, config)
+        assert worker.thread is not None
+        threads.append(worker.thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core_module._AudioWorker, "start", start_until_last_callback)
+        with pytest.raises(RuntimeError, match="second callback thread failed"):
+            rig.core.start()
+
+    assert len(threads) == 3
+    assert all(not t.is_alive() for t in threads)
+    assert not rig.core.needs_cleanup
+    assert not rig.core.capture_failed
+    assert _names(tmp_path) == []
+
+    rig.core.start()
+    rig.core.stop()
+    assert _names(tmp_path) == ["track-0.wav", "track-1.wav"]
+
+
+def test_interrupted_callback_join_preserves_finalized_wavs_for_retry(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build(on_track_buffer=lambda *_: None)
+    rig.core.start()
+    rig.native.deliver([b"01", b"11"])
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            rig.core._callbacks.workers[0], "finish", _raise(KeyboardInterrupt())
+        )
+        with pytest.raises(KeyboardInterrupt):
+            rig.core.stop()
+
+    assert rig.core.needs_cleanup
+    assert len(list(tmp_path.glob("*.partial"))) == 2
+    rig.core.stop()
+    assert not rig.core.needs_cleanup
+    assert _names(tmp_path) == ["track-0.wav", "track-1.wav"]
+    for i in range(2):
+        with wave.open(str(tmp_path / f"track-{i}.wav"), "rb") as wav:
+            assert wav.readframes(1) == f"{i}1".encode()
 
 
 @_BOTH_RECORDERS
@@ -370,6 +532,7 @@ def test_stop_keeps_native_state_alive_when_the_io_proc_is_not_destroyed(
     assert rig.native.abandoned
     assert not rig.native.closed
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
     assert rig.core._lifecycle_state == "cleanup_failed"
 
@@ -465,6 +628,7 @@ def test_stop_keeps_a_capture_session_that_lost_its_aggregate_but_not_its_io_pro
     # Core Audio may still call the IOProc, which reads the native state.
     assert rig.native.abandoned
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
 
     core_audio.destroy_io_proc_status = 0
@@ -492,6 +656,7 @@ def test_failed_start_keeps_native_state_alive_when_the_io_proc_is_not_destroyed
     assert rig.native.abandoned
     assert not rig.native.closed
     assert rig.retained == [(session, rig.native)]
+    assert rig.core not in core_module._NATIVE_OWNERS
     assert rig.core.needs_cleanup is True
     assert rig.core._lifecycle_state == "cleanup_failed"
 
@@ -744,7 +909,7 @@ def test_failed_start_reports_a_file_it_cannot_delete(
     [
         "_stop_drain",
         "_close_capture_session",
-        "_read_dropped_stats",
+        "_finish_workers",
         "finish",
         "_frame_total_errors",
     ],
@@ -834,7 +999,7 @@ def test_failed_start_whose_cleanup_was_cut_short_leaves_no_files(
     rig = build(formats, policy=policy)
     with monkeypatch.context() as patch:
         patch.setattr(rig.engine, "start", _raise(OSError("start failed")))
-        patch.setattr(rig.core._workers[-1], "finish", _raise(KeyboardInterrupt()))
+        patch.setattr(core_module._AudioWorker, "finish", _raise(KeyboardInterrupt()))
         with pytest.raises(OSError, match="start failed"):
             rig.core.start()
     assert rig.core.needs_cleanup is True

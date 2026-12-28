@@ -76,6 +76,9 @@ class _Capture(_CaptureFailureWaiter, Protocol):
     @property
     def duration_seconds(self) -> float: ...
 
+    @property
+    def sample_time_discontinuities(self) -> int: ...
+
     def start(self) -> None: ...
 
     def stop(self) -> None: ...
@@ -1124,6 +1127,13 @@ def _run_capture(
 
             session.stop()
             print(f"Recorded {session.duration_seconds:.2f} seconds", flush=True)
+            if jumps := session.sample_time_discontinuities:
+                noun = "jump" if jumps == 1 else "jumps"
+                print(
+                    f"Warning: detected {jumps} input sample time {noun}. "
+                    "The recording may contain gaps.",
+                    file=sys.stderr,
+                )
             on_stopped()
             return 0
         except (OSError, RuntimeError) as exc:

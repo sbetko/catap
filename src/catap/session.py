@@ -238,12 +238,11 @@ class RecordingSession:
             output_path: Path to write a WAV file, or None for streaming mode
             on_buffer: Optional callback invoked with an ``AudioBuffer`` for
                 each captured buffer. The buffer's data is safe to retain.
-                Runs on catap's worker thread, not on Core Audio's real-time
-                callback thread.
-            max_pending_buffers: Maximum number of audio buffers to queue for
-                the worker thread before new buffers are dropped and the
-                capture fails on stop. Higher values trade memory for tolerance
-                of slow disk writes or ``on_buffer`` callbacks.
+                Runs on a dedicated thread, independently of WAV writes.
+            max_pending_buffers: Limit per queue, including the buffer in
+                progress. The WAV writer and callback have independent
+                queues. If either fills, new buffers for that output are
+                dropped and ``stop()`` reports the failure.
             drift_compensation_quality: Optional aggregate-device resampling
                 quality. ``None`` preserves Core Audio's default.
         Raises:
@@ -297,7 +296,7 @@ class RecordingSession:
                 private to this process
             on_buffer: Optional streaming callback. See ``RecordingSession`` for
                 buffer format and threading details.
-            max_pending_buffers: Queue bound for the worker thread. See
+            max_pending_buffers: Limit per worker queue. See
                 ``RecordingSession`` for details.
             drift_compensation_quality: Optional aggregate-device resampling
                 quality. ``None`` preserves Core Audio's default.
@@ -392,7 +391,7 @@ class RecordingSession:
                 private to this process
             on_buffer: Optional streaming callback. See ``RecordingSession`` for
                 buffer format and threading details.
-            max_pending_buffers: Queue bound for the worker thread. See
+            max_pending_buffers: Limit per worker queue. See
                 ``RecordingSession`` for details.
 
         Raises:
@@ -450,7 +449,7 @@ class RecordingSession:
             visible: Make the tap visible to other audio clients
             on_buffer: Optional streaming callback. See ``RecordingSession``
                 for buffer format and threading details.
-            max_pending_buffers: Queue bound for the worker thread
+            max_pending_buffers: Limit per worker queue
 
         Raises:
             AudioDeviceNotFoundError: If a named device cannot be found
@@ -514,7 +513,7 @@ class RecordingSession:
             visible: Make the tap visible to other audio clients
             on_buffer: Optional streaming callback. See ``RecordingSession``
                 for buffer format and threading details.
-            max_pending_buffers: Queue bound for the worker thread
+            max_pending_buffers: Limit per worker queue
 
         Raises:
             RuntimeError: On macOS versions before 26, which lack bundle-ID
@@ -618,8 +617,14 @@ class RecordingSession:
         return recorder.wait_for_capture_failure(timeout)
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Input sample time jumps of at least one frame, including resets."""
+        recorder = self._recorder
+        return recorder.sample_time_discontinuities if recorder is not None else 0
+
+    @property
     def frames_recorded(self) -> int:
-        """Number of frames recorded in the current or most recent capture."""
+        """Frames accepted by the WAV writer, or by the callback worker if streaming."""
         if self._recorder is None:
             return 0
         return self._recorder.frames_recorded
@@ -652,7 +657,7 @@ class RecordingSession:
 
     @property
     def max_pending_buffers(self) -> int:
-        """Maximum number of queued audio buffers before overflow."""
+        """Buffer limit per queue, including work in progress."""
         return self._max_pending_buffers
 
     def start(self) -> None:
@@ -1065,7 +1070,7 @@ class MultitrackRecordingSession:
             mono: Mix each app's track down to mono instead of stereo
             on_track_buffer: Optional callback receiving
                 ``(track_index, AudioBuffer)`` per captured buffer
-            max_pending_buffers: Per-track queue bound for the worker threads
+            max_pending_buffers: Buffer limit per WAV or callback queue
             drift_compensation_quality: Optional aggregate-device resampling
                 quality applied to every tap. ``None`` preserves Core Audio's
                 default.
@@ -1189,8 +1194,14 @@ class MultitrackRecordingSession:
         return recorder.wait_for_capture_failure(timeout)
 
     @property
+    def sample_time_discontinuities(self) -> int:
+        """Sample time jumps of at least one frame on the shared input clock."""
+        recorder = self._recorder
+        return recorder.sample_time_discontinuities if recorder is not None else 0
+
+    @property
     def frames_recorded(self) -> int:
-        """Frames recorded on the first track."""
+        """Frames accepted by the first WAV writer, or first callback if streaming."""
         if self._recorder is None:
             return 0
         return self._recorder.frames_recorded
@@ -1225,7 +1236,7 @@ class MultitrackRecordingSession:
 
     @property
     def max_pending_buffers(self) -> int:
-        """Per-track queue bound before overflow."""
+        """Buffer limit per WAV or callback queue, including work in progress."""
         return self._max_pending_buffers
 
     def start(self) -> None:
@@ -1404,8 +1415,7 @@ def record_process(
     Create a session for recording one app's audio.
 
     The session owns tap creation, recorder startup, shutdown, and tap cleanup.
-    Pass ``max_pending_buffers`` to tune how much audio can be queued while the
-    worker thread catches up.
+    Pass ``max_pending_buffers`` to set the buffer limit for each queue.
     """
     return RecordingSession.from_process(
         process,
@@ -1462,8 +1472,7 @@ def record_system_audio(
     Create a session for recording a global process-output mix.
 
     The session owns tap creation, recorder startup, shutdown, and tap cleanup.
-    Pass ``max_pending_buffers`` to tune how much audio can be queued while the
-    worker thread catches up.
+    Pass ``max_pending_buffers`` to set the buffer limit for each queue.
     """
     return RecordingSession.from_system_audio(
         output_path=output_path,

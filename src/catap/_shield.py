@@ -12,9 +12,12 @@ handler, are handled the same way.
 
 from __future__ import annotations
 
+import _thread
 import sys
 import threading
 from collections.abc import Callable
+from contextvars import copy_context
+from queue import SimpleQueue
 
 from catap._recording_support import _HELPER_THREAD_NAME, _add_secondary_failure
 
@@ -68,6 +71,37 @@ class _Job:
             raise self.error
 
 
+def _start_registered_thread(thread: threading.Thread) -> None:
+    """Keep Thread.start() out of the reach of Python signal handlers.
+
+    An interrupt between registration and launch can leave an unstarted
+    thread holding the job and its owner forever. CPython 3.14 can also
+    leak the registry lock (python/cpython#148874), deadlocking the helper.
+    Only registration needs the extra thread. Keep the helper a normal
+    Thread so the exit hook can join it and threading.excepthook still runs.
+    """
+    result: SimpleQueue[BaseException | None] = SimpleQueue()
+    # A raw thread starts with an empty context, even on free-threaded builds
+    # where Thread.start() normally copies the caller's context.
+    context = copy_context()
+
+    def start() -> None:
+        try:
+            context.run(thread.start)
+        except BaseException as exc:
+            result.put(exc)
+        else:
+            result.put(None)
+
+    _thread.start_new_thread(start, ())
+    error = result.get()
+    if error is not None:
+        try:
+            raise error
+        finally:
+            del error  # Break the reference cycle through this frame.
+
+
 def _start_helper_thread(job: _Job) -> None:
     """Start a helper thread for ``job``, or run inline if a thread cannot start."""
     # A daemon thread, so a call stuck behind a callback that never returns
@@ -75,7 +109,7 @@ def _start_helper_thread(job: _Job) -> None:
     thread = threading.Thread(target=job.run, name=_HELPER_THREAD_NAME, daemon=True)
     handled = sys.exception()
     try:
-        thread.start()
+        _start_registered_thread(thread)
         return
     except RuntimeError as exc:
         # Thread.start() waits on an Event. Ctrl-C during Condition.wait() can
