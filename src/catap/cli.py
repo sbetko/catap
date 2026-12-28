@@ -289,6 +289,10 @@ def _build_parser() -> argparse.ArgumentParser:
     record_parser = subparsers.add_parser(
         "record",
         help="Record processes, a device, a tap, or a global mix",
+        epilog=(
+            "Each exclusion must match one audio process before recording starts. "
+            "Exclusions do not follow an app across restarts."
+        ),
     )
     record_parser.add_argument(
         "app_names",
@@ -825,77 +829,19 @@ def _resolve_excluded_processes(
     exclude_pids: Sequence[int],
     exclude_audio_object_ids: Sequence[int],
 ) -> list[AudioProcess] | None:
-    """Resolve exclusions, warning on misses and failing on ambiguity."""
-    excluded_processes: list[AudioProcess] = []
-    for excluded_app_name in exclude:
-        try:
-            process = find_process_by_name(excluded_app_name)
-        except AmbiguousAudioProcessError as exc:
-            _print_ambiguous_process_error(excluded_app_name, exc)
-            return None
-        except OSError as exc:
-            print(f"Error looking up audio processes: {exc}", file=sys.stderr)
-            return None
-
-        if process:
-            _append_excluded_process(excluded_processes, process)
-        else:
-            print(
-                f"Warning: No audio process found matching '{excluded_app_name}'",
-                file=sys.stderr,
-            )
-
-    for excluded_pid in exclude_pids:
-        process, all_processes = _lookup_process_by_selector(
-            f"PID {excluded_pid}",
-            lambda listed_process, pid=excluded_pid: listed_process.pid == pid,
-        )
-        if all_processes is None:
-            return None
-        if process is None:
-            print(
-                f"Warning: No audio process found with PID {excluded_pid}",
-                file=sys.stderr,
-            )
-            continue
-        _append_excluded_process(excluded_processes, process)
-
-    for excluded_audio_object_id in exclude_audio_object_ids:
-        process, all_processes = _lookup_process_by_selector(
-            f"Audio ID {excluded_audio_object_id}",
-            lambda listed_process, audio_id=excluded_audio_object_id: (
-                listed_process.audio_object_id == audio_id
-            ),
-        )
-        if all_processes is None:
-            return None
-        if process is None:
-            print(
-                "Warning: No audio process found with Audio ID "
-                f"{excluded_audio_object_id}",
-                file=sys.stderr,
-            )
-            continue
-        _append_excluded_process(excluded_processes, process)
-
-    return excluded_processes
-
-
-def _append_excluded_process(
-    excluded_processes: list[AudioProcess],
-    process: AudioProcess,
-) -> None:
-    if any(
-        excluded.audio_object_id == process.audio_object_id
-        for excluded in excluded_processes
-    ):
-        return
-    excluded_processes.append(process)
-    print(
-        f"Excluding: {process.name} "
-        f"(PID: {process.pid}, Audio ID: {process.audio_object_id})",
-        flush=True,
+    """Require every exclusion before building a system or device tap."""
+    processes = _resolve_record_processes(
+        exclude, exclude_pids, exclude_audio_object_ids
     )
+    if processes is None:
+        return None
+    for process in processes:
+        print(
+            f"Excluding: {process.name} "
+            f"(PID: {process.pid}, Audio ID: {process.audio_object_id})",
+            flush=True,
+        )
+    return processes
 
 
 def _build_system_tap(

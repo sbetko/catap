@@ -133,6 +133,13 @@ def test_empty_string_as_output_paths_is_no_paths() -> None:
         MultitrackAudioRecorder([11], "", on_track_buffer=lambda index, buffer: None)
 
 
+def test_empty_path_cannot_silently_disable_one_track() -> None:
+    with pytest.raises(ValueError, match=r"output_paths\[1\] must not be empty"):
+        MultitrackAudioRecorder(
+            [11, 12], ["mix.wav", ""], on_track_buffer=lambda *_: None
+        )
+
+
 def test_rejects_input_device_without_stream_count(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must be provided together"):
         MultitrackAudioRecorder(

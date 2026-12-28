@@ -236,17 +236,78 @@ def _output_path_key(path: Path) -> str:
     return _caseless_key(str(path.resolve(strict=False)))
 
 
+def _normalize_track_output_paths(
+    output_paths: str | Path | Sequence[str | Path | None],
+    track_count: int,
+    on_track_buffer: Callable[[int, AudioBuffer], None] | None,
+) -> list[Path | None]:
+    """Require a destination or callback on every track."""
+    if isinstance(output_paths, (str, Path)):
+        output_paths = [output_paths] if output_paths else []
+    if len(output_paths) != track_count:
+        raise ValueError(
+            f"Expected {track_count} output paths (input streams first, "
+            f"then taps), got {len(output_paths)}"
+        )
+
+    paths: list[Path | None] = []
+    for index, path in enumerate(output_paths):
+        if path == "":
+            raise ValueError(f"output_paths[{index}] must not be empty")
+        paths.append(Path(path) if path is not None else None)
+
+    _validate_distinct_output_paths(paths)
+    if on_track_buffer is None and None in paths:
+        missing = [index for index, path in enumerate(paths) if path is None]
+        raise ValueError(
+            "Every track needs an output path unless on_track_buffer is set; "
+            f"track(s) {missing} have neither"
+        )
+    return paths
+
+
+def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
+    """Check both names and hard links when building or restarting a capture."""
+    # With no other path to collide with, let setup report any open error.
+    if sum(path is not None for path in paths) < 2:
+        return
+    names: dict[str, int] = {}
+    files: dict[tuple[int, int], int] = {}
+    for index, path in enumerate(paths):
+        if path is None:
+            continue
+        try:
+            key = _output_path_key(path)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                f"Could not resolve output path for track {index}: {path}: {exc}"
+            ) from exc
+        previous = names.setdefault(key, index)
+        if previous == index:
+            # Same identity check as Path.samefile(), with one stat per path.
+            with contextlib.suppress(OSError):
+                info = path.stat()
+                previous = files.setdefault((info.st_dev, info.st_ino), index)
+        if previous != index:
+            raise ValueError(
+                "Output paths for tracks "
+                f"{previous} and {index} refer to the same output file: "
+                f"{paths[previous]} and {path}"
+            )
+
+
 def _validate_recording_target(
     output_path: str | Path | None,
     on_buffer: Callable[[AudioBuffer], None] | None,
 ) -> Path | None:
     """Normalize the recording target and reject target-less captures."""
-    normalized_output_path = Path(output_path) if output_path else None
-    if normalized_output_path is None and on_buffer is None:
+    if output_path == "":
+        raise ValueError("output_path must not be empty. Use None to stream only.")
+    if output_path is None and on_buffer is None:
         raise ValueError(
             "output_path must be provided unless on_buffer is set for streaming mode"
         )
-    return normalized_output_path
+    return Path(output_path) if output_path is not None else None
 
 
 def _validate_max_pending_buffers(value: int) -> int:

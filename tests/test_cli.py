@@ -561,6 +561,44 @@ def test_record_does_not_warn_when_capture_has_audio(
     assert "contained only silence" not in captured.err
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--system", "-e", "Missing"],
+        ["--system", "--exclude-pid", "999"],
+        ["--system", "--exclude-audio-id", "99"],
+        ["--system", "-e", "Music", "-e", "Missing"],
+        ["--system", "--exclude-pid", "111", "--exclude-audio-id", "99"],
+        ["--device", "Speakers", "-e", "Missing"],
+    ],
+)
+def test_record_refuses_to_capture_without_every_exclusion(
+    args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+
+    def unexpected_tap(*args: object, **kwargs: object) -> None:
+        pytest.fail("An unresolved exclusion must prevent tap creation")
+
+    _set_cli_symbols(
+        monkeypatch,
+        find_process_by_name=lambda name: music if name == "Music" else None,
+        list_audio_processes=lambda: [music],
+        _resolve_device_output_stream=lambda *_: SimpleNamespace(
+            device_name="Speakers", stream_index=0
+        ),
+        build_system_tap_description=unexpected_tap,
+        build_device_tap_description=unexpected_tap,
+    )
+
+    assert main(["record", *args]) == 1
+    captured = capsys.readouterr()
+    assert "No audio process found" in captured.err
+    assert "Excluding:" not in captured.out
+
+
 def test_system_record_can_exclude_by_pid_and_audio_object_id(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -593,6 +631,8 @@ def test_system_record_can_exclude_by_pid_and_audio_object_id(
             "--exclude-pid",
             "111",
             "--exclude-audio-id",
+            "11",
+            "--exclude-audio-id",
             "12",
             "-d",
             "0.001",
@@ -604,6 +644,7 @@ def test_system_record_can_exclude_by_pid_and_audio_object_id(
 
     assert exit_code == 0
     assert seen == {"excluded": (music, tone)}
+    assert captured.out.count("Excluding:") == 2
     assert "Excluding: Music (PID: 111, Audio ID: 11)" in captured.out
     assert "Excluding: Unknown (PID: 222, Audio ID: 12)" in captured.out
 

@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Empty strings as Python output paths or directories now raise `ValueError`.
+  With a callback they could silently disable a WAV. An empty directory
+  could replace files in the current folder. Use `None` to stream a track
+  without saving it, or `"."` to select the current directory.
+- Multitrack sessions now reject hard links to the same output file when
+  you build the session, before creating any taps. Startup rechecks paths
+  in case the files or current directory changed.
+- `catap record` now stops before recording if any requested exclusion
+  cannot be resolved. Previously, a missing app name, PID or audio object
+  ID produced a warning and the command recorded without that exclusion.
+  Scripts that listed optional exclusions must now omit absent processes.
+- An empty `include` in `record_device()` or `RecordingSession.from_device()`
+  now raises `ValueError` instead of recording every app on the device.
+  Omit `include` to record the device mix, including in wrappers that
+  pass only an `exclude` list.
 - Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
   unstarted thread holding the recorder in memory. On CPython 3.14, this
   also fixes a hang in `start()`, `stop()`, or `close()`.

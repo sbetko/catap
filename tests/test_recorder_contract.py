@@ -413,15 +413,21 @@ def test_public_names() -> None:
     ]
 
 
-@pytest.mark.parametrize("output_path", [None, ""])
-def test_constructor_requires_output_path_or_on_buffer(output_path: str | None) -> None:
+def test_constructor_requires_output_path_or_on_buffer() -> None:
     with pytest.raises(
         ValueError,
         match=_exactly(
             "output_path must be provided unless on_buffer is set for streaming mode"
         ),
     ):
-        AudioRecorder(_TAP_ID, output_path)
+        AudioRecorder(_TAP_ID, None)
+
+
+def test_empty_path_cannot_silently_disable_the_file() -> None:
+    with pytest.raises(ValueError, match="output_path must not be empty"):
+        AudioRecorder(_TAP_ID, "")
+    with pytest.raises(ValueError, match="output_path must not be empty"):
+        AudioRecorder(_TAP_ID, "", _ignore)
 
 
 def test_output_path_is_kept_as_a_path() -> None:
@@ -432,7 +438,6 @@ def test_output_path_is_kept_as_a_path() -> None:
         "/music/take.wav"
     )
     assert AudioRecorder(_TAP_ID, None, _ignore).output_path is None
-    assert AudioRecorder(_TAP_ID, "", _ignore).output_path is None
 
 
 @pytest.mark.parametrize("value", [0, -1])

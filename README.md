@@ -75,6 +75,12 @@ and known limitations.
 
 ### Command line
 
+Exclusions apply to the audio processes found at setup. They do not cover
+new processes or app restarts. If you only want audio from specific apps,
+select those apps directly. Every exclusion must match one audio process
+before recording starts. The 0.7.0 CLI warns about a missing process and
+records without that exclusion.
+
 Common commands:
 
 ```bash
@@ -253,6 +259,11 @@ tap = next(tap for tap in list_audio_taps() if tap.name == "Shared Mix")
 record_tap(tap, output_path="shared-mix.wav")
 ```
 
+Use `record_device(..., include=["Safari"])` to select apps on a device.
+Omit `include` to record the device mix. An empty string, list or tuple now
+raises `ValueError`. In 0.7.0, an empty selection removes the filter and
+can record every app on the device.
+
 With `mute=True`, the app stays muted for the lifetime of the recording
 session; pass `mute=TapMuteBehavior.MUTED_WHEN_TAPPED` to mute only while the
 tap is actively being read. (In the CLI, `--mute` and `--mute-when-tapped` are
@@ -264,6 +275,9 @@ Recorders and session builders also accept `drift_compensation_quality=` with a
 `MAXIMUM`), or `None` to keep Core Audio's default.
 
 ### Output files
+
+Use `None` to stream without saving a WAV. To save multitrack files in the
+current directory, pass `output_dir="."`. Empty strings raise `ValueError`.
 
 - **Format:** Integer PCM WAV. Taps normally deliver float32 audio, which is
   converted to 16-bit PCM on disk; integer formats keep their original bit

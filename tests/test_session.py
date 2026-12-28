@@ -1427,6 +1427,26 @@ def test_bare_string_process_name_is_one_process(
     assert getattr(session, attribute) == (music,)
 
 
+def test_an_explicitly_empty_device_selection_never_means_all_apps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_partial_match_resolver(monkeypatch, [])
+    stream = _output_device_stream()
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    for record in (
+        session_module.record_device,
+        session_module.RecordingSession.from_device,
+    ):
+        mix = record(stream, "device.wav")
+        assert mix.tap_description.is_exclusive
+        assert mix.tap_description.processes == []
+        for empty in ("", [], ()):
+            with pytest.raises(ValueError, match="include"):
+                record(stream, "device.wav", include=empty)
+        with pytest.raises(ValueError, match="include"):
+            record(stream, "device.wav", include=(), exclude=[music])
+
+
 def test_empty_string_exclude_still_means_no_exclusions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1637,6 +1657,19 @@ def test_multitrack_session_rejects_aliased_output_paths(
         )
 
 
+def test_multitrack_session_rejects_hard_links_before_creating_taps(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "one.wav"
+    second = tmp_path / "two.wav"
+    first.write_bytes(b"existing recording")
+    second.hardlink_to(first)
+    tap = cast(TapDescription, _FakeTapDescription([11]))
+
+    with pytest.raises(ValueError, match="refer to the same output file"):
+        session_module.MultitrackRecordingSession([tap, tap], [first, second])
+
+
 def test_multitrack_session_treats_bare_string_track_label_as_one_label(
     tmp_path: Path,
 ) -> None:
@@ -1675,6 +1708,27 @@ def test_multitrack_session_counts_single_output_path_as_one_track(
             descriptions,
             str(tmp_path / "music.wav"),
         )
+
+
+def test_empty_paths_cannot_disable_a_file_or_select_the_current_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    _install_backend(
+        monkeypatch, _FakeSessionBackend(process_lookup={"Music": process})
+    )
+
+    with pytest.raises(ValueError, match="output_path must not be empty"):
+        session_module.record_system_audio("", on_buffer=lambda _: None)
+    with pytest.raises(ValueError, match="output_dir must not be empty"):
+        session_module.record_multitrack(["Music"], "")
+    with pytest.raises(ValueError, match=r"output_paths\[0\] must not be empty"):
+        session_module.record_multitrack(
+            ["Music"], output_paths=[""], on_track_buffer=lambda *_: None
+        )
+    assert session_module.record_multitrack(["Music"], ".").output_paths == [
+        Path("Music.wav")
+    ]
 
 
 def test_multitrack_session_treats_empty_string_as_no_output_paths() -> None:

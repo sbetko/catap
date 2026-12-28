@@ -8,16 +8,15 @@ from pathlib import Path
 from catap._capture_core import (
     _CaptureCore,
     _CapturePolicy,
-    _validate_distinct_output_paths,
 )
 from catap._native_coreaudio import CATAP_MAX_BUFFERS
 from catap._recording_support import (
     _DEFAULT_MAX_PENDING_BUFFERS,
     _close_on_exit,
+    _normalize_track_output_paths,
     _validate_max_pending_buffers,
 )
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat
-from catap.bindings.tap_description import _as_sequence
 from catap.drift import (
     DriftCompensationQuality,
     _validate_drift_compensation_quality,
@@ -95,27 +94,9 @@ class MultitrackAudioRecorder:
                 f"Multitrack capture supports up to {CATAP_MAX_BUFFERS} "
                 f"tracks, got {track_count}"
             )
-        if isinstance(output_paths, Path):
-            output_paths = [output_paths]
-        else:
-            output_paths = _as_sequence(output_paths)
-        if len(output_paths) != track_count:
-            raise ValueError(
-                f"Expected {track_count} output paths (input streams first, "
-                f"then taps), got {len(output_paths)}"
-            )
-
-        normalized_paths = [Path(path) if path else None for path in output_paths]
-        _validate_distinct_output_paths(normalized_paths)
-        if on_track_buffer is None:
-            missing = [
-                index for index, path in enumerate(normalized_paths) if path is None
-            ]
-            if missing:
-                raise ValueError(
-                    "Every track needs an output path unless on_track_buffer "
-                    f"is set; track(s) {missing} have neither"
-                )
+        normalized_paths = _normalize_track_output_paths(
+            output_paths, track_count, on_track_buffer
+        )
 
         self._core = _CaptureCore(
             tap_ids=list(tap_ids),

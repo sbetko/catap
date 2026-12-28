@@ -13,7 +13,7 @@ from catap._recording_support import (
     _caseless_key,
     _close_on_exit,
     _combine_errors,
-    _output_path_key,
+    _normalize_track_output_paths,
     _validate_max_pending_buffers,
     _validate_recording_target,
 )
@@ -50,6 +50,16 @@ class AudioProcessNotFoundError(LookupError):
 
 class AudioDeviceNotFoundError(LookupError):
     """Raised when a named audio device cannot be found."""
+
+
+class _AllDeviceApps(tuple[()]):
+    """An omitted filter must be distinct from an explicitly empty tuple."""
+
+    def __repr__(self) -> str:
+        return "<all apps>"
+
+
+_ALL_DEVICE_APPS = _AllDeviceApps()
 
 
 def _resolve_process(
@@ -424,7 +434,7 @@ class RecordingSession:
         output_path: str | Path | None = None,
         *,
         stream: int | None = None,
-        include: str | Sequence[str | AudioProcess] = (),
+        include: str | Sequence[str | AudioProcess] = _ALL_DEVICE_APPS,
         exclude: str | Sequence[str | AudioProcess] = (),
         mute: bool | TapMuteBehavior = False,
         visible: bool = False,
@@ -442,7 +452,7 @@ class RecordingSession:
             output_path: Path to write a WAV file, or None for streaming mode
             stream: Output stream index on the device (default: first output
                 stream; ignored when ``device`` is already a stream)
-            include: App or apps to record on the device
+            include: One or more apps to record. Omit to select the device mix.
             exclude: App or apps to exclude on the device (mutually exclusive
                 with ``include``)
             mute: Mute behavior for the tapped audio
@@ -454,12 +464,14 @@ class RecordingSession:
         Raises:
             AudioDeviceNotFoundError: If a named device cannot be found
             AudioProcessNotFoundError: If a named app cannot be found
-            ValueError: If both ``include`` and ``exclude`` are given, or the
-                requested stream does not exist
+            ValueError: If ``include`` is empty, both filters are given, or
+                the requested stream does not exist
         """
         backend = _DEFAULT_SESSION_BACKEND
         device_stream = _resolve_device_stream(device, stream, backend)
         included_processes = _resolve_processes(include, backend)
+        if not included_processes and include is not _ALL_DEVICE_APPS:
+            raise ValueError("include must select at least one app")
         excluded_processes = _resolve_processes(exclude, backend)
         tap_description = backend.build_device_tap_description(
             device_stream,
@@ -896,46 +908,6 @@ def _sanitize_track_filename(name: str) -> str:
     return cleaned or "track"
 
 
-def _normalize_track_output_paths(
-    output_paths: Sequence[str | Path | None],
-    *,
-    on_track_buffer: Callable[[int, AudioBuffer], None] | None,
-) -> list[Path | None]:
-    """Normalize multitrack output paths and reject unsafe aliases."""
-    normalized: list[Path | None] = []
-    keyed_paths: dict[str, tuple[int, Path]] = {}
-    missing: list[int] = []
-
-    for index, raw_path in enumerate(output_paths):
-        if raw_path is None:
-            normalized.append(None)
-            missing.append(index)
-            continue
-        if isinstance(raw_path, str) and not raw_path:
-            raise ValueError(f"output_paths[{index}] must not be empty")
-
-        path = Path(raw_path)
-        key = _output_path_key(path)
-        prior = keyed_paths.get(key)
-        if prior is not None:
-            prior_index, prior_path = prior
-            raise ValueError(
-                f"output_paths[{prior_index}] ({prior_path}) and "
-                f"output_paths[{index}] ({path}) refer to the same "
-                "output file"
-            )
-        keyed_paths[key] = (index, path)
-        normalized.append(path)
-
-    if missing and on_track_buffer is None:
-        raise ValueError(
-            "Every track needs an output path unless on_track_buffer is set; "
-            f"track(s) {missing} have neither"
-        )
-
-    return normalized
-
-
 def _derive_track_paths(
     output_dir: str | Path,
     labels: Sequence[str],
@@ -998,27 +970,16 @@ class MultitrackRecordingSession:
             raise ValueError("At least one tap description is required")
         if track_labels is not None:
             track_labels = _as_sequence(track_labels)
-        if isinstance(output_paths, Path):
-            output_paths = [output_paths]
-        else:
-            output_paths = _as_sequence(output_paths)
-
         expected_tracks = input_stream_count + len(tap_descriptions)
-        if len(output_paths) != expected_tracks:
-            raise ValueError(
-                f"Expected {expected_tracks} output paths (input streams "
-                f"first, then taps), got {len(output_paths)}"
-            )
+        self.output_paths = _normalize_track_output_paths(
+            output_paths, expected_tracks, on_track_buffer
+        )
         if track_labels is not None and len(track_labels) != expected_tracks:
             raise ValueError(
                 f"Expected {expected_tracks} track labels, got {len(track_labels)}"
             )
 
         self.tap_descriptions = list(tap_descriptions)
-        self.output_paths = _normalize_track_output_paths(
-            output_paths,
-            on_track_buffer=on_track_buffer,
-        )
         self.track_labels: tuple[str, ...] = (
             tuple(track_labels)
             if track_labels is not None
@@ -1123,6 +1084,8 @@ class MultitrackRecordingSession:
         if output_paths is not None:
             resolved_paths: str | Path | Sequence[str | Path | None] = output_paths
         elif output_dir is not None:
+            if output_dir == "":
+                raise ValueError("output_dir must not be empty")
             output_directory = Path(output_dir)
             resolved_paths = _derive_track_paths(output_directory, labels)
         elif on_track_buffer is not None:
@@ -1491,7 +1454,7 @@ def record_device(
     output_path: str | Path | None = None,
     *,
     stream: int | None = None,
-    include: str | Sequence[str | AudioProcess] = (),
+    include: str | Sequence[str | AudioProcess] = _ALL_DEVICE_APPS,
     exclude: str | Sequence[str | AudioProcess] = (),
     mute: bool | TapMuteBehavior = False,
     visible: bool = False,

@@ -52,10 +52,10 @@ from catap._recording_support import (
     _exit_stop_registered,
     _LifecycleBusyError,
     _NotRecordingError,
-    _output_path_key,
     _PublicationError,
     _run_native_drain_loop,
     _translate_exception,
+    _validate_distinct_output_paths,
 )
 from catap._recording_worker import (
     _AudioWorker,
@@ -233,47 +233,6 @@ class _OutputPublishTransaction:
     # stop() that rolls back re-raises it wrapped with each track's current
     # path.
     failure: BaseException | None = None
-
-
-def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
-    """Reject output paths that can overwrite the same filesystem entry."""
-    # A single output path has nothing to collide with. Leaving it unresolved
-    # lets unresolvable paths raise OSError during worker setup instead of
-    # ValueError here.
-    if sum(path is not None for path in paths) < 2:
-        return
-    keyed_paths: dict[str, tuple[int, Path]] = {}
-    concrete_paths: list[tuple[int, Path]] = []
-    for index, path in enumerate(paths):
-        if path is None:
-            continue
-        try:
-            key = _output_path_key(path)
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(
-                f"Could not resolve output path for track {index}: {path}: {exc}"
-            ) from exc
-        previous = keyed_paths.get(key)
-        if previous is not None:
-            previous_index, previous_path = previous
-            raise ValueError(
-                "Output paths for tracks "
-                f"{previous_index} and {index} refer to the same output file: "
-                f"{previous_path} and {path}"
-            )
-        for previous_index, previous_path in concrete_paths:
-            try:
-                aliases_existing_file = path.samefile(previous_path)
-            except OSError:
-                aliases_existing_file = False
-            if aliases_existing_file:
-                raise ValueError(
-                    "Output paths for tracks "
-                    f"{previous_index} and {index} refer to the same output file: "
-                    f"{previous_path} and {path}"
-                )
-        keyed_paths[key] = (index, path)
-        concrete_paths.append((index, path))
 
 
 def _anchor_output_paths(paths: Sequence[Path | None]) -> list[Path | None]:
