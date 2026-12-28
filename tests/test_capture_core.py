@@ -15,6 +15,7 @@ import wave
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -103,6 +104,8 @@ class _FakeNativeRecorder:
             return self._queued.pop(0) if self._queued else None
 
     def stats(self) -> NativeCoreAudioRecorderStats:
+        with self._lock:
+            queued = len(self._queued)
         return NativeCoreAudioRecorderStats(
             captured_chunks=0,
             captured_frames=0,
@@ -114,7 +117,7 @@ class _FakeNativeRecorder:
             ring=NativeAudioRingStats(
                 slot_count=0,
                 slot_capacity=0,
-                queued_chunks=0,
+                queued_chunks=queued,
                 dropped_chunks=self.dropped_chunks,
                 dropped_frames=32 * self.dropped_chunks,
                 oversized_chunks=0,
@@ -295,6 +298,99 @@ def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
 
 def _names(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.iterdir())
+
+
+@pytest.mark.parametrize("first_failed", [False, True])
+@pytest.mark.parametrize("before_start", [False, True])
+def test_delayed_waiter_cannot_read_the_next_capture_failure(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    first_failed: bool,
+    before_start: bool,
+) -> None:
+    rig = build()
+    if not before_start:
+        rig.core.start()
+    waiting = threading.Event()
+    notified = threading.Event()
+    resume = threading.Event()
+    result: list[bool] = []
+
+    class Delayed(SimpleQueue[None]):
+        def get(self, block: bool = True, timeout: float | None = None) -> None:
+            waiting.set()
+            super().get(block, timeout)
+            notified.set()
+            assert resume.wait(5)
+
+    def read() -> None:
+        result.append(rig.core.wait_for_capture_failure())
+
+    task = threading.Thread(target=read, daemon=True)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(core_module, "SimpleQueue", Delayed)
+            task.start()
+            assert waiting.wait(5)
+
+        if before_start:
+            rig.core.start()
+        if first_failed:
+            rig.native.callback_failures = 1
+            with pytest.raises(RuntimeError, match="rejected"):
+                rig.core.stop()
+        else:
+            rig.core.stop()
+        assert notified.wait(5)
+        rig.core.start()
+        assert not rig.core.wait_for_capture_failure(0)
+        if not first_failed:
+            rig.native.callback_failures = 1
+            assert rig.core.wait_for_capture_failure(5)
+    finally:
+        resume.set()
+        task.join(5)
+
+    assert result == [first_failed]
+    if first_failed:
+        rig.core.stop()
+    else:
+        with pytest.raises(RuntimeError, match="rejected"):
+            rig.core.stop()
+
+
+def test_failure_poll_skips_registration_and_timeouts_unregister(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build()
+    assert not rig.core.wait_for_capture_failure(0)
+    rig.core.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(core_module, "SimpleQueue", _raise(AssertionError()))
+        assert not rig.core.wait_for_capture_failure(0)
+    for _ in range(20):
+        assert not rig.core.wait_for_capture_failure(0.00001)
+    assert not rig.core._capture_failure_event._waiters
+    rig.core.stop()
+    assert not rig.core.wait_for_capture_failure()
+
+
+def test_duration_during_a_failed_restart(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build()
+    rig.core.start()
+    rig.core.stop()
+    monkeypatch.setattr(rig.engine, "describe_tap_stream", _raise(OSError("gone")))
+
+    def restart(_: _CaptureCore) -> int:
+        # The next take clears the format while the reader gets the frame count.
+        with pytest.raises(OSError, match="gone"):
+            rig.core.start()
+        return 1
+
+    monkeypatch.setattr(_CaptureCore, "frames_recorded", property(restart))
+    assert rig.core.duration_seconds == 0.0
 
 
 def test_sample_time_jumps_are_counted_once_per_group_and_keep_both_wavs(
@@ -760,9 +856,17 @@ _ONE_TRACK_DROPPED = (
             _MULTITRACK_POLICY,
             [_MONO, _MONO],
             "dropped_chunks",
-            "Dropped 2 native audio buffer(s) (64 frame(s)) before they reached "
-            "the worker threads.",
+            "Dropped 1 native audio buffer group(s) (32 frame(s) per track) "
+            "before they reached the worker threads.",
             id="two tracks, dropped",
+        ),
+        pytest.param(
+            _MULTITRACK_POLICY,
+            [_MONO, _MONO, _MONO],
+            "dropped_chunks",
+            "Native drop counters could not be split by track "
+            "(2 buffer(s), 64 frame(s) across 3 tracks).",
+            id="incomplete native counts",
         ),
     ],
 )
@@ -787,6 +891,117 @@ def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
     assert raised.value.__notes__ == [_STOP_SUMMARY]
     assert rig.core.needs_cleanup is False
     assert _names(tmp_path) == []
+
+
+def test_device_stop_failure_leaves_native_counts_as_totals(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build([_MONO, _MONO], policy=_MULTITRACK_POLICY)
+    rig.core.start()
+    rig.native.dropped_chunks = 2
+    monkeypatch.setattr(rig.engine, "stop", _raise(OSError("device still active")))
+
+    with pytest.raises(OSError, match="device still active") as raised:
+        rig.core.stop()
+    notes = "".join(raised.value.__notes__)
+    assert "2 buffer(s), 64 frame(s) across 2 tracks" in notes
+    assert "per track" not in notes
+
+
+@_BOTH_RECORDERS
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_stop_drains_a_full_ring_or_a_tail_the_device_keeps_refilling(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+    stop_fails: bool,
+) -> None:
+    rig = build(formats, policy=policy, max_pending_buffers=8 if stop_fails else 2)
+    waiting = threading.Event()
+    read = _FakeNativeRecorder.read
+    replacements = 3 if stop_fails else 0
+
+    def refill(native: _FakeNativeRecorder) -> NativeAudioChunk | None:
+        nonlocal replacements
+        if not waiting.is_set():
+            # The first empty read returns just after the device stop attempt.
+            stop = rig.core._drain_stop_event
+            assert stop is not None
+            waiting.set()
+            assert stop.wait(5)
+            return None
+        chunk = read(native)
+        if chunk and chunk.buffer_index == len(formats) - 1 and replacements:
+            native.deliver([b"\x03\x00"] * len(formats))
+            replacements -= 1
+        return chunk
+
+    monkeypatch.setattr(_FakeNativeRecorder, "read", refill)
+    if stop_fails:
+        monkeypatch.setattr(rig.engine, "stop", _raise(OSError("device still active")))
+    rig.core.start()
+    assert waiting.wait(5)
+    rig.native.deliver([b"\x01\x00"] * len(formats))
+    rig.native.deliver([b"\x02\x00"] * len(formats))
+
+    if stop_fails:
+        with pytest.raises(OSError, match="device still active"):
+            rig.core.stop()
+    else:
+        rig.core.stop()
+
+    assert rig.native.closed
+    for index in range(len(formats)):
+        path = tmp_path / f"track-{index}.wav"
+        if stop_fails:
+            (path,) = tmp_path.glob(f"{path.name}.*.partial")
+        with wave.open(str(path), "rb") as wav:
+            assert wav.readframes(8) == b"\x01\x00\x02\x00"
+
+
+@_BOTH_RECORDERS
+@pytest.mark.parametrize("counter", ["callback_failures", "dropped_chunks"])
+def test_busy_drain_reports_loss_before_the_ring_empties_and_keeps_the_tail(
+    build: _Build,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: _CapturePolicy,
+    formats: list[_TapStreamFormat],
+    counter: str,
+) -> None:
+    core = build(formats, policy=policy).core
+    core._apply_stream_formats(formats, 48_000.0)
+    stop = threading.Event()
+    notified: list[bool] = []
+    received: list[float | None] = []
+
+    def collect(group: Sequence[NativeAudioChunk]) -> None:
+        received.append(group[0].input_sample_time)
+
+    monkeypatch.setattr(core, "_enqueue_native_group", collect)
+    monkeypatch.setattr(core_module, "_NATIVE_FAILURE_POLL_INTERVAL_SECONDS", 0.0)
+
+    class BusyRing(_FakeNativeRecorder):
+        def read(self) -> NativeAudioChunk | None:
+            chunk = super().read()
+            if chunk is not None and chunk.buffer_index == 0:
+                if chunk.input_sample_time == 1:
+                    notified.append(core.capture_failed)
+                    setattr(self, counter, len(formats))
+                if chunk.input_sample_time == 2:
+                    notified.append(core.capture_failed)
+                    stop.set()
+            return chunk
+
+    native = BusyRing()
+    for i in range(6):
+        native.deliver([b"\x01\x00"] * len(formats), sample_time=float(i))
+    core._drain_loop(cast(Any, native), stop, threading.Event(), threading.Event())
+
+    assert core._drain_failures == []
+    assert notified == [False, True]
+    assert received == list(range(6))
 
 
 def test_drain_that_is_aborted_ends_without_reading_the_native_ring(

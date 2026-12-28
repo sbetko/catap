@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Literal, TypeAlias
+from typing import BinaryIO, Literal, Protocol, TypeAlias
 
 from catap._native_coreaudio import NativeAudioChunk
 from catap._recording_support import (
@@ -124,12 +124,14 @@ class _WorkerState:
     failures: list[_WorkerFailure] = field(default_factory=list)
 
 
+class _FailureSignal(Protocol):
+    def set(self) -> None: ...
+
+
 class _AudioWorker:
     """One track's WAV writer or callback, with its own queue and thread."""
 
-    def __init__(
-        self, track_index: int, capture_failure_event: threading.Event
-    ) -> None:
+    def __init__(self, track_index: int, capture_failure_event: _FailureSignal) -> None:
         self.track_index = track_index
         self._capture_failure_event = capture_failure_event
         self._state: _WorkerState | None = None
@@ -434,7 +436,7 @@ class _WorkerGroup:
     """Admit a whole group of tracks to one destination or skip it together."""
 
     def __init__(
-        self, destination: Literal["WAV", "callback"], failure_event: threading.Event
+        self, destination: Literal["WAV", "callback"], failure_event: _FailureSignal
     ) -> None:
         self.destination = destination
         self.workers: list[_AudioWorker] = []

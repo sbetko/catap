@@ -594,7 +594,8 @@ class RecordingSession:
     @property
     def is_recording(self) -> bool:
         """True while audio capture is active."""
-        return self._recorder is not None and self._recorder.is_recording
+        recorder = self._recorder
+        return recorder is not None and recorder.is_recording
 
     @property
     def needs_cleanup(self) -> bool:
@@ -604,18 +605,23 @@ class RecordingSession:
         cleanup succeeds, so a tap created with ``mute=True`` keeps its
         process muted until a retry completes.
         """
-        return not self.is_recording and (
-            (self._recorder is not None and self._recorder.needs_cleanup)
-            or self._tap_id is not None
+        recorder = self._recorder
+        if recorder is not None and recorder.is_recording:
+            return False
+        return self._tap_id is not None or (
+            recorder is not None and recorder.needs_cleanup
         )
 
     @property
     def capture_failed(self) -> bool:
         """True once a live or background capture failure was detected."""
-        return self._recorder is not None and self._recorder.capture_failed
+        recorder = self._recorder
+        return recorder is not None and recorder.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait for a passive failure signal from the active recorder.
+
+        Return False on timeout or clean end of this capture.
 
         The wait never stops the session. The owning thread must still call
         :meth:`stop` or :meth:`close` to release Core Audio objects and report
@@ -637,9 +643,8 @@ class RecordingSession:
     @property
     def frames_recorded(self) -> int:
         """Frames accepted by the WAV writer, or by the callback worker if streaming."""
-        if self._recorder is None:
-            return 0
-        return self._recorder.frames_recorded
+        recorder = self._recorder
+        return recorder.frames_recorded if recorder is not None else 0
 
     @property
     def captured_only_silence(self) -> bool:
@@ -649,23 +654,20 @@ class RecordingSession:
         granted System Audio Recording permission to the app hosting this
         process, so Core Audio delivered zeroed buffers.
         """
-        if self._recorder is None:
-            return True
-        return self._recorder.captured_only_silence
+        recorder = self._recorder
+        return recorder.captured_only_silence if recorder is not None else True
 
     @property
     def duration_seconds(self) -> float:
         """Recorded duration in seconds."""
-        if self._recorder is None:
-            return 0.0
-        return self._recorder.duration_seconds
+        recorder = self._recorder
+        return recorder.duration_seconds if recorder is not None else 0.0
 
     @property
     def stream_format(self) -> AudioStreamFormat | None:
         """Native callback stream format, once known."""
-        if self._recorder is None:
-            return None
-        return self._recorder.stream_format
+        recorder = self._recorder
+        return recorder.stream_format if recorder is not None else None
 
     @property
     def max_pending_buffers(self) -> int:
@@ -1132,23 +1134,28 @@ class MultitrackRecordingSession:
     @property
     def is_recording(self) -> bool:
         """True while audio capture is active."""
-        return self._recorder is not None and self._recorder.is_recording
+        recorder = self._recorder
+        return recorder is not None and recorder.is_recording
 
     @property
     def needs_cleanup(self) -> bool:
         """True when a failed stop or close still owns retryable resources."""
-        return not self.is_recording and (
-            (self._recorder is not None and self._recorder.needs_cleanup)
-            or bool(self._tap_ids)
-        )
+        recorder = self._recorder
+        if recorder is not None and recorder.is_recording:
+            return False
+        return bool(self._tap_ids) or (recorder is not None and recorder.needs_cleanup)
 
     @property
     def capture_failed(self) -> bool:
         """True once a live or background capture failure was detected."""
-        return self._recorder is not None and self._recorder.capture_failed
+        recorder = self._recorder
+        return recorder is not None and recorder.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or cleaning up the session."""
+        """Wait for failure without stopping or cleaning up the session.
+
+        Return False on timeout or clean end of this capture.
+        """
         recorder = self._recorder
         if recorder is None:
             raise RuntimeError("Recording has not started")
@@ -1165,37 +1172,36 @@ class MultitrackRecordingSession:
     @property
     def frames_recorded(self) -> int:
         """Frames accepted by the first WAV writer, or first callback if streaming."""
-        if self._recorder is None:
-            return 0
-        return self._recorder.frames_recorded
+        recorder = self._recorder
+        return recorder.frames_recorded if recorder is not None else 0
 
     @property
     def duration_seconds(self) -> float:
         """Recorded duration in seconds."""
-        if self._recorder is None:
-            return 0.0
-        return self._recorder.duration_seconds
+        recorder = self._recorder
+        return recorder.duration_seconds if recorder is not None else 0.0
 
     @property
     def stream_formats(self) -> list[AudioStreamFormat]:
         """Per-track stream formats, once known."""
-        if self._recorder is None:
-            return []
-        return self._recorder.stream_formats
+        recorder = self._recorder
+        return recorder.stream_formats if recorder is not None else []
 
     @property
     def captured_only_silence(self) -> bool:
         """True while every track holds only zeros."""
-        if self._recorder is None:
-            return True
-        return self._recorder.captured_only_silence
+        recorder = self._recorder
+        return recorder.captured_only_silence if recorder is not None else True
 
     @property
     def track_captured_only_silence(self) -> tuple[bool, ...]:
         """Per-track silence flags, in track order."""
-        if self._recorder is None:
-            return tuple(True for _ in range(self.track_count))
-        return self._recorder.track_captured_only_silence
+        recorder = self._recorder
+        return (
+            recorder.track_captured_only_silence
+            if recorder is not None
+            else tuple(True for _ in range(self.track_count))
+        )
 
     @property
     def max_pending_buffers(self) -> int:

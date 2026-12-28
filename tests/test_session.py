@@ -698,6 +698,46 @@ def test_start_failure_retains_pending_recorder_cleanup_for_close(
     assert backend.destroyed_tap_ids == [77]
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_status_keeps_the_recorder_it_observed(
+    monkeypatch: pytest.MonkeyPatch, multi: bool
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    description = cast(TapDescription, _FakeTapDescription([42]))
+    if multi:
+        session = session_module.MultitrackRecordingSession([description], ["a.wav"])
+        names = ["stream_formats", "track_captured_only_silence"]
+    else:
+        session = session_module.RecordingSession(description, "a.wav")
+        names = ["stream_format"]
+    session.start()
+    session.close()
+    names += [
+        "is_recording",
+        "needs_cleanup",
+        "capture_failed",
+        "frames_recorded",
+        "captured_only_silence",
+        "duration_seconds",
+        "sample_time_discontinuities",
+    ]
+
+    # A concurrent failed start clears the recorder after the first read.
+    for name in names:
+        expected = getattr(session, name)
+        values = iter([session._recorder])
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                type(session),
+                "_recorder",
+                property(lambda _, it=values: next(it, None)),
+                raising=False,
+            )
+            assert getattr(session, name) == expected, name
+            assert next(values, None) is None
+
+
 def test_session_forwards_captured_only_silence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -20,9 +20,11 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Literal
 
 from catap._capture_engine import (
@@ -43,7 +45,6 @@ from catap._capture_support import (
 from catap._native_coreaudio import (
     NativeAudioChunk,
     NativeCoreAudioRecorder,
-    NativeCoreAudioRecorderStats,
 )
 from catap._recording_support import (
     _add_secondary_failure,
@@ -53,7 +54,6 @@ from catap._recording_support import (
     _LifecycleBusyError,
     _NotRecordingError,
     _PublicationError,
-    _run_native_drain_loop,
     _translate_exception,
     _validate_distinct_output_paths,
 )
@@ -68,6 +68,9 @@ from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fou
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 from catap.events import AudioPropertyEvent, kAudioObjectSystemObject
+
+_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
+_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
 
 # A live IOProc outlasts its drain thread if a read fails. Property
 # listeners are optional, and the exit registry holds only weak references.
@@ -266,6 +269,50 @@ class _CapturePolicy:
     verify_aggregate_layout: bool
 
 
+class _CaptureFailure:
+    """Wake observers of just one capture, including on a clean stop."""
+
+    def __init__(self) -> None:
+        self.failed = False
+        self._resolved = False
+        self._waiters: dict[SimpleQueue[None], None] = {}
+
+    def for_start(self) -> _CaptureFailure:
+        # A low-level caller can start waiting before the first start().
+        # After stop, a slow waiter must keep its original result.
+        return _CaptureFailure() if self._resolved else self
+
+    def set(self) -> None:
+        self.failed = True
+        self.finish()
+
+    def finish(self) -> None:
+        if not self._resolved:
+            self._resolved = True
+            for wake in self._waiters.copy():
+                wake.put(None)
+            self._waiters.clear()
+
+    def wait(self, timeout: float | None) -> bool:
+        if self._resolved or (timeout is not None and timeout <= 0):
+            return self.failed
+        # An interrupt in Event.wait() can leave its lock held and block
+        # every worker trying to signal failure. Each waiter gets a private
+        # queue instead. Register before rechecking so the publisher either
+        # copies this entry or the waiter sees the resolved flag.
+        wake: SimpleQueue[None] = SimpleQueue()
+        try:
+            self._waiters[wake] = None
+            if not self._resolved:
+                wake.get(timeout=timeout)
+        except Empty:
+            # A failure can be visible before its notification arrives.
+            pass
+        finally:
+            self._waiters.pop(wake, None)
+        return self.failed
+
+
 class _CaptureCore:
     """Shared capture implementation behind the public recorder classes.
 
@@ -301,7 +348,7 @@ class _CaptureCore:
         self._aggregate_device_id: int | None = None
         self._native_recorder: NativeCoreAudioRecorder | None = None
         self._drift_watch: _CompositeDriftWatch | None = None
-        self._capture_failure_event = threading.Event()
+        self._capture_failure_event = _CaptureFailure()
 
         self._lifecycle_lock = threading.Lock()
         self._lifecycle_state = "idle"
@@ -588,33 +635,32 @@ class _CaptureCore:
             bytes_per_frame=frame_sizes,
         )
 
-    def _drain_native_recorder(
+    def _drain_native_group(
         self,
         native_recorder: NativeCoreAudioRecorder,
         abort_event: threading.Event,
     ) -> bool:
-        drained = False
-        while True:
-            if abort_event.is_set():
-                return drained
-            first_chunk = native_recorder.read()
-            if first_chunk is None:
-                return drained
-            drained = True
-            group = [first_chunk]
-            for _ in range(1, self.track_count):
-                chunk = native_recorder.read()
-                if chunk is None:
-                    raise RuntimeError(
-                        "Native recorder exposed an incomplete audio buffer group"
-                    )
-                group.append(chunk)
-            self._validate_native_group(group)
-            # The clock or layout can change while read() is in progress.
-            if abort_event.is_set():
-                return drained
-            self._check_sample_time(first_chunk)
-            self._enqueue_native_group(group)
+        """Read one complete group, returning False on empty or abort."""
+        if abort_event.is_set():
+            return False
+        first_chunk = native_recorder.read()
+        if first_chunk is None:
+            return False
+        group = [first_chunk]
+        for _ in range(1, self.track_count):
+            chunk = native_recorder.read()
+            if chunk is None:
+                raise RuntimeError(
+                    "Native recorder exposed an incomplete audio buffer group"
+                )
+            group.append(chunk)
+        self._validate_native_group(group)
+        # The clock or layout can change while read() is in progress.
+        if abort_event.is_set():
+            return False
+        self._check_sample_time(first_chunk)
+        self._enqueue_native_group(group)
+        return True
 
     def _check_sample_time(self, chunk: NativeAudioChunk) -> None:
         """Count whole-frame jumps once per group, before any worker drops."""
@@ -688,37 +734,52 @@ class _CaptureCore:
         abort_event: threading.Event,
         done_event: threading.Event,
     ) -> None:
-        def record_failure(failure: RuntimeError) -> None:
+        next_failure_poll = 0.0
+        try:
+            while True:
+                drained = self._drain_native_group(native_recorder, abort_event)
+                if abort_event.is_set():
+                    return
+                if stop_event.is_set():
+                    # The last callback can land between an empty read and
+                    # stop. A stopped device leaves at most one ring to drain.
+                    remaining = self.max_pending_buffers
+                    session = self._capture_session
+                    if session is not None and session.started:
+                        # Device stop failed. The IOProc can keep refilling
+                        # the ring, so count its contents at a group boundary.
+                        queued = native_recorder.stats().ring.queued_chunks
+                        remaining = queued // self.track_count
+                    for _ in range(remaining):
+                        if not self._drain_native_group(native_recorder, abort_event):
+                            break
+                    return
+
+                # Under sustained overload the ring may never empty. Check
+                # between whole groups so a waiting owner can still react.
+                now = time.monotonic()
+                if now >= next_failure_poll:
+                    self._poll_native_capture_failure(native_recorder)
+                    next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
+                if not drained:
+                    stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
+        except BaseException as exc:
+            failure = _translate_exception(
+                RuntimeError, f"Drain thread failed: {exc}", exc
+            )
+            assert isinstance(failure, RuntimeError)
             self._drain_failures.append(failure)
             self._capture_failure_event.set()
-
-        _run_native_drain_loop(
-            stop_event,
-            abort_event,
-            done_event,
-            drain=lambda: self._drain_native_recorder(native_recorder, abort_event),
-            poll_failure=lambda: self._poll_native_capture_failure(native_recorder),
-            record_failure=record_failure,
-        )
-
-    def _native_stat_errors(
-        self,
-        stats: NativeCoreAudioRecorderStats,
-    ) -> list[RuntimeError]:
-        """Describe nonzero native counters in terms of this capture's tracks."""
-        one_track = self.track_count == 1
-        return _native_recorder_stat_errors(
-            stats,
-            rejected_unit="audio buffer(s)" if one_track else "audio buffer group(s)",
-            consumer="the worker thread" if one_track else "the worker threads",
-        )
+        finally:
+            done_event.set()
 
     def _poll_native_capture_failure(
         self,
         native_recorder: NativeCoreAudioRecorder,
     ) -> None:
         """Wake the owner when native group or ring counters turn nonzero."""
-        if self._native_stat_errors(native_recorder.stats()):
+        stats = native_recorder.stats()
+        if stats.callback_failures or stats.ring.dropped_chunks:
             self._capture_failure_event.set()
 
     def _start_drain(self, native_recorder: NativeCoreAudioRecorder) -> None:
@@ -815,6 +876,7 @@ class _CaptureCore:
         cleanup: list[Callable[[], None]] = []
         lifecycle_claimed = False
         start_succeeded = False
+        failure: _CaptureFailure | None = None
         try:
             with self._lifecycle_lock:
                 if self._lifecycle_state == "recording":
@@ -833,7 +895,8 @@ class _CaptureCore:
 
             # Keep the previous capture's failure query sticky until a new
             # start has successfully claimed the idle lifecycle.
-            self._capture_failure_event.clear()
+            failure = self._capture_failure_event.for_start()
+            self._capture_failure_event = failure
             self._reached_recording = False
             # Clear previous formats alongside the counters so a failed
             # start() can't leave stale stream formats behind.
@@ -940,7 +1003,9 @@ class _CaptureCore:
                 )
             # A listener can fire while the device is starting. No capture
             # succeeded, so only the start() error belongs to this attempt.
-            self._capture_failure_event.clear()
+            if failure is not None:
+                failure.failed = False
+                failure.finish()
             raise
         finally:
             if lifecycle_claimed:
@@ -1345,7 +1410,14 @@ class _CaptureCore:
                 except BaseException as exc:
                     errors.append(exc)
                 else:
-                    errors.extend(self._native_stat_errors(stats))
+                    errors.extend(
+                        _native_recorder_stat_errors(
+                            stats,
+                            self.track_count,
+                            running=capture_session is not None
+                            and capture_session.started,
+                        )
+                    )
 
             # Close errors still surface from stop(), but they do not prevent
             # saving the recording. When nothing else failed, the device has
@@ -1382,6 +1454,7 @@ class _CaptureCore:
             self._files = {}
             self._capture_errors = []
         finally:
+            self._capture_failure_event.finish()
             with self._lifecycle_lock:
                 still_needs_cleanup = self.needs_cleanup
                 self._lifecycle_state = (
@@ -1415,7 +1488,7 @@ class _CaptureCore:
     @property
     def capture_failed(self) -> bool:
         """True once a live or background capture failure was detected."""
-        return self._capture_failure_event.is_set()
+        return self._capture_failure_event.failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait for failure without stopping or cleaning up any capture state."""
@@ -1436,9 +1509,12 @@ class _CaptureCore:
     @property
     def duration_seconds(self) -> float:
         """Duration of recorded audio in seconds."""
-        if not self._public_formats:
+        formats = self._public_formats
+        frames = self.frames_recorded
+        # A restart replaces the formats before resetting the workers.
+        if not formats or formats is not self._public_formats:
             return 0.0
-        return self.frames_recorded / self._public_formats[0].sample_rate
+        return frames / formats[0].sample_rate
 
     @property
     def stream_formats(self) -> list[AudioStreamFormat]:

@@ -212,6 +212,10 @@ class AudioRecorder:
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait until an asynchronous capture failure is detected.
 
+        A wait begun before the first start observes that capture. Return
+        False on timeout or when the capture ends without a failure signal.
+        A waiting thread never observes a later recording on this recorder.
+
         This method only waits for the passive failure signal. It never stops
         or cleans up the recorder. The owning thread must still call
         :meth:`stop`, which reports the detailed failure and where any

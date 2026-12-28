@@ -229,7 +229,12 @@ class MultitrackAudioRecorder:
         return self._core.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or cleaning up any capture state."""
+        """Wait for failure without stopping or cleaning up any capture state.
+
+        A wait begun before the first start observes that capture. Return
+        False on timeout or when the capture ends without a failure signal.
+        A waiting thread never observes a later recording on this recorder.
+        """
         return self._core.wait_for_capture_failure(timeout)
 
     @property

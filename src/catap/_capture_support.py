@@ -53,28 +53,39 @@ def _packed_bytes_per_frame(stream_format: _TapStreamFormat) -> int:
 
 def _native_recorder_stat_errors(
     stats: NativeCoreAudioRecorderStats,
+    tracks: int,
     *,
-    rejected_unit: str,
-    consumer: str,
+    running: bool,
 ) -> list[RuntimeError]:
     """Turn native recorder counters into capture-failure errors."""
     errors: list[RuntimeError] = []
+    unit = "audio buffer(s)" if tracks == 1 else "audio buffer group(s)"
     if stats.callback_failures:
         errors.append(
             RuntimeError(
                 "Native Core Audio callback rejected "
-                f"{stats.callback_failures} {rejected_unit}; last error "
+                f"{stats.callback_failures} {unit}; last error "
                 f"{stats.last_error_name} ({stats.last_error_status})."
             )
         )
 
-    if stats.ring.dropped_chunks:
-        message = (
-            "Dropped "
-            f"{stats.ring.dropped_chunks} native audio buffer(s) "
-            f"({stats.ring.dropped_frames} frame(s)) before they reached "
-            f"{consumer}."
-        )
+    chunks, frames = stats.ring.dropped_chunks, stats.ring.dropped_frames
+    if chunks:
+        # A native drop skips a whole group but counts each buffer in it.
+        # If stopping failed, the IOProc can still be updating the counters.
+        if tracks > 1 and (running or chunks % tracks or frames % tracks):
+            message = (
+                "Native drop counters could not be split by track "
+                f"({chunks} buffer(s), {frames} frame(s) across {tracks} tracks)."
+            )
+        else:
+            scope = "" if tracks == 1 else " per track"
+            consumer = "worker thread" if tracks == 1 else "worker threads"
+            message = (
+                f"Dropped {chunks // tracks} native {unit} "
+                f"({frames // tracks} frame(s){scope}) before they reached "
+                f"the {consumer}."
+            )
         if stats.ring.oversized_chunks:
             message += (
                 " "

@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Fixed status queries raising `AttributeError` or `IndexError` while
+  another thread started a recording or recovered from a failed start.
+- Multitrack errors for a full native ring now report dropped groups and
+  frames per track, matching the units used for the WAV and callback
+  queues. Previously the error summed the frames across all tracks.
 - Empty strings as Python output paths or directories now raise `ValueError`.
   With a callback they could silently disable a WAV. An empty directory
   could replace files in the current folder. Use `None` to stream a track
@@ -26,9 +31,19 @@ All notable changes to this project will be documented in this file.
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a
   hardware input clocks the recording no longer fails the capture.
+- A full native ring can now wake `wait_for_capture_failure()` even if
+  audio keeps arriving faster than the drain thread can read it. Previously
+  the thread checked for dropped or rejected buffers only after catching up.
+- If Core Audio fails to stop a device, the drain thread finishes the audio
+  queued when it sees the stop request. A device that keeps sending audio
+  can no longer keep that thread busy until the shutdown timeout.
 - Sessions and recorders expose `sample_time_discontinuities`. The CLI
   warns about jumps in the input sample clock, which can indicate gaps
   even when the recording finishes successfully.
+- A thread waiting in `wait_for_capture_failure()` wakes when that capture
+  ends, even on a clean stop. Restarting cannot change the result of an
+  earlier wait. Interrupting a wait no longer risks blocking failure
+  reporting and shutdown.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path

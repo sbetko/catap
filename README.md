@@ -209,9 +209,18 @@ buffers and frames it missed. Even if only callbacks fell behind, recorded
 audio stays in [partial files](#output-files) and existing outputs are left
 untouched.
 
+If the native ring fills, every track misses the same group. The stop
+error reports the number of groups and the frames lost **per track**.
+A rejected input group can have an unknown length. A clock jump can
+also reflect the same missing audio, so don't add it to the drop count.
+
 During a long capture, background failures (such as queue overflow or a
 vanished tap) set `session.capture_failed` and wake
 `session.wait_for_capture_failure()`, and `stop()` then raises the error.
+The wait returns `False` on timeout or if another thread ends the capture
+without a failure signal. A waiting thread keeps the result of that take
+even if you start another one immediately. Always check for errors from
+`stop()` or `close()`, including failures while saving the files.
 
 ### Checking for gaps
 

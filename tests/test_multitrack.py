@@ -624,7 +624,7 @@ def test_drain_rejects_unequal_frame_group() -> None:
     )
 
     with pytest.raises(RuntimeError, match="unequal frame counts"):
-        recorder._core._drain_native_recorder(
+        recorder._core._drain_native_group(
             cast(Any, native),
             threading.Event(),
         )
@@ -696,7 +696,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
     )
 
     try:
-        assert recorder._core._drain_native_recorder(
+        assert recorder._core._drain_native_group(
             cast(Any, first_group), threading.Event()
         )
         assert slow_callback_started.wait(timeout=1)
@@ -712,7 +712,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
             threading.Event().wait(0.001)
         fast.cancel_reserved_audio_slot()
 
-        assert recorder._core._drain_native_recorder(
+        assert recorder._core._drain_native_group(
             cast(Any, second_group), threading.Event()
         )
         assert recorder.capture_failed is True
@@ -1264,14 +1264,14 @@ def test_absolute_paths_record_from_a_deleted_working_directory(
 
 def test_start_interrupted_right_after_its_claim_returns_to_idle(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _InterruptingEvent:
-        def clear(self) -> None:
-            raise KeyboardInterrupt
+    def interrupt() -> None:
+        raise KeyboardInterrupt
 
     recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
     recorder._core._capture_engine = cast(Any, _UntouchedEngine())
-    recorder._core._capture_failure_event = cast(Any, _InterruptingEvent())
+    monkeypatch.setattr(recorder._core._capture_failure_event, "for_start", interrupt)
 
     with pytest.raises(KeyboardInterrupt):
         recorder.start()
