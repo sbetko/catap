@@ -665,10 +665,12 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
             NativeAudioChunk(b"\x02\x00", 1, 10.0, 1),
         ]
     )
+    # This group arrives one frame late. The clock jump is visible even
+    # when the callback queue cannot accept the group.
     second_group = _ChunkRecorder(
         [
-            NativeAudioChunk(b"\x03\x00", 1, 11.0, 0),
-            NativeAudioChunk(b"\x04\x00", 1, 11.0, 1),
+            NativeAudioChunk(b"\x03\x00", 1, 12.0, 0),
+            NativeAudioChunk(b"\x04\x00", 1, 12.0, 1),
         ]
     )
 
@@ -699,6 +701,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
 
     assert len(worker_errors) == 2
     assert all("Dropped 1 audio buffer" in str(error) for error in worker_errors)
+    assert recorder.sample_time_discontinuities == 1
     assert sorted(seen) == [(0, b"\x01\x00"), (1, b"\x02\x00")]
     assert recorder._core._accepted_frames == [1, 1]
 
