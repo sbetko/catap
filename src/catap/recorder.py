@@ -15,6 +15,7 @@ from catap._recording_support import (
     _validate_max_pending_buffers,
     _validate_recording_target,
 )
+from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat
 from catap.drift import (
     DriftCompensationQuality,
@@ -158,9 +159,9 @@ class AudioRecorder:
         """
         self._core.start()
 
-    def _undo_start(self) -> None:
-        """Stop a capture after an interrupted start(), discarding output."""
-        self._core.undo_start()
+    def _start_in_session(self, shield: _LifecycleShield) -> None:
+        self._core._outer_shield = shield
+        self.start()
 
     def stop(self) -> None:
         """Stop recording and finalize any WAV output.

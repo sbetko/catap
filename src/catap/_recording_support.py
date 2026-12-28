@@ -26,7 +26,6 @@ _DEFAULT_MAX_PENDING_BUFFERS = 256
 _HELPER_THREAD_NAME = "catap-lifecycle"
 # Total time the interpreter-exit hook waits for live recorders to stop.
 _EXIT_STOP_TIMEOUT_SECONDS = 30.0
-_EXIT_STOP_RETRY_INTERVAL_SECONDS = 0.01
 
 
 class _LifecycleBusyError(RuntimeError):
@@ -51,7 +50,7 @@ class _ExitStoppable(Protocol):
     @property
     def needs_cleanup(self) -> bool: ...
 
-    def stop(self) -> None: ...
+    def _stop_at_exit(self) -> None: ...
 
 
 def _is_live(recorder: _ExitStoppable) -> bool:
@@ -90,19 +89,14 @@ def _stop_recorder_at_exit(recorder: _ExitStoppable) -> None:
     In the unthreaded fallback, an uncaught exception on the main thread
     would skip stopping the remaining recorders.
     """
-    while True:
-        try:
-            recorder.stop()
-        except _LifecycleBusyError:
-            # A start() or stop() is still running on another thread. Let it
-            # finish, then stop whatever it left live.
-            time.sleep(_EXIT_STOP_RETRY_INTERVAL_SECONDS)
-            continue
-        except _NotRecordingError:
-            pass  # It left nothing live.
-        except Exception:
-            traceback.print_exc()
-        return
+    try:
+        recorder._stop_at_exit()
+    except _NotRecordingError:
+        pass  # An earlier call left nothing live.
+    except BaseException:
+        # Even a Ctrl-C in the unthreaded fallback must leave the
+        # other recordings a chance to finish.
+        traceback.print_exc()
 
 
 def _stop_live_recorders_at_exit() -> None:
@@ -120,6 +114,17 @@ def _stop_live_recorders_at_exit() -> None:
             recorder for recorder in _EXIT_STOP_RECORDERS if _is_live(recorder)
         ]
 
+    if recorders:
+        # Ctrl-C while launching or joining the stop workers would let the
+        # interpreter tear them down before they can finish the files.
+        from catap._shield import _LifecycleShield
+
+        _LifecycleShield().run(lambda: _finish_at_exit(recorders))
+    else:
+        _finish_at_exit(recorders)
+
+
+def _finish_at_exit(recorders: Sequence[_ExitStoppable]) -> None:
     threads: list[threading.Thread] = []
     unthreaded: list[_ExitStoppable] = []
     for recorder in recorders:
@@ -146,7 +151,11 @@ def _stop_live_recorders_at_exit() -> None:
     for thread in threading.enumerate():
         # Skip unstarted threads (for example after Ctrl-C in Thread.start()),
         # because join() raises RuntimeError on them.
-        if thread.name == _HELPER_THREAD_NAME and thread.is_alive():
+        if (
+            thread.name == _HELPER_THREAD_NAME
+            and thread is not threading.current_thread()
+            and thread.is_alive()
+        ):
             thread.join(max(0.0, deadline - time.monotonic()))
 
     unfinished = sum(thread.is_alive() for thread in threads)

@@ -21,7 +21,7 @@ from typing import Any, NoReturn, cast
 import pytest
 
 import catap._capture_core as core_module
-from _fakes import CoreAudioTeardown, FakeCaptureEngine, enqueue_audio
+from _fakes import CoreAudioTeardown, CtrlC, FakeCaptureEngine, enqueue_audio
 from catap._capture_core import _CaptureCore, _CapturePolicy
 from catap._capture_engine import _TapCaptureSession, _TapStreamFormat
 from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
@@ -1275,20 +1275,27 @@ def test_stop_reports_an_empty_file_that_it_cannot_delete(
 @_BOTH_RECORDERS
 def test_undone_start_leaves_no_files_even_if_its_cleanup_is_retried(
     build: _Build,
+    ctrl_c: CtrlC,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     policy: _CapturePolicy,
     formats: list[_TapStreamFormat],
 ) -> None:
     rig = build(formats, policy=policy)
-    rig.core.start()
-    for worker in rig.core._workers:
-        assert enqueue_audio(worker, b"\x01\x00", 1)
+    start = rig.engine.start
+
+    def interrupt_start(session: _TapCaptureSession) -> None:
+        start(session)
+        for worker in rig.core._workers:
+            assert enqueue_audio(worker, b"\x01\x00", 1)
+        ctrl_c.send()
 
     with monkeypatch.context() as patch:
+        patch.setattr(rig.engine, "start", interrupt_start)
         patch.setattr(rig.core, "_stop_drain", _raise(RuntimeError("unexpected")))
-        with pytest.raises(RuntimeError, match="unexpected"):
-            rig.core.undo_start()
+        with pytest.raises(KeyboardInterrupt) as raised:
+            rig.core.start()
+    assert "unexpected" in "".join(raised.value.__notes__)
     assert rig.core.needs_cleanup is True
 
     rig.core.stop()

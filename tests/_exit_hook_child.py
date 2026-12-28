@@ -18,6 +18,7 @@ SCENARIO is:
   Ctrl-Cs, and delays ``threading.excepthook``.
 - ``hang``: block forever in the first recorder's buffer callback.
 - ``stopping``: exit while another thread is inside stop().
+- ``interrupt``: send a single Ctrl-C during the exit hook's stop().
 - ``starting``: exit while another thread is inside start() (no frames fed).
 - ``late-start``: start a second recorder from another thread during exit.
 - ``fork``: fork a child that exits while the parent is still recording.
@@ -286,6 +287,15 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
         )
     if scenario == "abandoned":
         _abandon_stop(recorders[0], engines[0])
+    if scenario == "interrupt":
+        finish_stop = engines[0].stop
+
+        def interrupt(session: _TapCaptureSession) -> None:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.1)  # Still finishing when the main thread gets Ctrl-C.
+            finish_stop(session)
+
+        engines[0].stop = interrupt
     if scenario == "late-start":
         late = AudioRecorder(124, output_dir / "late.wav")
         late._core._capture_engine = _SimulatedCaptureEngine(1)

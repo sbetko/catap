@@ -8,7 +8,9 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from queue import SimpleQueue
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -62,10 +64,10 @@ def test_capture_wait_skips_waiter_when_stop_was_already_requested() -> None:
             del timeout
             raise AssertionError("failure waiter should not be called")
 
-    stop_event = threading.Event()
-    stop_event.set()
+    stop: SimpleQueue[None] = SimpleQueue()
+    stop.put(None)
 
-    cli._wait_for_stop_or_capture_failure(_UnexpectedWaiter(), stop_event, None)
+    cli._wait_for_stop_or_capture_failure(_UnexpectedWaiter(), stop, None)
 
 
 def test_capture_wait_preserves_monotonic_duration_deadline(
@@ -86,7 +88,7 @@ def test_capture_wait_preserves_monotonic_duration_deadline(
 
     cli._wait_for_stop_or_capture_failure(
         _AdvancingWaiter(),
-        threading.Event(),
+        SimpleQueue(),
         0.25,
     )
 
@@ -325,6 +327,33 @@ def test_record_reports_unsupported_format_without_traceback(
     assert exit_code == 1
     assert "Error starting recording: Unsupported tap layout" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_broken_pipe_announcing_live_tap_closes_the_session(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _Session(_SuccessfulSession):
+        closed = False
+        incomplete = False
+
+        def _mark_incomplete(self) -> None:
+            self.incomplete = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    def announce() -> None:
+        raise BrokenPipeError("pipe closed")
+
+    session = _Session(object(), "test.wav")
+    previous = signal.getsignal(signal.SIGINT)
+    code = cli._run_capture(session, 0.01, on_started=announce, on_stopped=lambda: None)
+
+    assert code == 1
+    assert session.closed
+    assert session.incomplete
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert "Recording error: pipe closed" in capsys.readouterr().err
 
 
 def test_record_reports_runtime_error_during_stop_without_traceback(
@@ -883,7 +912,12 @@ class _FakeSignalModule:
     def interrupt(self) -> None:
         handler = self.handlers[0]
         assert callable(handler)
-        handler(signal.SIGINT, None)
+        # Model an interrupt while Event.wait() or an earlier handler holds
+        # the event lock. Acquiring it again would hang the test process.
+        with patch.object(
+            threading.Event, "set", side_effect=AssertionError("reentrant Event.set")
+        ):
+            handler(signal.SIGINT, None)
 
 
 class _NonReentrantStdout:
@@ -979,7 +1013,7 @@ def test_recording_warns_about_sample_time_jumps_after_saving(
 
 
 @pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
-def test_recording_interrupt_handler_only_sets_stop_event(
+def test_recording_interrupt_handler_only_requests_stop(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
 ) -> None:
@@ -1025,6 +1059,40 @@ def test_recording_prints_stopping_message_once_after_interrupt(
     recorded = captured.out.index("Recorded 0.01 seconds\n")
     assert recording < stopping < recorded
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_pipe_closing_on_ctrl_c_still_stops_and_reports_any_save_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    save_fails: bool,
+) -> None:
+    calls = []
+
+    class _Session(_InterruptibleSession):
+        def stop(self) -> None:
+            calls.append("stop")
+            if save_fails:
+                raise OSError("Audio kept in meeting.wav.tmp.partial")
+
+        def close(self) -> None:
+            calls.append("close")
+
+    def broken() -> None:
+        raise BrokenPipeError("pipe closed")
+
+    signals = _FakeSignalModule()
+    session = _Session(on_wait=signals.interrupt)
+    _install_interruptible_recording(monkeypatch, session, signals)
+    stdout = _NonReentrantStdout(interrupt_on="\nStopping recording", interrupt=broken)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    assert main(argv) == 1
+    assert calls == ["stop", "close"]
+    error = capsys.readouterr().err
+    assert ("meeting.wav.tmp.partial" if save_fails else "pipe closed") in error
 
 
 class _SlowStdout:

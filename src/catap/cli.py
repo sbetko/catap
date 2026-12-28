@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from queue import SimpleQueue
 from typing import Protocol
 
 from catap import (
@@ -81,6 +82,8 @@ class _Capture(_CaptureFailureWaiter, Protocol):
 
     def start(self) -> None: ...
 
+    def _mark_incomplete(self) -> None: ...
+
     def stop(self) -> None: ...
 
     def close(self) -> None: ...
@@ -88,12 +91,12 @@ class _Capture(_CaptureFailureWaiter, Protocol):
 
 def _wait_for_stop_or_capture_failure(
     capture: _CaptureFailureWaiter,
-    stop_event: threading.Event,
+    stop: SimpleQueue[None],
     duration: float | None,
 ) -> None:
     """Wake for Ctrl-C, the duration deadline, or a recorder failure."""
     deadline = None if duration is None else time.monotonic() + duration
-    while not stop_event.is_set():
+    while stop.empty():
         timeout = _CAPTURE_WAIT_POLL_INTERVAL_SECONDS
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -551,11 +554,13 @@ def _watch(
     if not any((watch_processes, watch_taps, watch_devices, watch_default_output)):
         watch_processes = watch_taps = watch_devices = watch_default_output = True
 
-    stop_event = threading.Event()
+    # CPython permits a signal handler to put into a SimpleQueue even
+    # during get() or another put(). Event.set() could deadlock there.
+    stop: SimpleQueue[None] = SimpleQueue()
     print_lock = threading.Lock()
 
     def signal_handler(_sig: int, _frame: object) -> None:
-        stop_event.set()
+        stop.put(None)
 
     def _print_line(line: str) -> None:
         # Each watch runs on its own thread, so serialize stdout writes.
@@ -620,7 +625,7 @@ def _watch(
             return 1
 
         _print_line("Watching for Core Audio changes... (Ctrl-C to stop)")
-        stop_event.wait()
+        stop.get()
         _print_line("\nStopping watch...")
         return 0
     finally:
@@ -1036,12 +1041,11 @@ def _run_capture(
     on_stopped: Callable[[], None],
 ) -> int:
     """Start a capture, wait for Ctrl-C, the duration, or a failure, then stop."""
-    stop_event = threading.Event()
+    stop: SimpleQueue[None] = SimpleQueue()
 
     def signal_handler(_sig: int, _frame: object) -> None:
-        # Don't print from a signal handler: the main thread may already be
-        # mid-write on stdout. Print the stop message after the wait returns.
-        stop_event.set()
+        # As in watch, avoid taking a lock or printing from the handler.
+        stop.put(None)
 
     original_handler = signal.signal(signal.SIGINT, signal_handler)
 
@@ -1054,11 +1058,12 @@ def _run_capture(
             _print_recording_start_error(exc)
             return 1
 
-        if on_started is not None:
-            on_started()
-
-        failure: OSError | RuntimeError | None = None
+        failure: OSError | RuntimeError | ValueError | None = None
+        wait_finished = False
         try:
+            if on_started is not None:
+                on_started()
+
             if duration is not None:
                 print(
                     f"Recording for {duration} seconds... (Ctrl-C to stop early)",
@@ -1067,11 +1072,15 @@ def _run_capture(
             else:
                 print("Recording... (Ctrl-C to stop)", flush=True)
 
-            _wait_for_stop_or_capture_failure(session, stop_event, duration)
-            if stop_event.is_set():
-                print("\nStopping recording...", flush=True)
-
-            session.stop()
+            _wait_for_stop_or_capture_failure(session, stop, duration)
+            wait_finished = True
+            try:
+                if not stop.empty():
+                    print("\nStopping recording...", flush=True)
+            finally:
+                # The requested take is over. Save even if the process at
+                # the other end of the pipe also received Ctrl-C and quit.
+                session.stop()
             print(f"Recorded {session.duration_seconds:.2f} seconds", flush=True)
             if jumps := session.sample_time_discontinuities:
                 noun = "jump" if jumps == 1 else "jumps"
@@ -1082,15 +1091,21 @@ def _run_capture(
                 )
             on_stopped()
             return 0
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             failure = exc
         finally:
-            # close() retries a pending rollback or backup deletion. Report
-            # locations after that retry, while preserving unrelated errors.
+            # Only the CLI controls this session. Before stop or close,
+            # its current call is still the start of this take.
+            if not wait_finished:
+                session._mark_incomplete()
+            # This is the first close on an early failure. After stop it
+            # retries a pending rollback or backup deletion.
             try:
                 session.close()
             except (OSError, RuntimeError) as retry:
-                if isinstance(failure, _PublicationError) and isinstance(
+                if not wait_finished:
+                    print(f"While closing the recording: {retry}", file=sys.stderr)
+                elif isinstance(failure, _PublicationError) and isinstance(
                     retry, _PublicationError
                 ):
                     failure = retry

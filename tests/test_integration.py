@@ -489,14 +489,12 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
     tap_id = create_process_tap(description)
     tap_is_live = True
     output_path = tmp_path / "disappearing-tap.wav"
-    start_returned = threading.Event()
-
-    class _SignalingRecordingSession(RecordingSession):
-        def start(self) -> None:
-            super().start()
-            start_returned.set()
-
-    session = _SignalingRecordingSession.from_tap(tap_id, output_path)
+    # Wait for actual delivery, including zero-valued audio, so the test
+    # also verifies that the prefix survives loss of the source.
+    received = threading.Event()
+    session = RecordingSession.from_tap(
+        tap_id, output_path, on_buffer=lambda _: received.set()
+    )
     failures: list[BaseException] = []
 
     def record() -> None:
@@ -508,8 +506,8 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
     recording_thread = threading.Thread(target=record)
     try:
         recording_thread.start()
-        assert start_returned.wait(timeout=3.0), (
-            failures[0] if failures else "capture did not start"
+        assert received.wait(timeout=3.0), (
+            failures[0] if failures else "no input buffer arrived"
         )
         assert session.is_recording
 
@@ -528,6 +526,9 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
         assert "disappeared" in str(failures[0]).lower()
         assert session.capture_failed
         assert not output_path.exists()
+        (kept,) = tmp_path.glob("*.partial")
+        with wave.open(str(kept), "rb") as wav_file:
+            assert wav_file.getnframes() == session.frames_recorded > 0
     finally:
         if tap_is_live:
             destroy_process_tap(tap_id)

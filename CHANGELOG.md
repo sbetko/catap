@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Prevented a mute change and a process change from overwriting each other.
+  Concurrent live tap changes on one session can now raise `RuntimeError`.
+  A single Ctrl-C on the main thread lets an update finish before raising.
+- Fixed overlapping session starts leaving a hidden recording running,
+  and an earlier `record_for()` stopping a later take. Overlapping control
+  calls can now raise `RuntimeError` while the first is still in progress.
+  To keep each timer tied to its recording, `record_for()` no longer calls
+  session subclass overrides of `start()`, `wait_for_capture_failure()` or
+  `close()`.
+- Fixed a canceled start replacing an existing WAV or discarding a later
+  take when Ctrl-C was pressed twice. A file can now be saved only after
+  the outermost start has succeeded.
+- If a second Ctrl-C interrupts `record_for()` while it saves, the next
+  control call on the main thread waits for that cleanup to finish.
+- Fixed a hang when the first Ctrl-C arrived just before the main thread
+  blocked and the second failed to interrupt a stuck `stop()`.
+- A callback that tries to stop its own session can no longer prevent the
+  owning thread from closing it at the end of a `with` block.
 - Fixed status queries raising `AttributeError` or `IndexError` while
   another thread started a recording or recovered from a failed start.
 - Multitrack errors for a full native ring now report dropped groups and
@@ -27,6 +45,11 @@ All notable changes to this project will be documented in this file.
 - Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
   unstarted thread holding the recorder in memory. On CPython 3.14, this
   also fixes a hang in `start()`, `stop()`, or `close()`.
+- The CLI no longer risks hanging when Ctrl-C interrupts the watch command
+  as it starts waiting or interrupts an earlier Ctrl-C handler.
+- If a pipe breaks while the CLI announces a recording, it keeps any
+  audio in partial files and leaves previous recordings untouched.
+  Ctrl-C still saves the take if the pipe closes at the same time.
 - Multitrack recording now signals a detected aggregate sample rate or
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a
@@ -40,6 +63,9 @@ All notable changes to this project will be documented in this file.
 - Sessions and recorders expose `sample_time_discontinuities`. The CLI
   warns about jumps in the input sample clock, which can indicate gaps
   even when the recording finishes successfully.
+- A single Ctrl-C while the exit hook launches or waits for its stop
+  workers no longer aborts saving active recordings. In the fallback
+  without threads, an interrupted stop still lets other recorders finish.
 - A thread waiting in `wait_for_capture_failure()` wakes when that capture
   ends, even on a clean stop. Restarting cannot change the result of an
   earlier wait. Interrupting a wait no longer risks blocking failure

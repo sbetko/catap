@@ -2497,15 +2497,11 @@ def test_stop_is_refused_while_another_thread_is_stopping(
 
     with pytest.raises(RuntimeError) as second_stop:
         recorder.stop()
-    # Note: needs_cleanup is already true while the other stop() is running,
-    # so start() reports pending cleanup instead of a stop in progress.
     with pytest.raises(RuntimeError) as start:
         recorder.start()
 
     assert str(second_stop.value) == "Recorder is already starting or stopping"
-    assert str(start.value) == (
-        "Recorder has pending cleanup; call stop() before restarting"
-    )
+    assert str(start.value) == "Recorder is already starting or stopping"
     release.set()
     stopping.join(timeout=5)
     assert recorder.needs_cleanup is False
@@ -2557,16 +2553,13 @@ def test_start_is_refused_while_another_thread_is_opening_the_capture(
     starting.start()
     assert entered.wait(timeout=5)
 
-    # Note: needs_cleanup is already true this early in the other start(),
-    # so a second start() reports pending cleanup instead of a start in
-    # progress.
+    # The in-flight start still owns cleanup. An overlapping call should
+    # not tell the caller to stop it.
     assert recorder.needs_cleanup is True
     with pytest.raises(RuntimeError) as start:
         recorder.start()
 
-    assert str(start.value) == (
-        "Recorder has pending cleanup; call stop() before restarting"
-    )
+    assert str(start.value) == "Recorder is already starting or stopping"
     release.set()
     starting.join(timeout=5)
     assert recorder.is_recording is True

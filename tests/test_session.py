@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import threading
+import weakref
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 import catap._capture_support as support_module
+import catap._recording_support as recording_module
+import catap._shield as shield_module
 import catap.bindings.process as process_module
 import catap.session as session_module
-from _fakes import CoreAudioTeardown, CtrlC, FakeCaptureEngine
+from _fakes import CoreAudioTeardown, CtrlC, FakeCaptureEngine, enqueue_audio
 from catap._capture_engine import _TapCaptureSession
 from catap._multitrack import MultitrackAudioRecorder
+from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.device import AudioDeviceStream
@@ -67,7 +73,6 @@ class _FakeRecorder:
         self.needs_cleanup = False
         self.captured_only_silence = True
         self.start_calls = 0
-        self.undo_start_calls = 0
         self.stop_calls = 0
         self.frames_recorded = 24_000
         self.sample_time_discontinuities = 2
@@ -87,9 +92,8 @@ class _FakeRecorder:
         self._capture_failed = False
         self.is_recording = True
 
-    def _undo_start(self) -> None:
-        self.undo_start_calls += 1
-        self.is_recording = False
+    def _start_in_session(self, shield: _LifecycleShield) -> None:
+        self.start()
 
     def stop(self) -> None:
         if not self.is_recording:
@@ -217,7 +221,6 @@ class _FakeMultitrackRecorder:
         self.failure_wait_timeouts: list[float | None] = []
         self.stream_formats: list[AudioStreamFormat] = []
         self.start_calls = 0
-        self.undo_start_calls = 0
         self.stop_calls = 0
 
     def start(self) -> None:
@@ -225,9 +228,8 @@ class _FakeMultitrackRecorder:
         self._capture_failed = False
         self.is_recording = True
 
-    def _undo_start(self) -> None:
-        self.undo_start_calls += 1
-        self.is_recording = False
+    def _start_in_session(self, shield: _LifecycleShield) -> None:
+        self.start()
 
     def stop(self) -> None:
         if not self.is_recording:
@@ -886,6 +888,115 @@ def test_record_for_starts_and_closes_session(
     assert fake_recorder.start_calls == 1
     assert fake_recorder.stop_calls == 1
     assert destroyed_tap_ids == [77]
+
+
+@pytest.mark.parametrize("multitrack", [False, True])
+@pytest.mark.parametrize("restart", ["after-start", "during-wait", "failed-wait"])
+def test_record_for_cannot_stop_a_later_take(
+    monkeypatch: pytest.MonkeyPatch, multitrack: bool, restart: str
+) -> None:
+    backend = _SequentialTapBackend()
+    _install_backend(monkeypatch, backend)
+    desc = cast(TapDescription, _FakeTapDescription([42]))
+    session = (
+        session_module.MultitrackRecordingSession([desc], ["take.wav"])
+        if multitrack
+        else session_module.RecordingSession(desc, "take.wav")
+    )
+
+    if restart == "after-start":
+        # Restart before record_for() can read the session outside the guard.
+        run = session._shield.run
+
+        def run_and_restart(*args: Any, **kwargs: Any) -> None:
+            monkeypatch.setattr(session._shield, "run", run)
+            run(*args, **kwargs)
+            session.stop()
+            session.start()
+
+        monkeypatch.setattr(session._shield, "run", run_and_restart)
+
+    def wait(recorder: object, timeout: float | None = None) -> bool:
+        assert timeout == 3.0
+        if restart == "after-start":
+            assert recorder is not session._recorder
+        else:
+            session.stop()
+            session.start()
+        if restart == "failed-wait":
+            raise OSError("wait failed")
+        return False
+
+    cls = _FakeMultitrackRecorder if multitrack else _FakeRecorder
+    monkeypatch.setattr(cls, "wait_for_capture_failure", wait)
+    try:
+        if restart == "failed-wait":
+            with pytest.raises(OSError, match="wait failed"):
+                session.record_for(3.0)
+        else:
+            session.record_for(3.0)
+        assert session.is_recording
+        assert backend.destroyed_tap_ids == [101]
+    finally:
+        session.close()
+    assert backend.destroyed_tap_ids == [101, 102]
+
+
+def test_interrupt_between_timeout_and_cleanup_still_closes_the_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])), "take.wav"
+    )
+    run = _LifecycleShield.run
+
+    def interrupt_before_launch(*args: object, **kwargs: object) -> None:
+        monkeypatch.setattr(_LifecycleShield, "run", run)
+        raise KeyboardInterrupt
+
+    def timeout(*args: object) -> bool:
+        monkeypatch.setattr(_LifecycleShield, "run", interrupt_before_launch)
+        return False
+
+    monkeypatch.setattr(_FakeRecorder, "wait_for_capture_failure", timeout)
+    with pytest.raises(KeyboardInterrupt):
+        session.record_for(1)
+    assert backend.created_recorders[0].stop_calls == 1
+    assert backend.destroyed_tap_ids == [77]
+
+
+def test_close_after_two_interrupts_waits_for_the_timer_to_finish_saving(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    release = threading.Event()
+
+    class InterruptedStop(_FakeRecorder):
+        def stop(self) -> None:
+            ctrl_c.send()
+            ctrl_c.send()
+            assert release.wait(5)
+            super().stop()
+
+    backend = _FakeSessionBackend(recorder_cls=InterruptedStop)
+    _install_backend(monkeypatch, backend)
+    session = session_module.RecordingSession(
+        cast(TapDescription, _FakeTapDescription([42])), "take.wav"
+    )
+    with pytest.raises(KeyboardInterrupt):
+        session.record_for(1)
+    assert session.is_recording
+    # close() must wait even when the timer is still in stop().
+    resume = threading.Timer(0.05, release.set)
+    resume.start()
+    try:
+        session.close()
+    finally:
+        release.set()
+        resume.join(5)
+    assert backend.created_recorders[0].stop_calls == 1
+    assert backend.destroyed_tap_ids == [77]
 
 
 def test_record_for_propagates_start_failure(
@@ -1582,6 +1693,134 @@ def test_set_processes_rejects_targets_with_different_list_semantics(
     session.close()
 
 
+def test_overlapping_tap_changes_cannot_overwrite_one_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reading = threading.Event()
+    release = threading.Event()
+
+    class _PausedBackend(_FakeSessionBackend):
+        def get_tap_description(self, tap_id: int) -> _FakeTapDescription:
+            result = super().get_tap_description(tap_id)
+            if not reading.is_set():
+                reading.set()
+                assert release.wait(5)
+            return result
+
+    backend = _PausedBackend()
+    _install_backend(monkeypatch, backend)
+    app = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    with session_module.record_process(app, "take.wav") as session:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            update = pool.submit(session.set_mute_behavior, True)
+            try:
+                assert reading.wait(5)
+                with pytest.raises(RuntimeError, match="already"):
+                    session.set_processes([app])
+            finally:
+                release.set()
+            update.result(timeout=5)
+        session.set_processes([app])
+    assert len(backend.tap_descriptions_set) == 2
+    assert backend.destroyed_tap_ids == [77]
+
+
+def test_late_retarget_cannot_keep_a_session_open_or_change_a_new_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolving = threading.Event()
+    release = threading.Event()
+    first = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+
+    def resolve(name: str) -> AudioProcess:
+        resolving.set()
+        assert release.wait(5)
+        return AudioProcess(12, 222, "us.zoom.xos", name, True)
+
+    backend = _FakeSessionBackend()
+    backend.process_resolver = resolve
+    _install_backend(monkeypatch, backend)
+    session = session_module.record_process(first, "take.wav")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with session:
+                change = pool.submit(session.set_processes, "Zoom")
+                assert resolving.wait(5)
+            assert not session.is_recording
+            with session:  # The fake backend reuses the same tap ID.
+                release.set()
+                with pytest.raises(RuntimeError, match="changed during tap update"):
+                    change.result(timeout=5)
+                assert session.source_processes == (first,)
+        finally:
+            release.set()
+            session.close()
+    assert not backend.tap_descriptions_set
+
+
+def test_rejected_start_does_not_invalidate_an_ongoing_retarget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    with session_module.record_process(first, "take.wav") as session:
+
+        def resolve(name: str) -> AudioProcess:
+            with pytest.raises(RuntimeError, match="Already recording"):
+                session.start()
+            return zoom
+
+        backend.process_resolver = resolve
+        session.set_processes("Zoom")
+        assert session.source_processes == (zoom,)
+
+
+def test_retarget_reads_selectors_on_the_caller_and_cannot_follow_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    caller = threading.current_thread()
+    with session_module.record_process(first, "take.wav") as session:
+
+        class Targets(list[AudioProcess]):
+            def __iter__(self) -> Iterator[AudioProcess]:
+                assert threading.current_thread() is caller
+                session.stop()
+                session.start()
+                yield AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+
+        with pytest.raises(RuntimeError, match="changed during tap update"):
+            session.set_processes(Targets())
+        assert session.source_processes == (first,)
+        assert not backend.tap_descriptions_set
+
+
+def test_interrupt_after_retarget_keeps_session_and_tap_in_sync(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    class _InterruptingBackend(_FakeSessionBackend):
+        def set_tap_description(
+            self, tap_id: int, description: _FakeTapDescription
+        ) -> None:
+            super().set_tap_description(tap_id, description)
+            ctrl_c.send()
+
+    backend = _InterruptingBackend()
+    _install_backend(monkeypatch, backend)
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+    zoom = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    with session_module.record_process(music, "take.wav") as session:
+        with pytest.raises(KeyboardInterrupt):
+            session.set_processes([zoom])
+        assert session.tap_description is backend.tap_descriptions_set[0][1]
+        assert session.source_processes == (zoom,)
+        assert session.source_process is zoom
+
+
 def test_set_mute_behavior_updates_live_tap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2103,6 +2342,47 @@ def test_derive_track_paths_deduplicates_case_insensitively(
     assert paths == [tmp_path / "Music.wav", tmp_path / "music-2.wav"]
 
 
+@pytest.mark.parametrize("multitrack", [False, True])
+def test_session_refuses_overlapping_calls_during_tap_creation(
+    monkeypatch: pytest.MonkeyPatch, multitrack: bool
+) -> None:
+    creating = threading.Event()
+    release = threading.Event()
+
+    class _PausedBackend(_FakeSessionBackend):
+        def create_process_tap(self, description: _FakeTapDescription) -> int:
+            if not creating.is_set():
+                creating.set()
+                assert release.wait(5)
+            return super().create_process_tap(description)
+
+    backend = _PausedBackend()
+    _install_backend(monkeypatch, backend)
+    desc = cast(TapDescription, _FakeTapDescription([42]))
+    session = (
+        session_module.MultitrackRecordingSession([desc], ["take.wav"])
+        if multitrack
+        else session_module.RecordingSession(desc, "take.wav")
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        starting = pool.submit(session.start)
+        try:
+            assert creating.wait(5)
+            for call in (session.start, session.stop, session.close):
+                with pytest.raises(RuntimeError, match="already starting or stopping"):
+                    call()
+        finally:
+            release.set()
+        starting.result(timeout=5)
+
+    session.stop()
+    assert len(backend.created_tap_ids) == 1
+    assert backend.destroyed_tap_ids == [77]
+    session.start()
+    session.close()
+    assert backend.destroyed_tap_ids == [77, 77]
+
+
 def test_recording_session_start_is_undone_before_raising_ctrl_c(
     monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
 ) -> None:
@@ -2122,8 +2402,7 @@ def test_recording_session_start_is_undone_before_raising_ctrl_c(
         session.start()
 
     recorder = backend.created_recorders[0]
-    assert recorder.undo_start_calls == 1
-    assert recorder.stop_calls == 0
+    assert recorder.stop_calls == 1
     assert session.is_recording is False
     assert backend.destroyed_tap_ids == [77]
     assert session.tap_id is None
@@ -2151,8 +2430,7 @@ def test_second_ctrl_c_during_session_start_still_undoes_it(
     session.close()
 
     recorder = backend.created_recorders[0]
-    assert recorder.undo_start_calls == 1
-    assert recorder.stop_calls == 0
+    assert recorder.stop_calls == 1
     assert backend.destroyed_tap_ids == [77]
     assert session.tap_id is None
 
@@ -2178,8 +2456,7 @@ def test_multitrack_session_start_is_undone_before_raising_ctrl_c(
         session.start()
 
     recorder = backend.created_multitrack_recorders[0]
-    assert recorder.undo_start_calls == 1
-    assert recorder.stop_calls == 0
+    assert recorder.stop_calls == 1
     assert session.is_recording is False
     assert backend.destroyed_tap_ids == [101, 102]
     assert session.tap_ids == []
@@ -2253,6 +2530,106 @@ class _OwnRecordersBackend:
 def _no_property_watch(*args: object) -> None:
     del args
     raise OSError("simulated capture registers no Core Audio listeners")
+
+
+@pytest.mark.parametrize("multitrack", [False, True])
+def test_callback_cannot_claim_session_controls_before_the_owner_closes(
+    monkeypatch: pytest.MonkeyPatch, multitrack: bool
+) -> None:
+    monkeypatch.setattr(support_module, "AudioPropertyWatch", _no_property_watch)
+    backend = _OwnRecordersBackend(FakeCaptureEngine())
+    desc = cast(TapDescription, _FakeTapDescription([42]))
+    refused = threading.Event()
+
+    def callback(*args: object) -> None:
+        for control in (session.stop, session.close, session.start):
+            with pytest.raises(RuntimeError):
+                control()
+        refused.set()
+
+    session = (
+        session_module.MultitrackRecordingSession(
+            [desc], [None], on_track_buffer=callback, _backend=cast(Any, backend)
+        )
+        if multitrack
+        else session_module.RecordingSession(
+            desc, None, on_buffer=callback, _backend=cast(Any, backend)
+        )
+    )
+    with session:
+        recorder = session._recorder
+        assert isinstance(recorder, AudioRecorder | MultitrackAudioRecorder)
+        start = session._shield.current
+        assert enqueue_audio(recorder._core._workers[0], bytes(8), 1)
+        assert refused.wait(5)
+        # Even a brief claim could make the owner's __exit__ fail as busy.
+        assert session._shield.current is start
+    assert not backend.live_tap_ids
+
+
+@pytest.mark.parametrize("multitrack", [False, True])
+@pytest.mark.parametrize("retry", ["exit", "handoff", "inline"])
+def test_canceled_start_cannot_publish_a_file_during_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, multitrack: bool, retry: str
+) -> None:
+    monkeypatch.setattr(support_module, "AudioPropertyWatch", _no_property_watch)
+    monkeypatch.setattr(recording_module, "_exit_stop_begun", False)
+    monkeypatch.setattr(recording_module, "_EXIT_STOP_RECORDERS", weakref.WeakSet())
+    count = 2 if multitrack else 1
+    backend = _OwnRecordersBackend(FakeCaptureEngine(track_count=count))
+    paths = [tmp_path / f"track-{i}.wav" for i in range(count)]
+    for path in paths:
+        path.write_bytes(b"earlier recording")
+    desc = cast(TapDescription, _FakeTapDescription([42]))
+    session = (
+        session_module.MultitrackRecordingSession(
+            [desc] * count, paths, _backend=cast(Any, backend)
+        )
+        if multitrack
+        else session_module.RecordingSession(
+            desc, paths[0], _backend=cast(Any, backend)
+        )
+    )
+    launch = shield_module._start_registered_thread
+    attempts = 0
+
+    def interrupt(job: shield_module._Job) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            launch(job)
+            if not job.finished:
+                assert job.done.acquire(timeout=5)
+            assert job.finished
+        if attempts <= 2:
+            raise KeyboardInterrupt
+        # No helper can take over the abandoned undo before exit.
+        return False
+
+    def interrupt_cleanup(*args: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shield_module, "_start_registered_thread", interrupt)
+        if retry == "handoff":
+            patch.setattr(session._shield, "_abandon", interrupt_cleanup)
+        if retry == "inline":
+            patch.setattr(shield_module, "_settle", interrupt_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            session.start()
+        assert session.is_recording
+        if retry == "inline":
+            with pytest.raises(KeyboardInterrupt):
+                session.close()
+    if retry == "inline":
+        session.close()
+    else:
+        recording_module._stop_live_recorders_at_exit()
+    assert [path.read_bytes() for path in paths] == [b"earlier recording"] * count
+    assert sorted(tmp_path.iterdir()) == paths
+    assert not session.is_recording
+    assert not session.needs_cleanup
+    assert backend.live_tap_ids == []
 
 
 def test_ctrl_c_during_session_start_discards_the_capture_its_recorder_started(

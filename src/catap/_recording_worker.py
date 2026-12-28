@@ -181,12 +181,6 @@ class _AudioWorker:
         return None if state is None else state.pcm_converter
 
     @property
-    def is_worker_thread(self) -> bool:
-        """True when called from the active worker thread."""
-        state = self._state
-        return state is not None and state.thread is threading.current_thread()
-
-    @property
     def needs_cleanup(self) -> bool:
         """True between start() and finish()."""
         return self._state is not None

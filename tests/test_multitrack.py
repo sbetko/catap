@@ -65,7 +65,8 @@ def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
     output_paths = _anchor_output_paths(recorder.output_paths)
     recorder._core._start_workers(output_paths)
     recorder._core._is_recording = True
-    recorder._core._reached_recording = True
+    recorder._core._start_call = recorder._core._shield.current
+    recorder._core._start_call.accepted = True
     recorder._core._lifecycle_state = "recording"
 
 
@@ -1563,6 +1564,49 @@ def test_commit_does_not_delete_a_backup_modified_in_place(
     recorder.stop()
     assert not recorder.needs_cleanup
     assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
+
+
+@pytest.mark.parametrize("has_audio", [True, False])
+def test_cli_broken_pipe_does_not_publish_an_unfinished_take(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    has_audio: bool,
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    outputs[0].write_bytes(b"previous take")
+    original = _file_identity(outputs[0])
+    recorder, _ = _two_track_recorder(monkeypatch, outputs)
+
+    def fail() -> None:
+        if has_audio:
+            _give_each_track_one_frame(recorder)
+        raise BrokenPipeError("pipe closed")
+
+    result = cli._run_capture(
+        recorder, 0, on_started=fail, on_stopped=lambda: pytest.fail("unexpected save")
+    )
+    error = capsys.readouterr().err
+    assert result == 1
+    assert "pipe closed" in error
+    assert "Traceback" not in error
+    assert not recorder.is_recording
+    assert not recorder.needs_cleanup
+    assert recorder.capture_failed
+    assert _file_identity(outputs[0]) == original
+    assert not outputs[1].exists()
+    if has_audio:
+        kept = _partial_paths(outputs)
+        assert _kept_in(kept) in error
+        assert _saved_frames(kept) == [b"\x01\x00", b"\x02\x00"]
+    else:
+        assert list(tmp_path.iterdir()) == [outputs[0]]
+
+    recorder.start()
+    _give_each_track_one_frame(recorder)
+    recorder.stop()
+    assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
+    assert not recorder.capture_failed
 
 
 @pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])

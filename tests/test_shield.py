@@ -8,14 +8,15 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from pathlib import Path
-from typing import cast
+from queue import SimpleQueue
 
 import pytest
 
+import catap._shield as shield_module
 from _fakes import CtrlC
-from catap._shield import _LifecycleShield
+from catap._shield import _Job, _LifecycleShield
 
 _TIMEOUT_SECONDS = 5.0
 
@@ -68,13 +69,45 @@ def test_helper_inherits_the_same_context_as_an_ordinary_thread() -> None:
 def test_unavailable_starter_thread_runs_the_work_inline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unavailable(*args: object) -> None:
-        raise RuntimeError("can't start new thread")
-
-    monkeypatch.setattr(_thread, "start_new_thread", unavailable)
+    # Re-entering a Context produces a RuntimeError directly from a C
+    # function, like exhausting the thread limit, without exhausting it.
+    context = Context()
+    monkeypatch.setattr(_thread, "start_new_thread", context.run)
     workers: list[threading.Thread] = []
-    _LifecycleShield().run(lambda: workers.append(threading.current_thread()))
+    context.run(
+        _LifecycleShield().run, lambda: workers.append(threading.current_thread())
+    )
     assert workers == [threading.main_thread()]
+
+
+@pytest.mark.parametrize("stage", ["launch", "wait"])
+def test_runtime_error_from_a_signal_handler_during_registration_reaches_the_caller(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    # Only the first launch is interrupted. A RuntimeError from Python
+    # should undo a successful start just like KeyboardInterrupt.
+    original = _thread.start_new_thread
+    steps: list[str] = []
+
+    def interrupt(*args: object) -> None:
+        monkeypatch.setattr(_thread, "start_new_thread", original)
+        monkeypatch.setattr(shield_module, "SimpleQueue", SimpleQueue)
+        raise RuntimeError("signal handler failed")
+
+    if stage == "launch":
+        monkeypatch.setattr(_thread, "start_new_thread", interrupt)
+    else:
+
+        class _InterruptedQueue(SimpleQueue[BaseException | None]):
+            def get(self, block: bool = True, timeout: float | None = None) -> None:
+                interrupt()
+
+        monkeypatch.setattr(shield_module, "SimpleQueue", _InterruptedQueue)
+    with pytest.raises(RuntimeError, match="signal handler failed"):
+        _LifecycleShield().run(
+            lambda: steps.append("start"), undo=lambda: steps.append("undo")
+        )
+    assert steps == ["start", "undo"]
 
 
 def test_work_runs_on_the_calling_thread_off_the_main_thread() -> None:
@@ -135,33 +168,101 @@ def test_ctrl_c_runs_undo_after_the_work_succeeds(ctrl_c: CtrlC) -> None:
     assert steps == ["work", "undo"]
 
 
-class _GateThatGetsCtrlCOnRelease:
-    """Stands in for the shield's gate to send Ctrl-C right after ``work`` finishes."""
-
-    def __init__(self, ctrl_c: CtrlC) -> None:
-        self._ctrl_c = ctrl_c
-        self._lock = threading.Lock()
-        self._armed = True
-
-    def __enter__(self) -> None:
-        self._lock.acquire()
-
-    def __exit__(self, *exc_info: object) -> None:
-        if self._armed:
-            self._armed = False
-            self._ctrl_c.send()
-        self._lock.release()
-
-
-def test_ctrl_c_after_the_work_returns_still_runs_undo(ctrl_c: CtrlC) -> None:
+@pytest.mark.parametrize("interrupts", [1, 2])
+def test_ctrl_c_after_the_work_returns_still_runs_undo(
+    monkeypatch: pytest.MonkeyPatch, interrupts: int
+) -> None:
+    # Interrupt just after a successful helper returns, before the caller
+    # can act on its result. The second interrupt abandons the launch retry.
     shield = _LifecycleShield()
-    shield._gate = cast(threading.Lock, _GateThatGetsCtrlCOnRelease(ctrl_c))
+    steps: list[str] = []
+    undone = threading.Event()
+    launch = shield_module._start_helper_thread
+
+    def interrupt_after_return(job: _Job, *, fallback: bool = True) -> None:
+        nonlocal interrupts
+        launch(job, fallback=fallback)
+        if interrupts:
+            if not job.finished:
+                assert job.done.acquire(timeout=_TIMEOUT_SECONDS)
+            interrupts -= 1
+            raise KeyboardInterrupt
+
+    def undo() -> None:
+        steps.append("undo")
+        undone.set()
+
+    monkeypatch.setattr(shield_module, "_start_helper_thread", interrupt_after_return)
+    with pytest.raises(KeyboardInterrupt):
+        shield.run(lambda: steps.append("work"), undo=undo)
+    assert interrupts == 0
+    assert undone.wait(_TIMEOUT_SECONDS)
+    shield.run(lambda: steps.append("next"))
+    assert steps == ["work", "undo", "next"]
+
+
+def test_next_main_call_finishes_cleanup_even_before_its_thread_starts(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    shield = _LifecycleShield()
+    steps: list[str] = []
+    delayed = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    run = _Job.run
+
+    def work() -> None:
+        steps.append("work")
+        ctrl_c.send()
+
+    def undo() -> None:
+        steps.append("undo")
+
+    def delay_original(job: _Job) -> None:
+        if job._work is undo and not delayed.is_set():
+            delayed.set()
+            ctrl_c.send()
+            assert release.wait(_TIMEOUT_SECONDS)
+            try:
+                run(job)
+            finally:
+                returned.set()
+        else:
+            run(job)
+
+    monkeypatch.setattr(_Job, "run", delay_original)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            shield.run(work, undo=undo)
+        assert delayed.is_set()
+        shield.run(lambda: steps.append("next"))
+    finally:
+        release.set()
+        assert returned.wait(_TIMEOUT_SECONDS)
+    assert steps == ["work", "undo", "next"]
+
+
+def test_late_helper_cannot_leave_work_running_without_a_cleanup_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delayed: list[_Job] = []
     steps: list[str] = []
 
+    def interrupt_or_deny(job: _Job) -> bool:
+        if len(delayed) < 2:
+            delayed.append(job)
+            raise KeyboardInterrupt
+        return False
+
+    shield = _LifecycleShield()
+    monkeypatch.setattr(shield_module, "_start_registered_thread", interrupt_or_deny)
     with pytest.raises(KeyboardInterrupt):
         shield.run(lambda: steps.append("work"), undo=lambda: steps.append("undo"))
-
-    assert steps == ["work", "undo"]
+    # The helper launched before the interrupt, but hasn't run a single
+    # instruction. It must either skip the work or undo it itself.
+    for job in delayed:
+        job.run()
+    assert steps in ([], ["work", "undo"])
 
 
 def test_undo_does_not_run_without_ctrl_c() -> None:
@@ -195,15 +296,22 @@ def test_ctrl_c_notes_an_undo_failure(ctrl_c: CtrlC) -> None:
     assert "ValueError: boom" in "\n".join(raised.value.__notes__)
 
 
+@pytest.mark.parametrize("wake", [True, False])
 def test_second_ctrl_c_is_raised_while_the_work_is_still_running(
     ctrl_c: CtrlC,
+    wake: bool,
 ) -> None:
     release = threading.Event()
     finished = threading.Event()
 
     def work() -> None:
         ctrl_c.send()
-        ctrl_c.send()
+        if wake:
+            ctrl_c.send()
+        else:
+            # Queue a signal without waking the underlying lock wait, as
+            # when SIGINT arrives just before the main thread blocks.
+            _thread.interrupt_main()
         release.wait(_TIMEOUT_SECONDS)
         finished.set()
 
@@ -216,13 +324,17 @@ def test_second_ctrl_c_is_raised_while_the_work_is_still_running(
 
 
 def test_second_ctrl_c_leaves_the_helper_thread_to_undo_the_work(
-    ctrl_c: CtrlC,
+    ctrl_c: CtrlC, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = threading.Event()
     undone = threading.Event()
     steps: list[str] = []
 
+    def no_more_threads(job: _Job) -> bool:
+        return False
+
     def work() -> None:
+        monkeypatch.setattr(shield_module, "_start_registered_thread", no_more_threads)
         ctrl_c.send()
         ctrl_c.send()
         release.wait(_TIMEOUT_SECONDS)

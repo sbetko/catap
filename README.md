@@ -173,19 +173,29 @@ During `stop()`, any already-queued buffers are still delivered to `on_buffer`,
 and `stop()` waits for any in-progress callback to finish before returning.
 Keep callbacks quick: a callback that blocks forever will hang `stop()`.
 
-Pressing Ctrl-C while `start()`, `stop()`, or `close()` runs on the main
-thread does not cut the call short:
+Have one thread manage the session. If two calls to `start()`, `stop()` or
+`close()` overlap, the second can raise `RuntimeError` while the first is
+still working. A timed recording closes only the take it started. If another
+thread stops it and starts a new one, the old timer leaves the new one alone.
+Finish a `with` block before reusing its session because leaving the block
+closes the session.
 
-- During `stop()` or `close()`, the recording is saved before
-  `KeyboardInterrupt` is raised.
-- During `start()`, startup is undone before `KeyboardInterrupt` is raised,
-  so nothing is left recording and no file is written.
-- Pressing Ctrl-C a second time raises `KeyboardInterrupt` immediately while
+Once the main thread hands off a call to `start()`, `stop()` or `close()`,
+catap defers the first Ctrl-C until the work finishes.
+
+- During `stop()` or `close()`, catap finishes saving or reports any failure
+  in the notes on `KeyboardInterrupt`.
+- During `start()`, catap undoes startup before raising `KeyboardInterrupt`.
+  A canceled take cannot replace a previous recording.
+- When Python delivers a second Ctrl-C, catap raises `KeyboardInterrupt` while
   the call finishes in the background. The next `start()`, `stop()`, or
-  `close()` call on the main thread waits for it, as does interpreter exit.
+  `close()` call on the main thread waits for it. Interpreter exit also
+  gives it time to finish.
 
 Exceptions raised by other signal handlers, such as `SystemExit` from a
-`SIGTERM` handler, are handled the same way.
+`SIGTERM` handler, are handled the same way. An interrupt can also arrive
+before a call begins work or just after it succeeds. Use `close()` in
+`finally` if you manage the session manually.
 
 This protection runs the call on a helper thread while the main thread waits.
 A short-lived thread starts the helper so an interrupt during registration
@@ -300,7 +310,11 @@ current directory, pass `output_dir="."`. Empty strings raise `ValueError`.
   header.
 - **While recording**, `catap` writes audio to a partial file beside the output
   path, named like `meeting.wav.3f9a2c1b.partial`. When recording stops cleanly,
-  the file is moved to the output path, replacing any existing file there.
+  the file is moved to the output path, replacing any existing file there
+  even if no frames arrived. Choose a fresh name to keep earlier takes.
+- If a pipe closes while the CLI announces a new recording, it stops early,
+  leaves the previous files alone and reports any partial files on stderr.
+  If the pipe closes when you press Ctrl-C, the CLI still saves the take.
 - **If capture fails** (dropped buffers, a vanished tap, a format change,
   a full disk, or an exception in `on_buffer`), `stop()` raises and leaves
   existing outputs untouched. If saving fails, a move may already
@@ -320,6 +334,9 @@ current directory, pass `output_dir="."`. Empty strings raise `ValueError`.
   later `os.chdir()` does not change where the recording is saved.
 - **Forgotten `stop()`:** If the program exits while a recording is still
   running, `catap` stops it and saves the file during interpreter shutdown.
+  When Python can start threads, one Ctrl-C while the exit hook starts or
+  waits for its workers lets them finish within the shared 30-second limit.
+  Interrupting again can leave a partial file.
   Treat this as a safety net. Prefer `record_for()`, a `with` block, or
   `try`/`finally`.
 - **Killed process:** If the process is killed, the partial file stays on disk
@@ -389,6 +406,12 @@ with record_processes(["Safari"], "out.wav") as session:
     session.set_processes(["Safari", "Music"])  # add Music mid-capture
     session.set_mute_behavior(True)  # mute the apps mid-capture
 ```
+
+Run both updates on the thread that manages the session. A concurrent
+change or a stop while looking up an app can make an update raise
+`RuntimeError`. On the main thread, one Ctrl-C lets the update finish
+before raising. After a second Ctrl-C the change can still take effect
+in the background.
 
 `set_processes` only works on inclusive process-list taps. It raises
 `ValueError` on bundle-ID taps and exclusion-list taps (such as system-audio

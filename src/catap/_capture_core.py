@@ -63,7 +63,7 @@ from catap._recording_worker import (
     _WorkerConfig,
     _WorkerGroup,
 )
-from catap._shield import _LifecycleShield
+from catap._shield import _Call, _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
@@ -353,11 +353,11 @@ class _CaptureCore:
         self._lifecycle_lock = threading.Lock()
         self._lifecycle_state = "idle"
         self._shield = _LifecycleShield()
+        self._outer_shield = self._shield
         self._is_recording = False
-        # True once start() succeeds, until undo_start() or the next start().
-        # When False, stop() deletes any partial files instead of saving or
-        # keeping them.
-        self._reached_recording = False
+        # The outer start must accept this take before it can replace a
+        # file, even if cleanup of a canceled start is itself interrupted.
+        self._start_call: _Call | None = None
         # State carried across an interrupted stop() until every file is saved,
         # kept, or deleted, so a retry cannot save a failed recording or only
         # some of its tracks.
@@ -409,6 +409,12 @@ class _CaptureCore:
                 self._callbacks.start_track(
                     index, self._make_worker_config(index, None)
                 )
+        # No user callback can run before the device starts.
+        self._shield.worker_rejections = self._outer_shield.worker_rejections = {
+            thread: self._policy.stop_in_callback_error
+            for worker in self._workers
+            if (thread := worker.thread) is not None
+        }
 
     def _make_worker_config(
         self,
@@ -865,12 +871,7 @@ class _CaptureCore:
 
     def start(self) -> None:
         """Start the capture, undoing the start if Ctrl-C arrives during it."""
-        self._shield.run(self._start, undo=self.undo_start)
-
-    def undo_start(self) -> None:
-        """Stop a capture after an interrupted start(), discarding output."""
-        self._reached_recording = False
-        self._stop()
+        self._shield.run(self._start, undo=self._stop)
 
     def _start(self) -> None:
         cleanup: list[Callable[[], None]] = []
@@ -897,7 +898,7 @@ class _CaptureCore:
             # start has successfully claimed the idle lifecycle.
             failure = self._capture_failure_event.for_start()
             self._capture_failure_event = failure
-            self._reached_recording = False
+            self._start_call = None
             # Clear previous formats alongside the counters so a failed
             # start() can't leave stale stream formats behind.
             self._stream_formats = []
@@ -973,7 +974,7 @@ class _CaptureCore:
 
             self._capture_engine.start(capture_session)
             start_succeeded = True
-            self._reached_recording = True
+            self._start_call = self._outer_shield.current
         except BaseException as exc:
             if not lifecycle_claimed:
                 raise
@@ -1033,6 +1034,7 @@ class _CaptureCore:
         # Seal every WAV even when a callback takes a long time to return.
         self._writers.finish(errors, self._files)
         self._callbacks.finish(errors, self._files)
+        self._shield.worker_rejections = self._outer_shield.worker_rejections = {}
 
     def _cleanup_drain_step(self) -> None:
         errors = self._stop_drain(drain_remaining=False)
@@ -1344,11 +1346,12 @@ class _CaptureCore:
         """Stop the capture, saving output or keeping recorded audio on failure."""
         self._shield.run(self._stop)
 
-    def _stop(self) -> None:
-        for worker in self._workers:
-            if worker.is_worker_thread:
-                raise RuntimeError(self._policy.stop_in_callback_error)
+    def _stop_at_exit(self) -> None:
+        # A session can still owe an interrupted startup its rollback
+        # after the inner recorder has started successfully.
+        self._outer_shield.finish(self._stop)
 
+    def _stop(self) -> None:
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
                 raise _NotRecordingError("Not recording")
@@ -1428,9 +1431,17 @@ class _CaptureCore:
 
             self._finish_workers(errors)
             errors.extend(self._frame_total_errors())
+            if (
+                not errors
+                and self._files
+                and self._start_call is not None
+                and self._start_call.incomplete
+            ):
+                errors.append(RuntimeError("Recording interrupted before completion"))
             if errors:
                 self._capture_failure_event.set()
 
+            started = self._start_call is not None and self._start_call.accepted
             transaction = self._publish_transaction
             if transaction is not None:
                 # An earlier stop() left backup deletion or rollback unfinished.
@@ -1438,12 +1449,12 @@ class _CaptureCore:
                     errors.extend(self._commit_publication(transaction))
                 else:
                     errors.extend(self._rollback_publication(transaction))
-            elif self._reached_recording and not errors:
+            elif started and not errors:
                 errors.extend(self._save_files())
             else:
                 kept: dict[int, Path | None] = {}
                 for track_index, file in self._files.items():
-                    if self._reached_recording and file.frame_count:
+                    if started and file.frame_count:
                         kept[track_index] = file.location()
                     else:
                         cleanup_errors.extend(self._delete_file(file))
