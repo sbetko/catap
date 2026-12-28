@@ -22,6 +22,10 @@ All notable changes to this project will be documented in this file.
   file with the audio written so far. If the process was killed, FFmpeg reads
   it to the end, while Core Audio and `soundfile` stop at 4 GiB. Previously,
   it appeared empty.
+- WAV writing and callbacks now have separate queues and threads when both
+  are requested. A slow callback can overflow its queue while the WAV keeps
+  all the audio. `stop()` reports the affected queue and keeps recorded
+  audio in partial files as with other capture failures.
 - When the audio device can't be stopped, `stop()` now still drains audio
   waiting in the native ring to the partial file and `on_buffer`. The recording
   still fails.

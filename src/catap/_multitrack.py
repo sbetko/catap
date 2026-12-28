@@ -69,8 +69,9 @@ class MultitrackAudioRecorder:
                 fails and no further callbacks begin, though invocations
                 already in flight can finish. Required for any track whose
                 output path is None
-            max_pending_buffers: Per-track queue bound before buffers are
-                dropped and the capture fails on stop
+            max_pending_buffers: Limit per WAV or callback queue, including the
+                buffer in progress. If a queue fills, that group is skipped for
+                all WAVs or all callbacks, and ``stop()`` reports the failure.
             input_device_uid: Optional hardware input device (for example a
                 microphone) captured as extra tracks alongside the taps
             input_stream_count: Number of input streams the input device
@@ -252,7 +253,7 @@ class MultitrackAudioRecorder:
 
     @property
     def frames_recorded(self) -> int:
-        """Frames delivered to the first track's worker thread so far."""
+        """Frames accepted by the first WAV writer, or first callback if streaming."""
         return self._core.frames_recorded
 
     @property
@@ -282,7 +283,7 @@ class MultitrackAudioRecorder:
 
     @property
     def max_pending_buffers(self) -> int:
-        """Per-track queue bound before overflow."""
+        """Buffer limit per WAV or callback queue, including work in progress."""
         return self._core.max_pending_buffers
 
     def close(self) -> None:

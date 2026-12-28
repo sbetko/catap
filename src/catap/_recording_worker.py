@@ -8,11 +8,12 @@ import os
 import queue
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, TypeAlias
+from typing import BinaryIO, Literal, TypeAlias
 
+from catap._native_coreaudio import NativeAudioChunk
 from catap._recording_support import (
     _add_secondary_failure,
     _translate_exception,
@@ -28,18 +29,6 @@ from catap.bindings._audiotoolbox import (
 )
 
 _WorkerFailure: TypeAlias = OSError | RuntimeError
-
-
-@dataclass(slots=True)
-class _AudioWorkItem:
-    """Owned audio bytes queued for the worker thread."""
-
-    data: bytes
-    num_frames: int
-    input_sample_time: float | None
-
-
-_WorkerItem: TypeAlias = _AudioWorkItem | None
 
 
 @dataclass(slots=True)
@@ -125,7 +114,7 @@ class _PartialFile:
 class _WorkerState:
     """Worker state owned by the drain thread and worker thread."""
 
-    work_queue: queue.SimpleQueue[_WorkerItem]
+    work_queue: queue.SimpleQueue[NativeAudioChunk | None]
     pending_slots: threading.BoundedSemaphore
     output_file: BinaryIO | None = None
     wav_file: _WavWriter | None = None
@@ -133,28 +122,28 @@ class _WorkerState:
     thread: threading.Thread | None = None
     partial_file: _PartialFile | None = None
     failures: list[_WorkerFailure] = field(default_factory=list)
-    # Keep the two sink failures independent so one broken sink does not
-    # silence the other for the rest of the capture.
-    callback_failed: bool = False
-    writer_failed: bool = False
 
 
 class _AudioWorker:
-    """Owns the non-real-time recording pipeline and its resources."""
+    """One track's WAV writer or callback, with its own queue and thread."""
 
     def __init__(
-        self,
-        *,
-        record_accepted_frames: Callable[[int], None],
-        record_dropped_frames: Callable[[int], None],
-        read_dropped_stats: Callable[[], tuple[int, int]],
-        capture_failure_event: threading.Event,
+        self, track_index: int, capture_failure_event: threading.Event
     ) -> None:
-        self._record_accepted_frames = record_accepted_frames
-        self._record_dropped_frames = record_dropped_frames
-        self._read_dropped_stats = read_dropped_stats
+        self.track_index = track_index
         self._capture_failure_event = capture_failure_event
         self._state: _WorkerState | None = None
+        self._stats_lock = threading.Lock()
+        self._accepted_frames = 0
+
+    @property
+    def accepted_frames(self) -> int:
+        with self._stats_lock:
+            return self._accepted_frames
+
+    def _record_accepted_frames(self, num_frames: int) -> None:
+        with self._stats_lock:
+            self._accepted_frames += num_frames
 
     def _record_failure(
         self,
@@ -201,10 +190,13 @@ class _AudioWorker:
         return self._state is not None
 
     def start(self, config: _WorkerConfig) -> None:
-        """Start the worker thread for file writes and user callbacks."""
+        """Start the worker thread for a file or callback."""
         if self._state is not None:
             raise RuntimeError("Worker already started")
 
+        if (config.output_path is None) == (config.on_buffer is None):
+            raise ValueError("A worker needs exactly one output")
+        self._accepted_frames = 0
         self._create_state(config)
 
     def finish(self) -> tuple[list[BaseException], _PartialFile | None]:
@@ -221,17 +213,6 @@ class _AudioWorker:
         state.thread.join()
 
         errors: list[BaseException] = list(state.failures)
-        dropped_buffers, dropped_frames = self._read_dropped_stats()
-        if dropped_buffers > 0:
-            errors.append(
-                RuntimeError(
-                    "Dropped "
-                    f"{dropped_buffers} audio buffer(s) "
-                    f"({dropped_frames} frame(s)) because the worker thread fell "
-                    "behind. Try a faster output path or a lighter on_buffer "
-                    "callback."
-                )
-            )
         # Cleared last, so that a finish() cut short by Ctrl-C can be repeated.
         self._state = None
         return errors, state.partial_file
@@ -250,27 +231,12 @@ class _AudioWorker:
             raise RuntimeError("Worker is not started")
         state.pending_slots.release()
 
-    def enqueue_reserved_audio_bytes(
-        self,
-        data: bytes,
-        num_frames: int,
-        input_sample_time: float | None = None,
-    ) -> None:
-        """Queue bytes after the producer has reserved one worker slot."""
+    def enqueue_reserved(self, chunk: NativeAudioChunk) -> None:
+        """Share the immutable chunk until the worker releases its slot."""
         state = self._state
         if state is None:
             raise RuntimeError("Worker is not started")
-        item = _AudioWorkItem(
-            data=data,
-            num_frames=num_frames,
-            input_sample_time=input_sample_time,
-        )
-        # The worker loop releases the slot after processing this item.
-        state.work_queue.put(item)
-
-    def record_dropped_audio_buffer(self, num_frames: int) -> None:
-        """Record a group-level drop selected by a coordinating producer."""
-        self._record_dropped_frames(num_frames)
+        state.work_queue.put(chunk)
 
     def _create_state(self, config: _WorkerConfig) -> None:
         """Create worker-owned queueing state and start the worker thread."""
@@ -352,7 +318,9 @@ class _AudioWorker:
                 thread = threading.Thread(
                     target=self._worker_loop,
                     args=(state, config.on_buffer, stream_format),
-                    name="catap-audio-worker",
+                    name="catap-wav-writer"
+                    if config.on_buffer is None
+                    else "catap-audio-worker",
                     daemon=True,
                 )
                 state.thread = thread
@@ -387,43 +355,39 @@ class _AudioWorker:
         stream_format: AudioStreamFormat,
     ) -> None:
         """Drain queued audio outside the Core Audio callback thread."""
+        wav_file = state.wav_file
         try:
             while True:
-                item = state.work_queue.get()
-                if item is None:
+                chunk = state.work_queue.get()
+                if chunk is None:
                     break
-
-                data = item.data
-                num_frames = item.num_frames
-                self._record_accepted_frames(num_frames)
-
                 try:
-                    if on_buffer is not None and not state.callback_failed:
+                    self._record_accepted_frames(chunk.frame_count)
+                    if on_buffer is not None:
                         try:
                             on_buffer(
                                 AudioBuffer(
-                                    data=data,
-                                    frame_count=num_frames,
+                                    data=chunk.data,
+                                    frame_count=chunk.frame_count,
                                     format=stream_format,
-                                    input_sample_time=item.input_sample_time,
+                                    input_sample_time=chunk.input_sample_time,
                                 )
                             )
                         except BaseException as exc:
-                            state.callback_failed = True
+                            on_buffer = None
                             self._record_failure(
                                 state, RuntimeError, "Audio buffer callback failed", exc
                             )
-
-                    if state.wav_file is not None and not state.writer_failed:
+                    elif wav_file is not None:
                         try:
                             if state.pcm_converter is not None:
-                                state.pcm_converter.convert(data)
+                                state.pcm_converter.convert(chunk.data)
                                 output_data = state.pcm_converter.output_view()
                             else:
-                                output_data = data
-                            state.wav_file.writeframesraw(output_data)
+                                output_data = chunk.data
+                            wav_file.writeframesraw(output_data)
                         except BaseException as exc:
-                            state.writer_failed = True
+                            wav_file = None
                             self._record_failure(
                                 state, OSError, "Failed to write WAV data", exc
                             )
@@ -464,3 +428,63 @@ class _AudioWorker:
                 )
             finally:
                 state.pcm_converter = None
+
+
+class _WorkerGroup:
+    """Admit a whole group of tracks to one destination or skip it together."""
+
+    def __init__(
+        self, destination: Literal["WAV", "callback"], failure_event: threading.Event
+    ) -> None:
+        self.destination = destination
+        self.workers: list[_AudioWorker] = []
+        self._failure_event = failure_event
+        self.dropped_buffers = 0
+        self.dropped_frames = 0
+
+    def start_track(self, index: int, config: _WorkerConfig) -> None:
+        worker = _AudioWorker(index, self._failure_event)
+        self.workers.append(worker)
+        worker.start(config)
+
+    def enqueue(self, group: Sequence[NativeAudioChunk]) -> Sequence[_AudioWorker]:
+        """Return the workers that accepted the group, or none if a queue was full."""
+        for i, worker in enumerate(self.workers):
+            if not worker.try_reserve_audio_slot():
+                for reserved in self.workers[:i]:
+                    reserved.cancel_reserved_audio_slot()
+                self.dropped_buffers += 1
+                self.dropped_frames += group[0].frame_count
+                self._failure_event.set()
+                return ()
+        for i, worker in enumerate(self.workers):
+            try:
+                worker.enqueue_reserved(group[worker.track_index])
+            except BaseException:
+                # Earlier chunks already belong to their workers.
+                for reserved in self.workers[i + 1 :]:
+                    reserved.cancel_reserved_audio_slot()
+                raise
+        return self.workers
+
+    def finish(
+        self, errors: list[BaseException], files: dict[int, _PartialFile]
+    ) -> None:
+        for worker in self.workers:
+            failures, file = worker.finish()
+            if file is not None:
+                files[worker.track_index] = file
+            errors.extend(failures)
+        if self.dropped_buffers:
+            multiple = len(self.workers) > 1
+            unit = "buffer group(s)" if multiple else "buffer(s)"
+            frames = "frame(s) per track" if multiple else "frame(s)"
+            errors.append(
+                RuntimeError(
+                    f"Dropped {self.dropped_buffers} {self.destination} {unit} "
+                    f"({self.dropped_frames} {frames}) because the "
+                    f"{self.destination} queue was full."
+                )
+            )
+            self.dropped_buffers = 0
+            self.dropped_frames = 0

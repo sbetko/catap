@@ -1067,37 +1067,146 @@ def test_on_buffer_that_falls_behind_fails_the_capture(
 ) -> None:
     in_callback = threading.Event()
     release = threading.Event()
+    received: list[int] = []
 
     def on_buffer(buffer: AudioBuffer) -> None:
-        del buffer
+        received.append(buffer.frame_count)
         in_callback.set()
-        release.wait(timeout=5)
+        assert release.wait(timeout=5)
 
     output_path = tmp_path / "recording.wav"
-    recorder, tap = simulate(output_path, on_buffer, max_pending_buffers=1)
+    output_path.write_bytes(b"previous take")
+    recorder, tap = simulate(output_path, on_buffer, max_pending_buffers=2)
     recorder.start()
     kept_path = _partial_path(output_path)
     tap.deliver(_silence(2))
-    assert in_callback.wait(timeout=5)
+    try:
+        assert in_callback.wait(timeout=5)
+        tap.deliver(_silence(1))
+        # The writer has released its first slot. The callback still holds
+        # both of its slots, one in progress and one pending.
+        _wait_until(lambda: recorder.frames_recorded == 3)
+        tap.deliver(_silence(3))
+        assert recorder.wait_for_capture_failure(timeout=5)
+        _wait_until(lambda: recorder.frames_recorded == 6)
+        assert recorder.is_recording
+        assert received == [2]
+    finally:
+        release.set()
 
-    # The one pending buffer is still in on_buffer, so this one has no room.
-    tap.deliver(_silence(3))
-
-    assert recorder.wait_for_capture_failure(timeout=5) is True
-    assert recorder.is_recording is True
-    release.set()
     with pytest.raises(RuntimeError) as raised:
         recorder.stop()
 
     assert str(raised.value) == (
-        "Dropped 1 audio buffer(s) (3 frame(s)) because the worker thread "
-        "fell behind. Try a faster output path or a lighter on_buffer callback. "
+        "Dropped 1 callback buffer(s) (3 frame(s)) because the callback queue "
+        "was full. "
         f"The recorded audio was kept in {kept_path}"
     )
     assert "Failed to stop recording cleanly" in raised.value.__notes__
     assert recorder.needs_cleanup is False
-    assert _saved_frames(kept_path) == 2
-    assert _names(tmp_path) == [kept_path.name]
+    assert received == [2, 1]
+    assert _saved_frames(kept_path) == 6
+    assert output_path.read_bytes() == b"previous take"
+    assert recorder.capture_failed
+    assert recorder.frames_recorded == 6
+
+    # The same recorder can start again with a different output configuration.
+    recorder.output_path = None
+    recorder.start()
+    tap.deliver(_silence(4))
+    recorder.stop()
+    assert not recorder.capture_failed
+    assert recorder.frames_recorded == 4
+    assert received == [2, 1, 4]
+    assert _names(tmp_path) == ["recording.wav", kept_path.name]
+
+
+def test_slow_writer_does_not_drop_callbacks(
+    simulate: _Simulator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    received: list[AudioBuffer] = []
+    path = tmp_path / "recording.wav"
+    recorder, tap = simulate(path, received.append, max_pending_buffers=2)
+    recorder.start()
+    writer = recorder._core._writers.workers[0].wav_file
+    assert writer is not None
+    write = writer.writeframesraw
+
+    def slow_write(data: bytes | memoryview) -> None:
+        held.set()
+        assert release.wait(5)
+        write(data)
+
+    monkeypatch.setattr(writer, "writeframesraw", slow_write)
+    try:
+        tap.deliver(_silence(1))
+        assert held.wait(5)
+        tap.deliver(_silence(2))
+        _wait_until(lambda: len(received) == 2)
+        tap.deliver(_silence(3))
+        assert recorder.wait_for_capture_failure(timeout=5)
+        _wait_until(lambda: len(received) == 3)
+    finally:
+        release.set()
+
+    with pytest.raises(RuntimeError, match=r"Dropped 1 WAV buffer.*3 frame"):
+        recorder.stop()
+
+    assert [buf.frame_count for buf in received] == [1, 2, 3]
+    assert _saved_frames(_partial_path(path)) == recorder.frames_recorded == 3
+    assert not recorder.needs_cleanup
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_stop_finalizes_the_wav_before_waiting_for_a_blocked_callback(
+    simulate: _Simulator, tmp_path: Path, late_failure: bool
+) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    errors: list[RuntimeError] = []
+
+    def callback(buffer: AudioBuffer) -> None:
+        held.set()
+        assert release.wait(5)
+        if late_failure:
+            raise ValueError("late callback failure")
+
+    def stop() -> None:
+        try:
+            recorder.stop()
+        except RuntimeError as exc:
+            errors.append(exc)
+
+    path = tmp_path / "recording.wav"
+    recorder, tap = simulate(path, callback)
+    recorder.start()
+    tap.deliver(_silence(4))
+    assert held.wait(5)
+    stopping = threading.Thread(target=stop)
+    stopping.start()
+    try:
+        _wait_until(lambda: not recorder._core._writers.workers[0].needs_cleanup)
+        assert _saved_frames(_partial_path(path)) == 4
+        assert not path.exists()
+        assert stopping.is_alive()
+    finally:
+        release.set()
+        stopping.join(5)
+
+    assert not stopping.is_alive()
+    assert not recorder.needs_cleanup
+    assert recorder.capture_failed is late_failure
+    if late_failure:
+        [error] = errors
+        assert "late callback failure" in str(error)
+        assert str(_partial_path(path)) in str(error)
+        assert _saved_frames(_partial_path(path)) == 4
+        assert not path.exists()
+    else:
+        assert not errors
+        assert _saved_frames(path) == 4
 
 
 def test_stop_and_start_are_refused_inside_on_buffer(

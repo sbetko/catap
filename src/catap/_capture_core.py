@@ -3,8 +3,8 @@
 A single aggregate device combines the taps (and optionally a hardware
 input device) so every track shares a clock. The native IOProc queues
 each callback's buffers as an atomic group tagged with a buffer index,
-and a worker thread per track turns its stream into a WAV file or
-callback feed.
+and the drain thread offers each group independently to WAV writers and
+callback workers.
 
 Track order matches the aggregate's input stream order: the input device's
 streams first (when present), then taps in ``tap_ids`` order.
@@ -57,7 +57,12 @@ from catap._recording_support import (
     _run_native_drain_loop,
     _translate_exception,
 )
-from catap._recording_worker import _AudioWorker, _PartialFile, _WorkerConfig
+from catap._recording_worker import (
+    _AudioWorker,
+    _PartialFile,
+    _WorkerConfig,
+    _WorkerGroup,
+)
 from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings.tap import AudioTapNotFoundError
@@ -350,9 +355,7 @@ class _CaptureCore:
         self._publish_transaction: _OutputPublishTransaction | None = None
 
         self._stats_lock = threading.Lock()
-        self._accepted_frames = [0] * track_count
-        self._dropped_buffers = [0] * track_count
-        self._dropped_frames = [0] * track_count
+        self._track_count = track_count
         self._track_has_audio = [False] * track_count
 
         self._start_tap_formats: dict[int, _TapStreamFormat] = {}
@@ -370,46 +373,28 @@ class _CaptureCore:
         self._drain_done_event: threading.Event | None = None
         self._drain_failures: list[RuntimeError] = []
 
-        self._workers = [
-            _AudioWorker(
-                record_accepted_frames=self._make_accepted_recorder(index),
-                record_dropped_frames=self._make_dropped_recorder(index),
-                read_dropped_stats=self._make_dropped_reader(index),
-                capture_failure_event=self._capture_failure_event,
-            )
-            for index in range(track_count)
-        ]
+        self._writers = _WorkerGroup("WAV", self._capture_failure_event)
+        self._callbacks = _WorkerGroup("callback", self._capture_failure_event)
 
     @property
     def track_count(self) -> int:
         """Number of tracks this recorder captures."""
-        return len(self._workers)
+        return self._track_count
 
-    def _make_accepted_recorder(self, track_index: int) -> Callable[[int], None]:
-        def record(num_frames: int) -> None:
-            with self._stats_lock:
-                self._accepted_frames[track_index] += num_frames
+    @property
+    def _workers(self) -> list[_AudioWorker]:
+        return self._writers.workers + self._callbacks.workers
 
-        return record
-
-    def _make_dropped_recorder(self, track_index: int) -> Callable[[int], None]:
-        def record(num_frames: int) -> None:
-            with self._stats_lock:
-                self._dropped_buffers[track_index] += 1
-                self._dropped_frames[track_index] += num_frames
-            self._capture_failure_event.set()
-
-        return record
-
-    def _make_dropped_reader(self, track_index: int) -> Callable[[], tuple[int, int]]:
-        def read() -> tuple[int, int]:
-            with self._stats_lock:
-                return (
-                    self._dropped_buffers[track_index],
-                    self._dropped_frames[track_index],
+    def _start_workers(self, paths: Sequence[Path | None]) -> None:
+        """Start exactly one worker per requested output on each track."""
+        for index in range(self.track_count):
+            path = paths[index]
+            if path is not None:
+                self._writers.start_track(index, self._make_worker_config(index, path))
+            if self._on_track_buffer is not None:
+                self._callbacks.start_track(
+                    index, self._make_worker_config(index, None)
                 )
-
-        return read
 
     def _make_worker_config(
         self,
@@ -421,7 +406,7 @@ class _CaptureCore:
             stream_format.is_float and stream_format.bits_per_sample == 32
         )
         on_buffer: Callable[[AudioBuffer], None] | None = None
-        if self._on_track_buffer is not None:
+        if output_path is None and self._on_track_buffer is not None:
             user_callback = self._on_track_buffer
 
             def on_buffer(
@@ -706,39 +691,16 @@ class _CaptureCore:
                 )
 
     def _enqueue_native_group(self, group: Sequence[NativeAudioChunk]) -> None:
-        """Reserve every worker queue before admitting any track in a group."""
-        for worker_index, worker in enumerate(self._workers):
-            if not worker.try_reserve_audio_slot():
-                for reserved_worker in self._workers[:worker_index]:
-                    reserved_worker.cancel_reserved_audio_slot()
-                frame_count = group[0].frame_count
-                for dropped_worker in self._workers:
-                    dropped_worker.record_dropped_audio_buffer(frame_count)
-                return
-
-        attempted_count = 0
-        try:
-            for track_index, (worker, chunk) in enumerate(
-                zip(self._workers, group, strict=True)
-            ):
-                attempted_count = track_index + 1
-                worker.enqueue_reserved_audio_bytes(
-                    chunk.data,
-                    chunk.frame_count,
-                    chunk.input_sample_time,
-                )
-        except BaseException:
-            # Return the reserved slots for workers not yet reached. Earlier
-            # workers already queued their chunks, and the worker that raised
-            # has been stopped, so it has no slot to return.
-            for reserved_worker in self._workers[attempted_count:]:
-                reserved_worker.cancel_reserved_audio_slot()
-            raise
-
-        for track_index, chunk in enumerate(group):
-            if not self._track_has_audio[track_index] and chunk.data.strip(b"\x00"):
+        """Keep the tracks aligned within each independently bounded output."""
+        writers = self._writers.enqueue(group)
+        callbacks = self._callbacks.enqueue(group)
+        # Callbacks cover every track. If only WAVs took this group, exclude
+        # tracks with no output path from the silence check.
+        for worker in callbacks or writers:
+            index = worker.track_index
+            if not self._track_has_audio[index] and group[index].data.strip(b"\x00"):
                 with self._stats_lock:
-                    self._track_has_audio[track_index] = True
+                    self._track_has_audio[index] = True
 
     def _drain_loop(
         self,
@@ -896,16 +858,20 @@ class _CaptureCore:
             # start() can't leave stale stream formats behind.
             self._stream_formats = []
             self._public_formats = []
+            self._writers = _WorkerGroup("WAV", self._capture_failure_event)
+            self._callbacks = _WorkerGroup("callback", self._capture_failure_event)
             with self._stats_lock:
-                track_count = self.track_count
-                self._accepted_frames = [0] * track_count
-                self._dropped_buffers = [0] * track_count
-                self._dropped_frames = [0] * track_count
-                self._track_has_audio = [False] * track_count
+                self._track_has_audio = [False] * self.track_count
             with self._callback_state_lock:
                 self._callbacks_enabled = True
 
             output_paths = _anchor_output_paths(self.output_paths)
+            # Callers can change paths between takes. Never start a track
+            # without a destination, even if construction validated the old paths.
+            if len(output_paths) != self.track_count:
+                raise ValueError(f"Expected {self.track_count} output paths")
+            if self._on_track_buffer is None and None in output_paths:
+                raise ValueError("Each track needs an output path or a buffer callback")
             self._start_tap_formats = {
                 tap_id: self._capture_engine.describe_tap_stream(tap_id)
                 for tap_id in self.tap_ids
@@ -940,8 +906,7 @@ class _CaptureCore:
             # worker N still finishes workers 0..N-1 and deletes their partial
             # files. Finishing a never-started worker is a no-op.
             cleanup.append(self._cleanup_workers_step)
-            for index, worker in enumerate(self._workers):
-                worker.start(self._make_worker_config(index, output_paths[index]))
+            self._start_workers(output_paths)
 
             # Registered before _start_drain() so self._drain_thread is
             # cleared even if Thread.start() fails.
@@ -1015,11 +980,9 @@ class _CaptureCore:
 
     def _finish_workers(self, errors: list[BaseException]) -> None:
         """Stop every worker, collecting failures in errors and files in _files."""
-        for track_index, worker in enumerate(self._workers):
-            worker_errors, file = worker.finish()
-            if file is not None:
-                self._files[track_index] = file
-            errors.extend(worker_errors)
+        # Seal every WAV even when a callback takes a long time to return.
+        self._writers.finish(errors, self._files)
+        self._callbacks.finish(errors, self._files)
 
     def _cleanup_drain_step(self) -> None:
         errors = self._stop_drain(drain_remaining=False)
@@ -1316,13 +1279,16 @@ class _CaptureCore:
 
     def _frame_total_errors(self) -> list[RuntimeError]:
         """Reject any cross-track divergence that escaped group admission."""
-        with self._stats_lock:
-            frame_totals = tuple(self._accepted_frames)
-        if not frame_totals or len(set(frame_totals)) == 1:
-            return []
-        return [
-            RuntimeError(f"Worker threads accepted unequal frame totals {frame_totals}")
-        ]
+        errors = []
+        for group in (self._writers, self._callbacks):
+            totals = tuple(worker.accepted_frames for worker in group.workers)
+            if len(set(totals)) > 1:
+                errors.append(
+                    RuntimeError(
+                        f"Worker threads accepted unequal frame totals {totals}"
+                    )
+                )
+        return errors
 
     def stop(self) -> None:
         """Stop the capture, saving output or keeping recorded audio on failure."""
@@ -1472,9 +1438,9 @@ class _CaptureCore:
 
     @property
     def frames_recorded(self) -> int:
-        """Frames delivered to the first track's worker so far."""
-        with self._stats_lock:
-            return self._accepted_frames[0]
+        """Track WAV progress when recording files, otherwise callback progress."""
+        workers = self._writers.workers or self._callbacks.workers
+        return workers[0].accepted_frames if workers else 0
 
     @property
     def duration_seconds(self) -> float:

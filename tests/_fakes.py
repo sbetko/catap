@@ -18,6 +18,7 @@ from catap._capture_engine import (
     _TapCaptureSession,
     _TapStreamFormat,
 )
+from catap._native_coreaudio import NativeAudioChunk
 from catap._recording_worker import _AudioWorker
 from catap._shield import _LifecycleShield
 from catap.drift import DriftCompensationQuality
@@ -120,9 +121,10 @@ def enqueue_audio(
     Returns False when the worker's queue was full and the buffer was dropped.
     """
     if not worker.try_reserve_audio_slot():
-        worker.record_dropped_audio_buffer(num_frames)
         return False
-    worker.enqueue_reserved_audio_bytes(data, num_frames, input_sample_time)
+    worker.enqueue_reserved(
+        NativeAudioChunk(data, num_frames, input_sample_time, worker.track_index)
+    )
     return True
 
 
