@@ -1623,13 +1623,9 @@ def test_tap_format_that_changes_is_reported_by_stop(
     with pytest.raises(RuntimeError) as raised:
         recorder.stop()
 
-    # Note: the message includes the repr of a private dataclass, so only the
-    # sample rates in it are pinned.
-    assert re.fullmatch(
-        r"Tap 123 stream format changed during capture \(started as "
-        r".*sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\)\. "
-        rf"The recorded audio was kept in {re.escape(str(kept_path))}",
-        str(raised.value),
+    assert str(raised.value) == (
+        "Tap 123 stream format changed during capture (48000 Hz to 44100 Hz). "
+        f"The recorded audio was kept in {kept_path}"
     )
     assert raised.value.__notes__ == ["Failed to stop recording cleanly"]
     assert recorder.capture_failed is True

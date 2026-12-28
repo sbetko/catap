@@ -31,6 +31,7 @@ from catap._native_coreaudio import (
 )
 from catap.audio_buffer import AudioBuffer
 from catap.bindings._coreaudio import kAudioObjectSystemObject
+from catap.bindings.device import kAudioDevicePropertyNominalSampleRate
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.events import (
     AudioPropertyEvent,
@@ -229,8 +230,10 @@ def build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Build]:
         def make_drift_watch(
             tap_ids: Sequence[int],
             callback: Callable[[AudioPropertyEvent], None],
+            aggregate_id: int | None,
+            stream_ids: Sequence[int],
         ) -> _FakeDriftWatch:
-            del tap_ids
+            del tap_ids, aggregate_id, stream_ids
             rig.watches.append(_FakeDriftWatch(callback))
             return rig.watches[-1]
 
@@ -942,6 +945,50 @@ def test_each_track_is_silent_until_it_delivers_a_nonzero_sample(
     rig.core.stop()
 
 
+def test_aggregate_change_stops_admitting_groups_until_the_next_recording(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build()
+    rig.core.start()
+    rig.native.deliver([b"\x01\x00", b"\x02\x00"])
+    _wait_until(lambda: rig.core.frames_recorded == 1)
+
+    # The drain may already be inside read() when the dispatcher wakes
+    # the owner. The next group belongs to the changed clock.
+    reading = threading.Event()
+    resume = threading.Event()
+    read = rig.native.read
+
+    def paused_read() -> NativeAudioChunk | None:
+        reading.set()
+        assert resume.wait(timeout=5)
+        return read()
+
+    monkeypatch.setattr(rig.native, "read", paused_read)
+    try:
+        assert reading.wait(timeout=5)
+        rig.engine.aggregate_sample_rate = 44_100.0
+        rig.watches[0].callback(
+            AudioPropertyEvent(
+                object_id=55, selector=kAudioDevicePropertyNominalSampleRate
+            )
+        )
+        assert rig.core.capture_failed
+        rig.native.deliver([b"\x03\x00", b"\x04\x00"])
+    finally:
+        resume.set()
+    rig.engine.aggregate_sample_rate = 48_000.0
+    with pytest.raises(RuntimeError, match="Aggregate sample rate changed"):
+        rig.core.stop()
+    assert rig.core.frames_recorded == 1
+
+    rig.core.start()
+    assert not rig.core.capture_failed
+    rig.native.deliver([b"\x05\x00", b"\x06\x00"])
+    rig.core.stop()
+    assert rig.core.frames_recorded == 1
+
+
 def test_format_event_rechecks_only_the_tap_it_names(
     build: _Build, tmp_path: Path
 ) -> None:
@@ -958,8 +1005,8 @@ def test_format_event_rechecks_only_the_tap_it_names(
     assert rig.core.is_recording is True
     with pytest.raises(
         RuntimeError,
-        match=r"^Tap 12 stream format changed during capture \(started as .*"
-        r"sample_rate=48000\.0.*, now .*sample_rate=44100\.0.*\)\n",
+        match=r"^Tap 12 stream format changed during capture "
+        r"\(48000 Hz to 44100 Hz\)\n",
     ):
         rig.core.stop()
     assert watch.closed

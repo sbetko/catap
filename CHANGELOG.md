@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Multitrack recording now signals a detected aggregate sample rate or
+  stream format change during capture, even if the format returns to normal
+  before `stop()`. A resampled tap changing only its own rate while a
+  hardware input clocks the recording no longer fails the capture.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path

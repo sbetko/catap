@@ -23,13 +23,23 @@
 - Optionally set Core Audio's drift-compensation quality (`minimum` through
   `maximum`) for every tap in a capture aggregate, leaving Core Audio's
   default unchanged when omitted.
-- Detect mid-capture tap format changes and tap destruction through
-  listeners, re-verified at stop. Either one fails the recording.
+- Watch for tap format changes and tap destruction. Multitrack recordings
+  also watch the aggregate's nominal sample rate and each input stream's
+  virtual format. A notification triggers a property read. The aggregate can
+  send a rate notification even when its rate stays the same. With a hardware
+  input as the clock, the tap and its virtual stream can report a different
+  rate while the delivered rate and PCM layout stay unchanged.
 - Drop and report audio when the native ring or a worker thread falls behind;
   in multitrack, whole callback groups drop together so tracks never tear.
 - `capture_failed` and `wait_for_capture_failure()` expose a sticky failure
   flag so `record_for()` and the CLI can wake early while keeping cleanup on
   the owning thread.
+
+On a confirmed aggregate format change the drain stops passing new groups to
+the workers. Already queued groups can still reach files and callbacks.
+Notifications are asynchronous and registration is best effort. The check
+at `stop()` catches a persistent change, but a change that reverses before
+any property read can go undetected.
 
 Unsupported tap formats fail at startup. Core Audio reports an unsatisfiable
 description (such as a global non-mixdown tap) by returning tap ID 0, which

@@ -37,6 +37,7 @@ from catap._capture_support import (
     _CompositeDriftWatch,
     _native_recorder_stat_errors,
     _packed_bytes_per_frame,
+    _stream_format_change,
     _validate_tap_stream_format,
 )
 from catap._native_coreaudio import (
@@ -61,7 +62,7 @@ from catap._shield import _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fourcc
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
-from catap.events import AudioPropertyEvent, kAudioTapPropertyFormat
+from catap.events import AudioPropertyEvent, kAudioObjectSystemObject
 
 # Darwin's renamex_np checks the destination and moves in one operation.
 _RENAME_EXCL = 0x00000004  # <sys/stdio.h>
@@ -284,15 +285,14 @@ def _anchor_output_paths(paths: Sequence[Path | None]) -> list[Path | None]:
 
 @dataclass(frozen=True, slots=True)
 class _CapturePolicy:
-    """What stop() does differently for each public recorder class."""
+    """Capture and save behavior specific to each public recorder class."""
 
     # The error stop() raises when a buffer callback calls it.
     stop_in_callback_error: str
     # True saves every track or none, restoring replaced output files if a
     # track fails. False moves the single track's partial file directly.
     transactional_publish: bool
-    # True re-reads the aggregate's input streams and fails the recording if
-    # they changed during the capture.
+    # Watch the aggregate clock and input streams and verify them at stop.
     verify_aggregate_layout: bool
 
 
@@ -356,6 +356,7 @@ class _CaptureCore:
         self._track_has_audio = [False] * track_count
 
         self._start_tap_formats: dict[int, _TapStreamFormat] = {}
+        self._start_input_stream_count = 0
         self._stream_formats: list[_TapStreamFormat] = []
         self._public_formats: list[AudioStreamFormat] = []
         self._mid_capture_drift_lock = threading.Lock()
@@ -474,6 +475,8 @@ class _CaptureCore:
             )
         for stream_format in formats:
             _validate_tap_stream_format(stream_format)
+        # Callers can configure the next take before stopping this one.
+        self._start_input_stream_count = self.input_stream_count
         self._stream_formats = formats
         self._public_formats = [
             AudioStreamFormat(
@@ -486,42 +489,92 @@ class _CaptureCore:
             for stream_format in formats
         ]
 
+    def _tap_change(self, tap_id: int) -> str | None:
+        return _stream_format_change(
+            f"Tap {tap_id} stream",
+            self._start_tap_formats[tap_id],
+            self._capture_engine.describe_tap_stream(tap_id),
+            resampled=self._start_input_stream_count > 0,
+        )
+
+    def _aggregate_change(self) -> str | None:
+        """Check the delivery clock and PCM layout against the worker formats."""
+        device_id = self._aggregate_device_id
+        if not self._policy.verify_aggregate_layout or device_id is None:
+            return None
+        rate = self._capture_engine.describe_aggregate_sample_rate(device_id)
+        expected_rate = self._public_formats[0].sample_rate
+        if rate != expected_rate:
+            return (
+                "Aggregate sample rate changed during capture "
+                f"({expected_rate:g} Hz to {rate:g} Hz)"
+            )
+        current = self._capture_engine.describe_aggregate_input_streams(device_id)
+        if len(current) != self.track_count:
+            return (
+                "Aggregate input stream count changed during capture "
+                f"({self.track_count} to {len(current)})"
+            )
+        for index, stream in enumerate(current):
+            change = _stream_format_change(
+                f"Aggregate input stream {index}",
+                self._stream_formats[index],
+                stream,
+                resampled=0 < self._start_input_stream_count <= index,
+            )
+            if change:
+                return change
+        return None
+
     def _record_mid_capture_drift(self, message: str) -> None:
         with self._mid_capture_drift_lock:
             if message not in self._mid_capture_drift:
                 self._mid_capture_drift.append(message)
-        # The property dispatcher only wakes the owning thread. Teardown must
-        # remain on the thread that later calls stop().
+        # Teardown stays on the thread that later calls stop().
         self._capture_failure_event.set()
 
     def _on_drift_event(self, event: AudioPropertyEvent) -> None:
-        baselines = self._start_tap_formats
-        tap_id = event.object_id
-        if event.selector == kAudioTapPropertyFormat and tap_id in baselines:
-            # A format event names the affected tap; only tap-list events
-            # need the full sweep to find which tap vanished.
-            baselines = {tap_id: baselines[tap_id]}
-        for tap_id, expected in baselines.items():
-            try:
-                current = self._capture_engine.describe_tap_stream(tap_id)
-            except AudioTapNotFoundError:
-                self._record_mid_capture_drift(
-                    f"Tap {tap_id} disappeared during capture"
-                )
+        if event.object_id != kAudioObjectSystemObject:
+            # Tap, stream and clock notifications can arrive in any order,
+            # including a rate notification when the clock hasn't changed.
+            # A temporary read failure leaves verification to stop().
+            with contextlib.suppress(OSError):
+                if change := self._aggregate_change():
+                    # Leave already queued audio with the workers. Stop feeding
+                    # them groups whose format no longer matches their headers.
+                    if (abort := self._drain_abort_event) is not None:
+                        abort.set()
+                    self._record_mid_capture_drift(change)
+                    return
+        # Only a system tap-list notification needs to check every tap.
+        for tap_id in self._start_tap_formats:
+            if event.object_id not in (tap_id, kAudioObjectSystemObject):
                 continue
+            try:
+                change = self._tap_change(tap_id)
+            except AudioTapNotFoundError:
+                change = f"Tap {tap_id} disappeared during capture"
             except BaseException:
                 continue
-            if current != expected:
-                self._record_mid_capture_drift(
-                    f"Tap {tap_id} stream format changed during capture "
-                    f"(started as {expected}, now {current})"
-                )
+            if change:
+                self._record_mid_capture_drift(change)
 
     def _start_drift_watch(self) -> None:
         with self._mid_capture_drift_lock:
             self._mid_capture_drift = []
+        aggregate_id = (
+            self._aggregate_device_id if self._policy.verify_aggregate_layout else None
+        )
+        stream_ids: list[int] = []
+        if aggregate_id is not None:
+            with contextlib.suppress(OSError):
+                stream_ids = self._capture_engine.aggregate_input_stream_ids(
+                    aggregate_id
+                )
         try:
-            self._drift_watch = _CompositeDriftWatch(self.tap_ids, self._on_drift_event)
+            self._drift_watch = _CompositeDriftWatch(
+                self.tap_ids, self._on_drift_event, aggregate_id, stream_ids
+            )
         except (OSError, RuntimeError, ValueError):
             self._drift_watch = None
 
@@ -542,9 +595,9 @@ class _CaptureCore:
             messages = list(self._mid_capture_drift)
         errors: list[BaseException] = [RuntimeError(message) for message in messages]
 
-        for tap_id, expected in self._start_tap_formats.items():
+        for tap_id in self._start_tap_formats:
             try:
-                current = self._capture_engine.describe_tap_stream(tap_id)
+                change = self._tap_change(tap_id)
             except AudioTapNotFoundError as exc:
                 errors.append(
                     _translate_exception(
@@ -563,13 +616,8 @@ class _CaptureCore:
                     )
                 )
                 continue
-            if current != expected:
-                errors.append(
-                    RuntimeError(
-                        f"Tap {tap_id} stream format changed during capture "
-                        f"(started as {expected}, now {current})"
-                    )
-                )
+            if change and change not in messages:
+                errors.append(RuntimeError(change))
         return errors
 
     def _create_native_recorder(self) -> NativeCoreAudioRecorder:
@@ -610,6 +658,9 @@ class _CaptureCore:
                     )
                 group.append(chunk)
             self._validate_native_group(group)
+            # The clock or layout can change while read() is in progress.
+            if abort_event.is_set():
+                return drained
             self._enqueue_native_group(group)
 
     def _validate_native_group(self, group: Sequence[NativeAudioChunk]) -> None:
@@ -900,6 +951,10 @@ class _CaptureCore:
             self._start_drift_watch()
             cleanup.append(self._cleanup_drift_watch_step)
 
+            # Cover changes between the initial snapshot and registration.
+            if change := self._aggregate_change():
+                raise RuntimeError(change)
+
             with self._lifecycle_lock:
                 self._is_recording = True
 
@@ -933,6 +988,9 @@ class _CaptureCore:
                     "Cleanup failure during recorder startup",
                     cleanup_exc,
                 )
+            # A listener can fire while the device is starting. No capture
+            # succeeded, so only the start() error belongs to this attempt.
+            self._capture_failure_event.clear()
             raise
         finally:
             if lifecycle_claimed:
@@ -1311,24 +1369,11 @@ class _CaptureCore:
             if tap_check_due:
                 errors.extend(self._detect_tap_drift())
 
-            # Tap drift is watched live, but an input-device track has no
-            # per-track format property to listen on. Re-read the aggregate's
-            # stream layout before destroying it so a mid-capture change (for
-            # example a microphone sample-rate switch) fails the recording
-            # instead of saving silently drifted tracks.
-            if (
-                self._policy.verify_aggregate_layout
-                and not errors
-                and tap_check_due
-                and self._aggregate_device_id is not None
-                and self._stream_formats
-            ):
+            # Notifications are best effort. Check again before destroying
+            # the aggregate, even when no property listener could be installed.
+            if tap_check_due and not errors:
                 try:
-                    current_streams = (
-                        self._capture_engine.describe_aggregate_input_streams(
-                            self._aggregate_device_id
-                        )
-                    )
+                    change = self._aggregate_change()
                 except BaseException as exc:
                     errors.append(
                         _translate_exception(
@@ -1339,14 +1384,8 @@ class _CaptureCore:
                         )
                     )
                 else:
-                    if current_streams != self._stream_formats:
-                        errors.append(
-                            RuntimeError(
-                                "Aggregate input streams changed during "
-                                f"capture (started as {self._stream_formats}, "
-                                f"now {current_streams})"
-                            )
-                        )
+                    if change:
+                        errors.append(RuntimeError(change))
             self._tap_check_due = False
 
             if native_recorder is not None:

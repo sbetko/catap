@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import gc
@@ -10,7 +11,8 @@ import threading
 import time
 import wave
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -19,6 +21,7 @@ import pytest
 import catap._capture_core as core_module
 import catap._capture_engine as capture_module
 import catap.cli as cli
+import catap.events as events_module
 from _fakes import CtrlC, FakeCaptureEngine, enqueue_audio
 from catap._capture_core import _anchor_output_paths
 from catap._multitrack import MultitrackAudioRecorder
@@ -29,7 +32,14 @@ from catap._native_coreaudio import (
     NativeCoreAudioRecorder,
     NativeCoreAudioRecorderStats,
 )
-from catap.bindings.tap import AudioTapNotFoundError
+from catap.bindings._coreaudio import (
+    _property_address,
+    _status_error,
+    kAudioHardwareUnknownPropertyError,
+    kAudioObjectPropertyScopeGlobal,
+)
+from catap.bindings.device import kAudioDevicePropertyNominalSampleRate
+from catap.bindings.tap import AudioTapNotFoundError, kAudioTapPropertyFormat
 from catap.drift import DriftCompensationQuality
 
 
@@ -921,30 +931,73 @@ def test_relative_output_paths_are_anchored_when_recording_starts(
     } == later_contents
 
 
+class _MicrophoneClockedEngine(FakeCaptureEngine):
+    """Mic and tap can report different rates on one aggregate clock."""
+
+    def __init__(self) -> None:
+        super().__init__(_stream_format(), track_count=2)
+        self.aggregate_sample_rate = 48_000.0
+        self.mic_format = _stream_format()
+        self.listeners: dict[tuple[int, int], Callable[..., int]] = {}
+        self.unsupported_selector: int | None = None
+        self.tap_read = threading.Event()
+
+    def describe_tap_stream(self, tap_id: int) -> capture_module._TapStreamFormat:
+        current = super().describe_tap_stream(tap_id)
+        self.tap_read.set()
+        return current
+
+    def describe_aggregate_input_streams(
+        self, device_id: int
+    ) -> list[capture_module._TapStreamFormat]:
+        return [self.mic_format, self.stream_format]
+
+    def notify(self, object_id: int, selector: int) -> None:
+        proc = self.listeners[object_id, selector]
+        assert proc(object_id, 1, ctypes.byref(_property_address(selector)), None) == 0
+
+
+_MicCapture = tuple[MultitrackAudioRecorder, _MicrophoneClockedEngine]
+
+
+@pytest.fixture
+def mic_capture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[_MicCapture]:
+    engine = _MicrophoneClockedEngine()
+
+    # Keep the real property dispatchers and replace only registration with HAL.
+    def add(obj: int, prop: int, proc: Callable[..., int], *args: int) -> None:
+        assert args == (kAudioObjectPropertyScopeGlobal, 0)
+        if prop == engine.unsupported_selector:
+            raise _status_error("unsupported", kAudioHardwareUnknownPropertyError)
+        engine.listeners[obj, prop] = proc
+
+    def remove(obj: int, prop: int, proc: Callable[..., int], *args: int) -> None:
+        assert engine.listeners.pop((obj, prop)) is proc
+
+    monkeypatch.setattr(events_module, "_add_property_listener", add)
+    monkeypatch.setattr(events_module, "_remove_property_listener", remove)
+    recorder = MultitrackAudioRecorder(
+        [11], _paths(tmp_path, 2), input_device_uid="mic", input_stream_count=1
+    )
+    recorder._core._capture_engine = engine
+    yield recorder, engine
+    if recorder.is_recording or recorder.needs_cleanup:
+        with contextlib.suppress(RuntimeError, OSError):
+            recorder.stop()
+    assert not engine.listeners
+
+
 def test_tracks_use_the_aggregate_sample_rate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, mic_capture: _MicCapture
 ) -> None:
     # A 44.1 kHz microphone clocks the aggregate; the tap's stream still
     # reports its own 48 kHz, but its frames arrive at 44.1 kHz.
-    class _MicrophoneClockedEngine(FakeCaptureEngine):
-        def describe_aggregate_input_streams(
-            self,
-            device_id: int,
-        ) -> list[capture_module._TapStreamFormat]:
-            del device_id
-            return [_stream_format(44_100.0), _stream_format(48_000.0)]
-
-        def describe_aggregate_sample_rate(self, device_id: int) -> float:
-            del device_id
-            return 44_100.0
-
+    recorder, engine = mic_capture
     output_paths = _paths(tmp_path, 2)
-    recorder = _simulated_recorder(monkeypatch, output_paths)
-    recorder._core._capture_engine = _MicrophoneClockedEngine(
-        _stream_format(),
-        track_count=2,
-    )
+    engine.mic_format = _stream_format(44_100.0)
+    engine.aggregate_sample_rate = 44_100.0
 
     recorder.start()
     for worker in recorder._core._workers:
@@ -957,6 +1010,155 @@ def test_tracks_use_the_aggregate_sample_rate(
         with wave.open(str(path), "rb") as wav_file:
             assert wav_file.getframerate() == 44_100
             assert wav_file.getnframes() == 441
+
+
+@pytest.mark.parametrize(
+    ("object_id", "selector"),
+    [
+        pytest.param(55, kAudioDevicePropertyNominalSampleRate, id="aggregate"),
+        pytest.param(100, capture_module.kAudioStreamPropertyVirtualFormat, id="mic"),
+    ],
+)
+def test_transient_mic_rate_change_wakes_owner_and_keeps_both_tracks(
+    tmp_path: Path, mic_capture: _MicCapture, object_id: int, selector: int
+) -> None:
+    recorder, engine = mic_capture
+    outputs = _paths(tmp_path, 2)
+    for path in outputs:
+        path.write_bytes(b"previous recording")
+    recorder.start()
+    _give_each_track_one_frame(recorder)
+    engine.mic_format = _stream_format(44_100.0)
+    engine.aggregate_sample_rate = 44_100.0
+    engine.notify(object_id, selector)
+
+    assert recorder.wait_for_capture_failure(timeout=5)
+    assert recorder.is_recording
+    engine.mic_format = _stream_format()
+    engine.aggregate_sample_rate = 48_000.0
+    engine.notify(object_id, selector)
+
+    with pytest.raises(RuntimeError) as raised:
+        recorder.stop()
+    kept = _partial_paths(outputs)
+    assert str(raised.value) == (
+        "Aggregate sample rate changed during capture (48000 Hz to 44100 Hz). "
+        f"{_kept_in(kept)}"
+    )
+    assert recorder.capture_failed
+    assert not recorder.needs_cleanup
+    assert all(path.read_bytes() == b"previous recording" for path in outputs)
+    assert _saved_frames(kept) == [b"\x01\x00", b"\x02\x00"]
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["persistent", "transient"])
+def test_tap_only_rate_change_saves_at_the_unchanged_aggregate_rate(
+    tmp_path: Path, mic_capture: _MicCapture, restored: bool
+) -> None:
+    recorder, engine = mic_capture
+    recorder.start()
+    _give_each_track_one_frame(recorder)
+    # Both the tap and its aggregate stream advertise 44.1 kHz. The mic
+    # continues to clock both tracks at 48 kHz, even on a rate notification.
+    engine.tap_read.clear()
+    engine.stream_format = _stream_format(44_100.0)
+    engine.notify(11, kAudioTapPropertyFormat)
+    engine.notify(101, capture_module.kAudioStreamPropertyVirtualFormat)
+    engine.notify(55, kAudioDevicePropertyNominalSampleRate)
+    assert engine.tap_read.wait(timeout=5)
+    assert not recorder.capture_failed
+    if restored:
+        engine.stream_format = _stream_format()
+        engine.notify(11, kAudioTapPropertyFormat)
+    _give_each_track_one_frame(recorder)
+    recorder.stop()  # Drains the notifications and checks the final formats.
+
+    assert not recorder.capture_failed
+    outputs = _paths(tmp_path, 2)
+    assert sorted(tmp_path.iterdir()) == outputs
+    assert _saved_frames(outputs) == [b"\x01\x00" * 2, b"\x02\x00" * 2]
+    for path in outputs:
+        with wave.open(str(path), "rb") as wav_file:
+            assert wav_file.getframerate() == 48_000
+
+
+@pytest.mark.parametrize("stream", [0, 1], ids=["mic-rate", "tap-layout"])
+def test_virtual_format_change_alone_wakes_owner(
+    mic_capture: _MicCapture, stream: int
+) -> None:
+    recorder, engine = mic_capture
+    recorder.start()
+    if stream == 0:
+        engine.mic_format = _stream_format(44_100.0)
+    else:
+        # A rate change cannot mask a change to how the same bytes decode.
+        engine.stream_format = replace(_stream_format(44_100.0), is_big_endian=True)
+    engine.notify(100 + stream, capture_module.kAudioStreamPropertyVirtualFormat)
+    assert recorder.wait_for_capture_failure(timeout=5)
+    engine.mic_format = engine.stream_format = _stream_format()
+    with pytest.raises(
+        RuntimeError, match=f"Aggregate input stream {stream} format changed"
+    ):
+        recorder.stop()
+
+
+def test_unavailable_clock_listener_leaves_stream_listeners_active(
+    mic_capture: _MicCapture,
+) -> None:
+    recorder, engine = mic_capture
+    engine.unsupported_selector = kAudioDevicePropertyNominalSampleRate
+    recorder.start()
+    assert (11, kAudioTapPropertyFormat) in engine.listeners
+    engine.aggregate_sample_rate = 44_100.0
+    engine.notify(100, capture_module.kAudioStreamPropertyVirtualFormat)
+    assert recorder.wait_for_capture_failure(timeout=5)
+    with pytest.raises(RuntimeError, match="Aggregate sample rate changed"):
+        recorder.stop()
+
+
+def test_rate_change_before_listener_registration_fails_start_cleanly(
+    mic_capture: _MicCapture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, engine = mic_capture
+    rates = iter([48_000.0, 44_100.0])
+    monkeypatch.setattr(
+        engine, "describe_aggregate_sample_rate", lambda device: next(rates)
+    )
+    with pytest.raises(RuntimeError, match="Aggregate sample rate changed"):
+        recorder.start()
+    assert not recorder.capture_failed
+    assert not recorder.needs_cleanup
+    assert not engine.listeners
+    assert not list(tmp_path.iterdir())
+
+
+def test_stop_detects_a_rate_change_without_a_notification(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    recorder, engine = _start_with_one_frame_per_track(monkeypatch, outputs)
+    engine.aggregate_sample_rate = 44_100.0
+    with pytest.raises(RuntimeError, match="Aggregate sample rate changed"):
+        recorder.stop()
+    assert _saved_frames(_partial_paths(outputs)) == [b"\x01\x00", b"\x02\x00"]
+
+
+def test_notification_during_failed_start_leaves_no_capture_failure(
+    mic_capture: _MicCapture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, engine = mic_capture
+
+    def fail_start(session: capture_module._TapCaptureSession) -> None:
+        engine.aggregate_sample_rate = 44_100.0
+        engine.notify(55, kAudioDevicePropertyNominalSampleRate)
+        assert recorder.wait_for_capture_failure(timeout=5)
+        raise OSError("device start failed")
+
+    monkeypatch.setattr(engine, "start", fail_start)
+    with pytest.raises(OSError, match="device start failed"):
+        recorder.start()
+    assert not recorder.capture_failed
+    assert not recorder.needs_cleanup
 
 
 def test_tracks_share_one_anchor_when_directory_changes_between_workers(
@@ -2605,8 +2807,8 @@ def test_stop_keeps_every_track_when_the_aggregate_layout_changed(
     output_paths = _paths(tmp_path, 2)
     recorder, engine = _start_with_one_frame_per_track(monkeypatch, output_paths)
     kept_paths = _partial_paths(output_paths)
-    # An input device track has no tap to watch, so only the aggregate shows
-    # that its format changed.
+    # Only the aggregate stream shows that its format changed. With no
+    # hardware clock, a tap's rate still matters.
     monkeypatch.setattr(
         engine,
         "describe_aggregate_input_streams",
@@ -2615,8 +2817,8 @@ def test_stop_keeps_every_track_when_the_aggregate_layout_changed(
 
     with pytest.raises(
         RuntimeError,
-        match=r"^Aggregate input streams changed during capture \(started as .*, "
-        r"now .*\)\. The recorded",
+        match=r"^Aggregate input stream 1 format changed during capture "
+        r"\(48000 Hz to 44100 Hz\)\. The recorded",
     ) as raised:
         recorder.stop()
 
