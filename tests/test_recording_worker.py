@@ -289,6 +289,19 @@ def test_worker_start_rejects_directory_output_path(tmp_path) -> None:
     assert list(tmp_path.iterdir()) == [output_path]
 
 
+@pytest.mark.parametrize("both", [False, True], ids=["no-output", "two-outputs"])
+def test_worker_requires_one_destination(tmp_path: Path, both: bool) -> None:
+    worker = _make_worker()
+    config = _make_worker_config(
+        output_path=tmp_path / "recording.wav" if both else None,
+        on_buffer=(lambda _: None) if both else None,
+    )
+    with pytest.raises(ValueError, match="exactly one output"):
+        worker.start(config)
+    assert not worker.needs_cleanup
+    assert not list(tmp_path.iterdir())
+
+
 def test_worker_rejects_double_start(tmp_path) -> None:
     worker = _make_worker()
     config = _make_worker_config(output_path=tmp_path / "recording.wav")
