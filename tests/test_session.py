@@ -813,6 +813,28 @@ def test_needs_cleanup_tracks_failed_tap_destroy(
     assert session.tap_id is None
 
 
+def test_late_close_cannot_wait_for_a_suspended_tap_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    app = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    session = session_module.record_process(app, "take.wav")
+    session.start()
+    # The exit hook has already saved the take. An update still holds
+    # the lock when a late finalizer tries to release the tap.
+    backend.created_recorders[0].stop()
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(session_module, "is_finalizing", lambda: True)
+        with session._tap_lock:
+            closed = pool.submit(session.close)
+            with pytest.raises(RuntimeError, match="interpreter finalization"):
+                closed.result(timeout=3)
+        assert not backend.destroyed_tap_ids
+    session.close()
+    assert backend.destroyed_tap_ids == [77]
+
+
 def test_needs_cleanup_is_false_while_recording_holds_resources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

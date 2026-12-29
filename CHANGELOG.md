@@ -54,8 +54,9 @@ All notable changes to this project will be documented in this file.
   now raises `ValueError` instead of recording every app on the device.
   Omit `include` to record the device mix, including in wrappers that
   pass only an `exclude` list.
-- Closing a recorder during late interpreter finalization no longer waits
-  for suspended audio threads or for a helper that cannot run on CPython 3.11.
+- Closing a recorder or session during late interpreter finalization no
+  longer waits for suspended audio threads, a pending tap update or a
+  helper that cannot run on CPython 3.11.
 - Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
   unstarted thread holding the recorder in memory. On CPython 3.14, this
   also fixes a hang in `start()`, `stop()`, or `close()`.

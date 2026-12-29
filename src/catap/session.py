@@ -6,6 +6,7 @@ import math
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from sys import is_finalizing
 from typing import Self
 
 from catap._recording_support import (
@@ -912,8 +913,11 @@ class RecordingSession:
 
         self._change_tap(self._tap_owner, change)
 
-    def _destroy_tap(self) -> OSError | None:
+    def _destroy_tap(self) -> OSError | RuntimeError | None:
         """Destroy the active tap, if any, and return any cleanup error."""
+        # Only the finalizing thread can still run Python and release locks.
+        if is_finalizing() and self._tap_lock.locked():
+            return RuntimeError("Tap update suspended during interpreter finalization")
         with self._tap_lock:
             if self._tap_id is not None and self._owns_tap:
                 try:

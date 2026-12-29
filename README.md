@@ -283,9 +283,9 @@ cannot leave Python holding a reference to the recorder or
 If Python cannot start a helper, the call runs on the main thread and
 Ctrl-C can interrupt it partway. This can happen at the process thread
 limit or in exit handlers on Python 3.12.0 through 3.12.2. During late
-interpreter finalization, an idle recorder closes on the calling thread.
-A call that would need a suspended helper or a live recording's audio
-threads raises `RuntimeError`.
+interpreter finalization, an idle recorder can still close on the calling
+thread. Stopping a recorder, retrying its cleanup or waiting for a
+suspended helper or tap update raises `RuntimeError`.
 Close recordings explicitly. By the time a destructor runs, Python may
 have unloaded the modules it needs.
 

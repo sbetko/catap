@@ -1356,11 +1356,11 @@ class _CaptureCore:
         self._outer_shield.finish(self._stop)
 
     def _stop(self) -> None:
-        # The exit hook normally runs earlier. If it never reached this
-        # recording, a late finalizer cannot join the frozen audio threads.
+        # The exit hook normally runs earlier. During late finalization,
+        # stopping or retrying cleanup can block on suspended audio threads.
         if is_finalizing():
             raise _LifecycleBusyError(
-                "Too late to stop a live recording during interpreter finalization"
+                "Too late to stop or retry cleanup during interpreter finalization"
             )
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
