@@ -373,8 +373,7 @@ class _AudioWorker:
                     elif wav_file is not None:
                         try:
                             if state.pcm_converter is not None:
-                                state.pcm_converter.convert(chunk.data)
-                                output_data = state.pcm_converter.output_view()
+                                output_data = state.pcm_converter.convert(chunk.data)
                             else:
                                 output_data = chunk.data
                             wav_file.writeframesraw(output_data)

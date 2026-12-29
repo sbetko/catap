@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-from typing import Any
 
 _AudioToolbox = ctypes.cdll.LoadLibrary(
     "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox"
@@ -32,8 +31,6 @@ kAudioFormatFlagIsBigEndian = 1 << 1
 kAudioFormatFlagIsSignedInteger = 1 << 2
 kAudioFormatFlagIsPacked = 1 << 3
 kAudioFormatFlagIsNonInterleaved = 1 << 5
-
-_EMPTY_VIEW = memoryview(b"")
 
 _AudioConverterNew = _AudioToolbox.AudioConverterNew
 _AudioConverterNew.argtypes = [
@@ -90,21 +87,6 @@ def make_linear_pcm_asbd(
     )
 
 
-def _coerce_input_buffer(data: Any, byte_count: int) -> Any:
-    """Return a ctypes-friendly buffer for ``AudioConverter``.
-
-    ctypes arrays pass through untouched; bytes/bytearray/memoryview are copied
-    into a fresh ``c_char`` array the caller's local holds alive for the C call.
-    """
-    if isinstance(data, bytes):
-        return (ctypes.c_char * byte_count).from_buffer_copy(data[:byte_count])
-    if isinstance(data, bytearray):
-        return (ctypes.c_char * byte_count).from_buffer_copy(bytes(data[:byte_count]))
-    if isinstance(data, memoryview):
-        return (ctypes.c_char * byte_count).from_buffer_copy(data[:byte_count])
-    return data
-
-
 class PcmAudioConverter:
     """Reusable AudioConverter for fixed-ratio PCM conversions."""
 
@@ -126,56 +108,37 @@ class PcmAudioConverter:
         )
         self._source_bytes_per_frame = max(1, source_format.mBytesPerFrame)
         self._destination_bytes_per_frame = max(1, destination_format.mBytesPerFrame)
-        self._output_capacity = 0
         self._output_buffer: ctypes.Array[ctypes.c_ubyte] | None = None
-        self._last_output_size = 0
 
-    def _ensure_output_capacity(self, needed: int) -> ctypes.Array[ctypes.c_ubyte]:
-        if self._output_buffer is None or needed > self._output_capacity:
-            self._output_buffer = (ctypes.c_ubyte * needed)()
-            self._output_capacity = needed
-        return self._output_buffer
+    def convert(self, data: bytes) -> memoryview:
+        """Return PCM for the WAV writer to consume before the next conversion."""
+        if type(data) is not bytes:
+            raise TypeError("Expected an immutable PCM chunk")
+        if not data:
+            return memoryview(b"")
 
-    def convert(self, data: Any, size: int | None = None) -> int:
-        """Convert one buffer and retain the result in an internal output buffer."""
-        byte_count = len(data) if size is None else size
-        if byte_count <= 0:
-            self._last_output_size = 0
-            return 0
+        byte_count = len(data)
+        frames = byte_count // self._source_bytes_per_frame
+        expected = frames * self._destination_bytes_per_frame
+        if self._output_buffer is None or len(self._output_buffer) < expected:
+            self._output_buffer = (ctypes.c_ubyte * expected)()
 
-        input_frames = byte_count // self._source_bytes_per_frame
-        output_capacity = input_frames * self._destination_bytes_per_frame
-        output_buffer = self._ensure_output_capacity(output_capacity)
         # AudioConverter reads a const pointer with an explicit byte count.
         # ctypes can pass the entire immutable chunk directly, including zeros.
-        if size is None and type(data) is bytes:
-            input_buffer = data
-        else:
-            input_buffer = _coerce_input_buffer(data, byte_count)
-        output_size = ctypes.c_uint32(output_capacity)
-
+        size = ctypes.c_uint32(expected)
         _check_status(
             _AudioConverterConvertBuffer(
                 self._converter,
                 byte_count,
-                input_buffer,
-                output_size,
-                output_buffer,
+                data,
+                size,
+                self._output_buffer,
             ),
             "Failed to convert PCM buffer",
         )
-        self._last_output_size = output_size.value
-        return self._last_output_size
-
-    def output_view(self) -> memoryview:
-        """Return a zero-copy view of the most recent conversion output."""
-        if self._output_buffer is None or self._last_output_size == 0:
-            return _EMPTY_VIEW
-        return memoryview(self._output_buffer)[: self._last_output_size]
-
-    def output_bytes(self) -> bytes:
-        """Return the most recent conversion output as an owned bytes object."""
-        return self.output_view().tobytes()
+        if size.value != expected:
+            raise OSError(f"PCM conversion wrote {size.value} of {expected} bytes")
+        return memoryview(self._output_buffer)[:expected]
 
     def close(self) -> None:
         """Dispose the underlying converter."""

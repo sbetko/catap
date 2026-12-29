@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- If AudioToolbox reports an unexpected byte count after converting a
+  buffer, the WAV recording now fails and preserves the previous file.
 - A recording session now refuses to start when a newly created tap is
   missing a requested process exclusion. This can happen if an excluded
   app has quit since the session was built. Create a fresh session after
