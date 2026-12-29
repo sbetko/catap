@@ -31,12 +31,13 @@ buffers, so budget for up to twice that many pending buffers per track in
 Python when using both outputs. The limit excludes audio retained by your
 own code.
 
-The drain never waits for a queue to make room. It reserves a slot on every
-WAV track before delivering a group to any writer. It does the same for
-callbacks, independently. An overflow fails the capture and skips that group
-for the affected output. The other output can keep up. If the native ring
-fills, both outputs miss the group. Python code that holds the GIL too long
-can still starve the entire drain on builds with the GIL enabled.
+The drain never waits for a queue to make room. It checks for room on
+every WAV track before delivering a group to any writer. Only the drain
+can add audio to these queues. It checks the callback queues independently.
+An overflow fails the capture and skips that group for the affected output.
+The other output can keep up. If the native ring fills, both outputs miss
+the group. Python code that holds the GIL too long can still starve the
+entire drain on builds with the GIL enabled.
 
 The native dylib is required for recording. If it is missing or has an
 incompatible ABI version, recording fails at startup.

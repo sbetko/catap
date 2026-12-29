@@ -120,9 +120,9 @@ def enqueue_audio(
 
     Returns False when the worker's queue was full and the buffer was dropped.
     """
-    if not worker.try_reserve_audio_slot():
+    if not worker.has_room():
         return False
-    worker.enqueue_reserved(
+    worker.enqueue(
         NativeAudioChunk(data, num_frames, input_sample_time, worker.track_index)
     )
     return True

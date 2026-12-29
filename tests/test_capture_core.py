@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -469,18 +470,21 @@ def test_slow_callback_cannot_drop_wav_groups(
             assert wav.readframes(3) == f"{track}1{track}2{track}3".encode()
 
 
-def test_callback_enqueue_failure_keeps_wavs_and_returns_unused_slots(
+def test_callback_enqueue_failure_keeps_wavs_and_leaves_slots_free(
     build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     rig = build(on_track_buffer=lambda *_: None, max_pending_buffers=1)
     rig.core.start()
     first, second = rig.core._callbacks.workers
     failure = MemoryError("queue allocation failed")
-    monkeypatch.setattr(first, "enqueue_reserved", _raise(failure))
-    rig.native.deliver([b"01", b"11"])
-    assert rig.core.wait_for_capture_failure(timeout=5)
-    assert second.try_reserve_audio_slot()
-    second.cancel_reserved_audio_slot()
+    assert first._state is not None
+    queue = SimpleNamespace(get=first._state.work_queue.get, put=_raise(failure))
+    with monkeypatch.context() as patch:
+        patch.setattr(first._state, "work_queue", queue)
+        rig.native.deliver([b"01", b"11"])
+        assert rig.core.wait_for_capture_failure(timeout=5)
+    assert first.has_room()
+    assert second.has_room()
 
     with pytest.raises(RuntimeError, match="queue allocation failed") as error:
         rig.core.stop()
