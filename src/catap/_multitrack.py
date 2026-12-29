@@ -281,7 +281,11 @@ class MultitrackAudioRecorder:
         return self._core.max_pending_buffers
 
     def close(self) -> None:
-        """Stop if needed and release resources. Idempotent."""
+        """Stop if needed and release resources.
+
+        Repeated calls are safe. An overlapping start, stop or close can
+        raise RuntimeError.
+        """
         self._core.close()
 
     def __enter__(self) -> MultitrackAudioRecorder:

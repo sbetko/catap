@@ -770,7 +770,8 @@ class RecordingSession:
         """
         Close the session and release any active resources.
 
-        This method is idempotent.
+        Repeated calls are safe. An overlapping start, stop or close can
+        raise RuntimeError.
         """
         self._shield.run(self._shutdown)
 
@@ -1324,7 +1325,11 @@ class MultitrackRecordingSession:
         self._shutdown()
 
     def close(self) -> None:
-        """Close the session and release any active resources. Idempotent."""
+        """Close the session and release any active resources.
+
+        Repeated calls are safe. An overlapping start, stop or close can
+        raise RuntimeError.
+        """
         self._shield.run(self._shutdown)
 
     def _shutdown(self) -> None:

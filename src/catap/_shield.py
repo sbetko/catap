@@ -148,52 +148,21 @@ def _start_registered_thread(job: _Job) -> bool:
     error = result.get()
     if error is None:
         return True
+    if isinstance(error, RuntimeError):
+        return False
     try:
-        if isinstance(error, RuntimeError):
-            if error.__context__ is None:
-                return False
-            raise error.__context__ from None
         raise error
     finally:
         del error  # Break the reference cycle through this frame.
 
 
-def _start_helper_thread(job: _Job, *, fallback: bool = True) -> None:
-    """Start a helper. Never run abandoned cleanup inline on a second Ctrl-C."""
-    # No thread could start: either the process is at its thread limit, or
-    # Python 3.12.0-3.12.2 is exiting (when the exit hook's fallback calls
-    # stop() on the main thread). Running the job here leaves it open to
-    # Ctrl-C, as noted in the README.
-    if not _start_registered_thread(job) and fallback:
+def _run_on_helper_thread(job: _Job) -> None:
+    """Start or resume waiting for a job, even after an interrupted launch."""
+    if not job._claim and not _start_registered_thread(job):
+        # At a thread limit we may have to run inline. As noted in the
+        # README, Ctrl-C can interrupt this path.
         job.run(inline=True)
-
-
-def _run_on_helper_thread(
-    job: _Job, interrupt: BaseException | None
-) -> BaseException | None:
-    """Run ``job`` on a helper thread and wait until it finishes.
-
-    If ``interrupt`` is already set, any new exception interrupting the wait
-    propagates immediately while the helper thread finishes ``job`` in the
-    background. Otherwise, the first interrupting exception is captured and
-    returned, and only a second one propagates immediately.
-    """
-    started = False
-    try:
-        while True:
-            try:
-                if not started:
-                    _start_helper_thread(job)
-                    started = True
-                job.wait()
-                return interrupt
-            except BaseException as exc:
-                if interrupt is not None:
-                    raise
-                interrupt = exc
-    finally:
-        # Break the reference cycle between interrupt's traceback and this frame.
-        del interrupt
+    job.wait()
 
 
 class _Call:
@@ -227,7 +196,8 @@ class _LifecycleShield:
                     return
         # Both interrupts may precede a helper's first instruction or
         # follow its last. Any late helper competes for the same job.
-        _start_helper_thread(cleanup, fallback=False)
+        # Never run cleanup inline on a second Ctrl-C.
+        _start_registered_thread(cleanup)
 
     def finish(self, work: Callable[[], object], call: _Call | None = None) -> None:
         """Wait for the current call before required timer or exit cleanup.
@@ -271,6 +241,7 @@ class _LifecycleShield:
             main = False
         claim = self._caller
         owner = finish_pending or _Call()
+        interrupt = None
         try:
             # Do not wait behind stop(), which can itself be joining the
             # caller. A single setdefault on a literal key claims the call
@@ -285,16 +256,22 @@ class _LifecycleShield:
                 claim = self._caller
 
             previous = self._abandoned
-            interrupt = None
             if previous is not None and not previous.finished:
                 if main:
-                    interrupt = _run_on_helper_thread(previous, None)
+                    try:
+                        _run_on_helper_thread(previous)
+                    except BaseException as exc:
+                        _run_on_helper_thread(previous)
+                        if undo is not None:
+                            # This start was canceled before it owned any resources.
+                            raise
+                        interrupt = exc
                 elif finish_pending is not None:
                     previous.run(inline=True)
                     previous.wait()
                 elif not previous._claim:
                     # Retry a failed launch without risking a self-join.
-                    _start_helper_thread(previous, fallback=False)
+                    _start_registered_thread(previous)
                 if not previous.finished:
                     raise _LifecycleBusyError(self._busy)
             self._abandoned = None
@@ -313,11 +290,19 @@ class _LifecycleShield:
             # still finish the interrupted operation before moving on.
             self._abandoned = _Job(partial(_settle, job, rollback), report=True)
             try:
-                interrupt = _run_on_helper_thread(job, interrupt)
+                # Protect the call itself. A signal on entry to the helper
+                # must not look like a second interrupt and abandon a stop.
+                try:
+                    _run_on_helper_thread(job)
+                except BaseException as exc:
+                    if interrupt is not None:
+                        raise
+                    interrupt = exc
+                    _run_on_helper_thread(job)
                 result = job
                 if interrupt is not None:
                     if job.error is None and rollback is not None:
-                        _run_on_helper_thread(rollback, interrupt)
+                        _run_on_helper_thread(rollback)
                         result = rollback
                     if result.error is not None:
                         _add_secondary_failure(
@@ -343,7 +328,9 @@ class _LifecycleShield:
                     raise error
                 owner.accepted = True
             finally:
-                del error, interrupt
+                del error
         finally:
             if claim and claim["owner"] is owner:
                 self._caller = {}
+            # Break the traceback cycle even if a second Ctrl-C escaped.
+            del interrupt
