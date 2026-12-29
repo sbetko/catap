@@ -324,6 +324,10 @@ A clock reset also counts, so a jump alone cannot tell you how many frames
 are missing. A missing timestamp breaks the comparison. Zero means no jumps
 were observed. The count resets on the next capture.
 
+Core Audio can send buffers of zeros during an output switch while sample
+times keep advancing normally. For a continuous recording, choose your
+output before you start and keep it connected throughout the take.
+
 ### Capture variants
 
 For process mixes and system audio, pass `mono=True` for mono or
