@@ -1400,14 +1400,16 @@ def _record_for(
         raise ValueError("duration must be greater than 0")
 
     recorder: _RecorderLike | _MultitrackRecorderLike | None = None
+    start_call: _Call | None = None
     closer = _LifecycleShield()
     cleanup = _Call()
     closing = False
 
     def start() -> None:
-        nonlocal recorder
+        nonlocal recorder, start_call
         session._start()
         recorder = session._recorder
+        start_call = session._shield.current
 
     def close() -> None:
         # Another thread can stop the session and start a new recording
@@ -1420,15 +1422,17 @@ def _record_for(
         closing = True
         session._shield.finish(close, cleanup)
 
-    session._shield.run(start, undo=session._stop)
     try:
+        session._shield.run(start, undo=session._stop)
         assert recorder is not None
         recorder.wait_for_capture_failure(duration)
         closer.run(finish)
     except BaseException as exc:
-        # Also cover an interrupt after the wait but before the cleanup
-        # helper starts. Never retry a stop that ran or is still running
-        # after a second Ctrl-C.
+        # A signal can arrive as the start call returns. Until this exact
+        # start is accepted, its shield is responsible for rollback.
+        if start_call is None or not start_call.accepted:
+            raise
+        # Never retry a stop that ran or is still running after a second Ctrl-C.
         if closing or closer._abandoned is not None:
             raise
         try:

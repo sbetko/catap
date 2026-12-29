@@ -23,6 +23,8 @@ All notable changes to this project will be documented in this file.
   To keep each timer tied to its recording, `record_for()` no longer calls
   session subclass overrides of `start()`, `wait_for_capture_failure()` or
   `close()`.
+- `record_for()` now closes its own take if Ctrl-C arrives after startup
+  and before it begins waiting.
 - Fixed a canceled start replacing an existing WAV or discarding a later
   take when Ctrl-C was pressed twice. A file can now be saved only after
   the outermost start has succeeded.
