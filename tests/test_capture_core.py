@@ -1357,14 +1357,17 @@ def test_undone_start_leaves_no_files_even_if_its_cleanup_is_retried(
     assert _names(tmp_path) == [f"track-{index}.wav" for index in range(len(formats))]
 
 
+@pytest.mark.parametrize("position", [0, 513, 1023])
 def test_each_track_is_silent_until_it_delivers_a_nonzero_sample(
-    build: _Build,
+    build: _Build, position: int
 ) -> None:
     rig = build()
     rig.core.start()
     assert rig.core.track_captured_only_silence == (True, True)
 
-    rig.native.deliver([b"\x00\x00", b"\x01\x00"])
+    signal = bytearray(1024)
+    signal[position] = 1
+    rig.native.deliver([bytes(1024), bytes(signal)], frame_count=512)
     _wait_until(lambda: rig.core.track_captured_only_silence == (True, False))
 
     assert rig.core.captured_only_silence is False

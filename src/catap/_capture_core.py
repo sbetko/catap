@@ -730,7 +730,10 @@ class _CaptureCore:
         # tracks with no output path from the silence check.
         for worker in callbacks or writers:
             index = worker.track_index
-            if not self._track_has_audio[index] and group[index].data.strip(b"\x00"):
+            if self._track_has_audio[index]:
+                continue
+            data = group[index].data
+            if data.count(0) != len(data):
                 with self._stats_lock:
                     self._track_has_audio[index] = True
 
