@@ -110,24 +110,23 @@ def _stop_live_recorders_at_exit() -> None:
     global _exit_stop_begun
     with _EXIT_STOP_LOCK:
         _exit_stop_begun = True
-        recorders = [
-            recorder for recorder in _EXIT_STOP_RECORDERS if _is_live(recorder)
-        ]
 
-    if recorders:
-        # Ctrl-C while launching or joining the stop workers would let the
-        # interpreter tear them down before they can finish the files.
+    if _EXIT_STOP_RECORDERS:
+        # Registration is closed. Give the scan the same Ctrl-C
+        # protection as launching and waiting for the stop workers.
         from catap._shield import _LifecycleShield
 
-        _LifecycleShield().run(lambda: _finish_at_exit(recorders))
+        _LifecycleShield().run(_finish_at_exit)
     else:
-        _finish_at_exit(recorders)
+        _finish_at_exit()
 
 
-def _finish_at_exit(recorders: Sequence[_ExitStoppable]) -> None:
+def _finish_at_exit() -> None:
     threads: list[threading.Thread] = []
     unthreaded: list[_ExitStoppable] = []
-    for recorder in recorders:
+    for recorder in list(_EXIT_STOP_RECORDERS):
+        if not _is_live(recorder):
+            continue
         thread = threading.Thread(
             target=_stop_recorder_at_exit,
             args=(recorder,),

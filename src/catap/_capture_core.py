@@ -25,6 +25,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from sys import is_finalizing
 from typing import Literal
 
 from catap._capture_engine import (
@@ -1352,6 +1353,12 @@ class _CaptureCore:
         self._outer_shield.finish(self._stop)
 
     def _stop(self) -> None:
+        # The exit hook normally runs earlier. If it never reached this
+        # recording, a late finalizer cannot join the frozen audio threads.
+        if is_finalizing():
+            raise _LifecycleBusyError(
+                "Too late to stop a live recording during interpreter finalization"
+            )
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
                 raise _NotRecordingError("Not recording")

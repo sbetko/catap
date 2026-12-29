@@ -280,7 +280,8 @@ If Python cannot start a helper, the call runs on the main thread and
 Ctrl-C can interrupt it partway. This can happen at the process thread
 limit or in exit handlers on Python 3.12.0 through 3.12.2. During late
 interpreter finalization, an idle recorder closes on the calling thread.
-A call that would have to wait for a suspended helper raises `RuntimeError`.
+A call that would need a suspended helper or a live recording's audio
+threads raises `RuntimeError`.
 Close recordings explicitly. By the time a destructor runs, Python may
 have unloaded the modules it needs.
 
@@ -397,9 +398,10 @@ current directory, pass `output_dir="."`. Empty strings raise `ValueError`.
   later `os.chdir()` does not change where the recording is saved.
 - **Forgotten `stop()`:** If the program exits while a recording is still
   running, `catap` stops it and saves the file during interpreter shutdown.
-  When Python can start threads, one Ctrl-C while the exit hook starts or
-  waits for its workers lets them finish within the shared 30-second limit.
-  Interrupting again can leave a partial file.
+  When Python can start threads, one Ctrl-C while the exit hook checks for
+  live recordings, starts its workers or waits for them lets the workers
+  finish within the shared 30-second limit. An interrupt before this check
+  begins or a second Ctrl-C can leave a partial file.
   Treat this as a safety net. Prefer `record_for()`, a `with` block, or
   `try`/`finally`.
 - **Killed process:** If the process is killed, the partial file stays on disk

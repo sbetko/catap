@@ -55,7 +55,7 @@ All notable changes to this project will be documented in this file.
   Omit `include` to record the device mix, including in wrappers that
   pass only an `exclude` list.
 - Closing a recorder during late interpreter finalization no longer waits
-  for a suspended helper or for a thread CPython 3.11 cannot start.
+  for suspended audio threads or for a helper that cannot run on CPython 3.11.
 - Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
   unstarted thread holding the recorder in memory. On CPython 3.14, this
   also fixes a hang in `start()`, `stop()`, or `close()`.
@@ -80,9 +80,10 @@ All notable changes to this project will be documented in this file.
 - Sessions and recorders expose `sample_time_discontinuities`. The CLI
   warns about jumps in the input sample clock, which can indicate gaps
   even when the recording finishes successfully.
-- A single Ctrl-C while the exit hook launches or waits for its stop
-  workers no longer aborts saving active recordings. In the fallback
-  without threads, an interrupted stop still lets other recorders finish.
+- When Python can start threads, a single Ctrl-C while the exit hook checks
+  for live recordings, starts stop workers or waits for them no longer
+  aborts the save. In the fallback without threads, an interrupted stop
+  still lets other recorders finish.
 - A thread waiting in `wait_for_capture_failure()` wakes when that capture
   ends, even on a clean stop. Restarting cannot change the result of an
   earlier wait. Interrupting a wait no longer risks blocking failure

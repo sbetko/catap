@@ -547,6 +547,21 @@ def test_interrupted_callback_join_preserves_finalized_wavs_for_retry(
             assert wav.readframes(1) == f"{i}1".encode()
 
 
+def test_late_close_cannot_join_frozen_audio_threads(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The exit hook was interrupted before it claimed the recording.
+    core = build().core
+    core.start()
+    with monkeypatch.context() as patch:
+        patch.setattr("catap._shield.is_finalizing", lambda: True)
+        patch.setattr(core_module, "is_finalizing", lambda: True)
+        with pytest.raises(RuntimeError, match="interpreter finalization"):
+            core.close()
+    assert core.is_recording
+    core.close()
+
+
 @_BOTH_RECORDERS
 def test_stop_reports_a_drain_that_failed(
     build: _Build,
