@@ -84,6 +84,15 @@ def test_exit_saves_recording_left_running(
     _assert_saved(result, tmp_path, ["recording.wav"], tracebacks=returncode)
 
 
+def test_close_after_exit_hook_finishes(tmp_path: Path) -> None:
+    result = _run_child("single", "late-close", tmp_path, exit_threads=True)
+
+    assert result.returncode == 0, result.stderr
+    if sys.version_info[:2] == (3, 11):
+        assert "closed during finalization" in result.stdout
+    _assert_saved(result, tmp_path, ["recording.wav"])
+
+
 def test_exit_saves_multitrack_recording_left_running(tmp_path: Path) -> None:
     result = _run_child("multitrack", "end", tmp_path)
 

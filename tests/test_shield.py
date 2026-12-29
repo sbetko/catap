@@ -16,6 +16,7 @@ import pytest
 
 import catap._shield as shield_module
 from _fakes import CtrlC
+from catap._recording_support import _LifecycleBusyError
 from catap._shield import _Job, _LifecycleShield
 
 _TIMEOUT_SECONDS = 5.0
@@ -472,6 +473,42 @@ def test_ctrl_c_inside_thread_start_runs_the_work_once(
 class _Unstartable(threading.Thread):
     def start(self) -> None:
         raise RuntimeError("can't create new thread at interpreter shutdown")
+
+
+def test_finalization_never_waits_for_a_new_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shield_module, "is_finalizing", lambda: True)
+    workers: list[threading.Thread] = []
+
+    _LifecycleShield().run(lambda: workers.append(threading.current_thread()))
+
+    assert workers == [threading.main_thread()]
+
+
+@pytest.mark.parametrize("timer", [False, True])
+def test_finalizer_cannot_wait_for_a_frozen_helper(
+    monkeypatch: pytest.MonkeyPatch, timer: bool
+) -> None:
+    monkeypatch.setattr(shield_module, "is_finalizing", lambda: True)
+    shield = _LifecycleShield()
+    if timer:
+        shield.current.interrupted = True
+        shield._caller["owner"] = shield.current
+    else:
+        pending = shield_module._Job(lambda: None, report=True)
+        pending._claim["owner"] = object()
+        shield._abandoned = pending
+
+    def unexpected_wait(*args: object) -> None:
+        pytest.fail("another Python thread cannot run this late")
+
+    monkeypatch.setattr(shield_module.time, "sleep", unexpected_wait)
+    monkeypatch.setattr(shield_module._Job, "wait", unexpected_wait)
+    with pytest.raises(_LifecycleBusyError):
+        shield.run(lambda: pytest.fail("cannot take over the recorder"))
+    with pytest.raises(_LifecycleBusyError):
+        shield.finish(lambda: pytest.fail("cannot finish another call"))
 
 
 def test_work_runs_on_the_main_thread_when_no_thread_can_start(

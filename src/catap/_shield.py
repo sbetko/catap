@@ -20,6 +20,7 @@ from collections.abc import Callable
 from contextvars import copy_context
 from functools import partial
 from queue import SimpleQueue
+from sys import is_finalizing
 
 from catap._recording_support import (
     _HELPER_THREAD_NAME,
@@ -261,6 +262,13 @@ class _LifecycleShield:
         if (message := self.worker_rejections.get(thread)) is not None:
             raise RuntimeError("Already recording" if undo is not None else message)
         main = thread is threading.main_thread()
+        if is_finalizing():
+            # Existing helpers can no longer run. CPython 3.11 can even
+            # accept a new thread without ever running its target.
+            pending = self._abandoned
+            if self._caller or (pending is not None and not pending.finished):
+                raise _LifecycleBusyError(self._busy)
+            main = False
         claim = self._caller
         owner = finish_pending or _Call()
         try:

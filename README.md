@@ -276,10 +276,13 @@ This protection runs the call on a helper thread while the main thread waits.
 A short-lived thread starts the helper so an interrupt during registration
 cannot leave Python holding a reference to the recorder or
 [deadlock the helper on CPython 3.14](https://github.com/python/cpython/issues/148874).
-If Python cannot start a required thread, the call falls back to the main thread
-and Ctrl-C can interrupt it partway. That happens if the process hits its
-thread limit, or during shutdown on Python 3.12.0 through 3.12.2, which
-cannot start new threads while exiting.
+If Python cannot start a helper, the call runs on the main thread and
+Ctrl-C can interrupt it partway. This can happen at the process thread
+limit or in exit handlers on Python 3.12.0 through 3.12.2. During late
+interpreter finalization, an idle recorder closes on the calling thread.
+A call that would have to wait for a suspended helper raises `RuntimeError`.
+Close recordings explicitly. By the time a destructor runs, Python may
+have unloaded the modules it needs.
 
 When you request both a WAV and a callback, they run on separate threads
 with separate queues. A slow callback can miss buffers while the WAV keeps

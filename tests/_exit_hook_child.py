@@ -10,6 +10,7 @@ KIND is ``single``, ``multitrack``, or ``pair`` (two single recorders).
 SCENARIO is:
 
 - ``end``: exit normally.
+- ``late-close``: leave a generator to close the recorder after exit handlers.
 - ``raise``: exit with an uncaught exception.
 - ``dropped``: drop every reference to the recorders, then exit.
 - ``failed-drain``: do the same after the drain thread exits on a bad timestamp.
@@ -36,8 +37,9 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 import catap._capture_core as core_module
@@ -252,6 +254,25 @@ def main(kind: str, scenario: str, output_dir: Path, frame_count: int) -> None:
             raise RuntimeError("the recorder worker never received the frames")
         time.sleep(0.001)
 
+    if scenario == "late-close":
+        # Keep the bound methods alive while module globals are cleared.
+        close, write, finalizing = recorders[0].close, os.write, sys.is_finalizing
+
+        def holding_recorder() -> Iterator[None]:
+            try:
+                yield
+            finally:
+                close()
+                if finalizing():
+                    write(1, b"closed during finalization\n")
+
+        holder = holding_recorder()
+        next(holder)
+        # Unloading a module closes the generator during finalization.
+        # A reference in __main__ can outlive catap itself on 3.13t.
+        module = ModuleType("_catap_late_close")
+        vars(module)["holder"] = holder
+        sys.modules[module.__name__] = module
     if scenario == "raise":
         raise RuntimeError("script failed before calling stop()")
     if scenario == "failed-drain":
