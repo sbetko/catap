@@ -248,6 +248,10 @@ when it exits, even if you called `stop()` earlier and started a new take
 on the same object. Wait for the block to end before reusing the session.
 Give concurrent recordings separate sessions and output paths.
 
+With `multiprocessing`, use [`spawn`](https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods)
+and create the session in the process that records. Avoid `fork()` while
+recording. A child can try to stop its parent's recording during cleanup.
+
 If two calls to `start()`, `stop()` or `close()` overlap, the second can
 raise `RuntimeError`. A timed recording closes only the take it started.
 If another thread stops it and starts a new one, the old timer leaves
