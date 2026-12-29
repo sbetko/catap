@@ -233,7 +233,7 @@ class NativeCoreAudioRecorder:
 
         self._library = load_native_coreaudio() if library is None else library
         self._handle = ctypes.c_void_p()
-        self._read_buffer = (ctypes.c_ubyte * slot_capacity)()
+        self._read_buffer = ctypes.create_string_buffer(slot_capacity)
         config = _RecorderConfig(
             slot_count=slot_count,
             slot_capacity=slot_capacity,
@@ -305,7 +305,7 @@ class NativeCoreAudioRecorder:
                 self._handle,
                 self._read_buffer,
                 len(self._read_buffer),
-                ctypes.byref(info),
+                info,
             )
         )
         if status == CATAP_STATUS_RING_EMPTY:
@@ -318,7 +318,8 @@ class NativeCoreAudioRecorder:
             else None
         )
         return NativeAudioChunk(
-            data=bytes(memoryview(self._read_buffer)[: info.byte_count]),
+            # Slicing a c_char array returns bytes, including embedded zeros.
+            data=self._read_buffer[: info.byte_count],  # ty: ignore[invalid-argument-type]
             frame_count=info.frame_count,
             input_sample_time=sample_time,
             buffer_index=info.buffer_index,

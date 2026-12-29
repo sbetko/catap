@@ -461,17 +461,16 @@ def test_native_recorder_io_proc_publishes_equal_frame_multibuffer_group(
         bytes_per_frame=[4, 2],
         library=native_library,
     ) as recorder:
-        input_data, keepalive = _audio_buffer_list_pointer(
-            (b"abcdefgh", 2),
-            (b"ijkl", 1),
-        )
+        # Include leading, interior and trailing zero bytes. Each chunk
+        # must own its bytes even after the next read reuses the buffer.
+        first = b"\0bcd\0fg\0"
+        second = b"i\0k\0"
+        input_data, keepalive = _audio_buffer_list_pointer((first, 2), (second, 1))
 
         assert _call_io_proc(native_library, recorder, input_data) == 0
         chunks = [recorder.read(), recorder.read()]
-        assert [chunk.data for chunk in chunks if chunk is not None] == [
-            b"abcdefgh",
-            b"ijkl",
-        ]
+        assert [chunk.data for chunk in chunks if chunk is not None] == [first, second]
+        assert all(chunk and isinstance(chunk.data, bytes) for chunk in chunks)
         assert [chunk.buffer_index for chunk in chunks if chunk is not None] == [
             0,
             1,
