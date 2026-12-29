@@ -20,6 +20,12 @@ def test_audio_converter_rounds_to_core_audio_pcm_contract() -> None:
     with PcmAudioConverter(source_format, destination_format) as converter:
         output_size = converter.convert(buffer, len(data))
         assert output_size == 8
-        samples = struct.unpack("<4h", converter.output_bytes())
+        expected = converter.output_bytes()
+        assert struct.unpack("<4h", expected) == (16384, -16384, 32767, -32768)
 
-    assert samples == (16384, -16384, 32767, -32768)
+        # The recorder hands over immutable bytes with embedded zeros.
+        for source in (data, bytearray(data), memoryview(data)):
+            assert converter.convert(source) == 8
+            assert converter.output_bytes() == expected
+        assert converter.convert(data, 8) == 4
+        assert converter.output_bytes() == expected[:4]

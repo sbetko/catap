@@ -146,7 +146,12 @@ class PcmAudioConverter:
         input_frames = byte_count // self._source_bytes_per_frame
         output_capacity = input_frames * self._destination_bytes_per_frame
         output_buffer = self._ensure_output_capacity(output_capacity)
-        input_buffer = _coerce_input_buffer(data, byte_count)
+        # AudioConverter reads a const pointer with an explicit byte count.
+        # ctypes can pass the entire immutable chunk directly, including zeros.
+        if size is None and type(data) is bytes:
+            input_buffer = data
+        else:
+            input_buffer = _coerce_input_buffer(data, byte_count)
         output_size = ctypes.c_uint32(output_capacity)
 
         _check_status(
@@ -154,7 +159,7 @@ class PcmAudioConverter:
                 self._converter,
                 byte_count,
                 input_buffer,
-                ctypes.byref(output_size),
+                output_size,
                 output_buffer,
             ),
             "Failed to convert PCM buffer",
