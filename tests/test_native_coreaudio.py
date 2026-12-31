@@ -319,7 +319,7 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
         "setup.py",
     ):
         shutil.copy2(project_root / filename, source_project / filename)
-    for directory in ("examples", "native", "scripts", "src"):
+    for directory in ("docs", "examples", "native", "scripts", "src"):
         shutil.copytree(
             project_root / directory,
             source_project / directory,
@@ -352,6 +352,8 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
     assert any(member.endswith("catap_coreaudio.c") for member in members)
     assert any(member.endswith("catap_coreaudio.h") for member in members)
     assert any(member.endswith("/examples/stream_pcm.py") for member in members)
+    for guide in (project_root / "docs").glob("*.md"):
+        assert any(member.endswith(f"/docs/{guide.name}") for member in members)
 
 
 def test_finalization_leaves_native_state_for_the_os(
