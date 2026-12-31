@@ -300,13 +300,14 @@ class _CaptureFailure:
 
     def finish(self) -> None:
         self._resolved = True
-        # A timeout or another publisher can claim the same waiter.
-        # Only the thread that removes it may release its lock.
-        while self._waiters:
+        # Use pop() even for the final empty check so it synchronizes
+        # with add() on free-threaded Python. Only the publisher that
+        # removes a waiter may release its lock.
+        while True:
             try:
                 wake = self._waiters.pop()
             except KeyError:
-                break
+                return
             wake.release()
 
     def wait(self, timeout: float | None) -> bool:

@@ -460,13 +460,13 @@ handled = False
 
 def slow_handler(signum, frame):
     global handled
-    time.sleep(0.1)
+    time.sleep(0.4)
     handled = True
 
 failure = _CaptureFailure()
 signal.signal(signal.SIGALRM, slow_handler)
 signal.setitimer(signal.ITIMER_REAL, 0.02)
-assert not failure.wait(0.05)
+assert not failure.wait(0.25)
 assert handled
 assert not failure._waiters
 """,
