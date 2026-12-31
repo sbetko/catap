@@ -121,8 +121,10 @@ All notable changes to this project will be documented in this file.
 - If a pipe breaks while the CLI announces a recording, it keeps any
   audio in partial files and leaves previous recordings untouched.
   Ctrl-C still saves the take if the pipe closes at the same time.
-- The CLI no longer risks hanging when Ctrl-C interrupts the watch command
-  as it starts waiting or interrupts an earlier Ctrl-C handler.
+- Fixed a deadlock when Ctrl-C interrupted a previous Ctrl-C handler
+  or the start of a wait in `catap watch`.
+- Fixed a separate race that could leave `catap watch` or a main-thread
+  `wait_for_capture_failure()` waiting for another event after Ctrl-C.
 - Fixed a canceled start replacing an existing WAV or discarding a later
   take when Ctrl-C was pressed twice. A recording can now replace a file only after startup
   succeeds.

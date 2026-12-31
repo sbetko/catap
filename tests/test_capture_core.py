@@ -375,6 +375,50 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
             rig.core.stop()
 
 
+@pytest.mark.parametrize("timeout", [None, 60.0])
+def test_failure_wait_rechecks_for_a_pending_interrupt(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, timeout: float | None
+) -> None:
+    core = build().core
+    waits = 0
+
+    class Wake(SimpleQueue[None]):
+        def get(self, block: bool = True, timeout: float | None = None) -> None:
+            nonlocal waits
+            assert timeout is not None
+            assert 0 < timeout <= 0.25
+            waits += 1
+            if waits > 1:
+                raise KeyboardInterrupt
+            super().get(block=False)  # Simulate an empty first interval.
+
+    monkeypatch.setattr(core_module, "SimpleQueue", Wake)
+    with pytest.raises(KeyboardInterrupt):
+        core.wait_for_capture_failure(timeout)
+    assert waits == 2
+    assert not core._capture_failure_event._waiters
+
+
+def test_interrupt_checks_keep_the_original_timeout(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = build().core
+    times = iter([10.0, 10.375])
+    waits: list[float | None] = []
+
+    class Wake(SimpleQueue[None]):
+        def get(self, block: bool = True, timeout: float | None = None) -> None:
+            waits.append(timeout)
+            super().get(block=False)
+
+    monkeypatch.setattr(core_module, "SimpleQueue", Wake)
+    monkeypatch.setattr(
+        "catap._recording_support.time", SimpleNamespace(monotonic=times.__next__)
+    )
+    assert not core.wait_for_capture_failure(0.5)
+    assert waits == [0.25, 0.125]
+
+
 def test_failure_poll_skips_registration_and_timeouts_unregister(
     build: _Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -56,6 +56,7 @@ from catap._recording_support import (
     _PublicationError,
     _translate_exception,
     _validate_distinct_output_paths,
+    _wait_interruptibly,
 )
 from catap._recording_worker import (
     _AudioWorker,
@@ -301,7 +302,7 @@ class _CaptureFailure:
         try:
             self._waiters[wake] = None
             if not self._resolved:
-                wake.get(timeout=timeout)
+                _wait_interruptibly(wake, timeout)
         except Empty:
             # A failure can be visible before its notification arrives.
             pass

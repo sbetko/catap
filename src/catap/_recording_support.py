@@ -13,6 +13,7 @@ import unicodedata
 import weakref
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Protocol, TypeAlias, TypeVar
 
 from catap.audio_buffer import AudioBuffer
@@ -174,6 +175,23 @@ atexit.register(_stop_live_recorders_at_exit)
 os.register_at_fork(
     after_in_child=lambda: atexit.unregister(_stop_live_recorders_at_exit)
 )
+
+
+def _wait_interruptibly(wake: SimpleQueue[None], timeout: float | None = None) -> None:
+    # A signal just before get() sleeps can remain pending until Python
+    # runs again. Give the main thread that opportunity even on a quiet
+    # watch or a long recording. A real notification still wakes it early.
+    interval = 0.25  # Four checks per second on an otherwise idle main thread.
+    if threading.current_thread() is threading.main_thread():
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while timeout is None or interval < timeout <= threading.TIMEOUT_MAX:
+            try:
+                wake.get(timeout=interval)
+                return
+            except Empty:
+                if deadline is not None:
+                    timeout = max(0.0, deadline - time.monotonic())
+    wake.get(timeout=timeout)
 
 
 def _caseless_key(text: str) -> str:

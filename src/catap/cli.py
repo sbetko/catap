@@ -33,7 +33,11 @@ from catap import (
     list_audio_taps,
     record_tap,
 )
-from catap._recording_support import _BackupCleanupError, _PublicationError
+from catap._recording_support import (
+    _BackupCleanupError,
+    _PublicationError,
+    _wait_interruptibly,
+)
 from catap.session import (
     build_bundle_tap_description,
     build_device_tap_description,
@@ -628,7 +632,7 @@ def _watch(
             return 1
 
         _print_line("Watching for Core Audio changes... (Ctrl-C to stop)")
-        stop.get()
+        _wait_interruptibly(stop)
         _print_line("\nStopping watch...")
         return 0
     finally:
