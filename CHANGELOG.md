@@ -4,15 +4,78 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- The reader now sleeps on a private Mach semaphore between buffers.
-  This reduces polling and can lower CPU use and delivery latency.
-  Very small buffers can cost more CPU. See the
-  [performance notes](docs/performance.md) for the real-time tradeoff.
+### Upgrading from 0.7.0
+
+- `catap record` now stops before recording if any requested exclusion
+  cannot be resolved. Previously, a missing app name, PID or audio object
+  ID produced a warning and the command recorded without that exclusion.
+  Scripts that listed optional exclusions must now omit absent processes.
+- An empty `include` in `record_device()` or `RecordingSession.from_device()`
+  now raises `ValueError` instead of recording every app on the device.
+  Omit `include` to record the device mix, including in wrappers that
+  pass only an `exclude` list.
+- Empty strings as Python output paths or directories now raise `ValueError`.
+  With a callback they could silently disable a WAV. An empty directory
+  string could cause files in the current folder to be replaced. Use
+  `None` to stream a track without saving it, or `"."` to select the
+  current directory.
+- Multitrack sessions now reject hard links to the same output file when
+  you build the session, before creating any taps. Startup rechecks paths
+  in case the files or current directory changed.
+- Fixed overlapping session starts leaving a hidden recording running,
+  and an earlier `record_for()` stopping a later take. Overlapping control
+  calls can raise `RuntimeError`. To keep each timer tied to its recording,
+  `record_for()` no longer calls session subclass overrides of `start()`,
+  `wait_for_capture_failure()` or `close()`.
 - The bundled native library now uses ABI version 4. If you set
   `CATAP_NATIVE_COREAUDIO_PATH`, rebuild the library from the same revision
   or unset the variable to use the bundled copy.
+
+### Recording and recovery
+
+- On a capture failure, `stop()` now keeps recorded audio beside the
+  requested output in a file like `meeting.wav.3f9a2c1b.partial`. Existing
+  output files stay in place. The error lists the retained paths and, for
+  multitrack recordings, their track numbers. Tracks with no audio leave
+  no file. If you record to scratch paths, delete the partial files when
+  you no longer need them.
+- Recordings now appear as `.partial` files as soon as capture starts.
+  Previously, a hidden `.tmp` file could appear empty after a crash.
+  If the process dies before the WAV header is complete, some readers
+  stop near 4 GiB. [Recover the complete frames with FFmpeg](docs/core-audio-notes.md#recovering-an-unfinished-wav).
+- If a multitrack save fails, `catap` now checks file identities before
+  restoring earlier recordings or deleting backups. It leaves uncertain
+  paths alone and reports them separately. Saving to a vacant path requires
+  exclusive rename or hard-link support on the destination filesystem.
+- The CLI now retries cleanup after a failed multitrack save. In Python,
+  check `needs_cleanup` and catch `OSError`. Save and backup cleanup errors
+  can now be subclasses of `OSError`. See [multitrack recovery](docs/reliability.md#recovering-a-failed-multitrack-save).
+- WAV writing and callbacks now have separate queues and threads when both
+  are requested. A slow callback can overflow its queue while the WAV keeps
+  all the audio. `stop()` reports the affected queue and keeps recorded
+  audio in partial files as with other capture failures.
 - If AudioToolbox reports an unexpected byte count after converting a
-  buffer, the WAV recording now fails and preserves the previous file.
+  buffer, the recording now fails without replacing an existing WAV.
+- If Core Audio fails to stop a device, the drain thread still sends
+  queued audio to the partial file and callbacks. It stops reading once
+  it has drained the backlog it saw at shutdown, even if the device
+  keeps sending audio. The recording still fails.
+- `needs_cleanup` no longer stays `True` when deleting an unused partial file
+  fails. The error is reported once.
+- Capture failures no longer end with `; discarding output`. `Failed to
+  finalize temporary WAV file` and `Failed to close temporary WAV file` are now
+  `Failed to finalize WAV file` and `Failed to close WAV file`, and `Failed to
+  discard temporary WAV file` is now `Failed to delete unused partial file`.
+
+### Audio sources and timing
+
+- Sessions and recorders expose `sample_time_discontinuities`. The CLI
+  warns about jumps in the input sample clock, which can indicate gaps
+  even when the recording finishes successfully.
+- A detected change in the aggregate sample rate or stream format now
+  fails a multitrack recording even if the format returns to normal
+  before `stop()`. If the microphone sets the clock, a resampled tap can
+  change its own rate without failing an otherwise unchanged recording.
 - A recording session now refuses to start when a newly created tap is
   missing a requested process exclusion. This can happen if an excluded
   app has quit since the session was built. Create a fresh session after
@@ -26,74 +89,15 @@ All notable changes to this project will be documented in this file.
 - Prevented a mute change and a process change from overwriting each other.
   Concurrent live tap changes on one session can now raise `RuntimeError`.
   A single Ctrl-C on the main thread lets an update finish before raising.
-- Fixed overlapping session starts leaving a hidden recording running,
-  and an earlier `record_for()` stopping a later take. Overlapping control
-  calls can now raise `RuntimeError` while the first is still in progress.
-  To keep each timer tied to its recording, `record_for()` no longer calls
-  session subclass overrides of `start()`, `wait_for_capture_failure()` or
-  `close()`.
-- `record_for()` now closes its own take if Ctrl-C arrives after startup
-  and before it begins waiting.
-- Fixed a canceled start replacing an existing WAV or discarding a later
-  take when Ctrl-C was pressed twice. A file can now be saved only after
-  the outermost start has succeeded.
-- If a second Ctrl-C interrupts `record_for()` while it saves, the next
-  control call on the main thread waits for that cleanup to finish.
-- Fixed a hang when the first Ctrl-C arrived just before the main thread
-  blocked and the second failed to interrupt a stuck `stop()`.
-- A callback that tries to stop its own session can no longer prevent the
-  owning thread from closing it at the end of a `with` block.
-- Fixed status queries raising `AttributeError` or `IndexError` while
-  another thread started a recording or recovered from a failed start.
-- Multitrack errors for a full native ring now report dropped groups and
-  frames per track, matching the units used for the WAV and callback
-  queues. Previously the error summed the frames across all tracks.
-- Empty strings as Python output paths or directories now raise `ValueError`.
-  With a callback they could silently disable a WAV. An empty directory
-  could replace files in the current folder. Use `None` to stream a track
-  without saving it, or `"."` to select the current directory.
-- Multitrack sessions now reject hard links to the same output file when
-  you build the session, before creating any taps. Startup rechecks paths
-  in case the files or current directory changed.
-- `catap record` now stops before recording if any requested exclusion
-  cannot be resolved. Previously, a missing app name, PID or audio object
-  ID produced a warning and the command recorded without that exclusion.
-  Scripts that listed optional exclusions must now omit absent processes.
-- An empty `include` in `record_device()` or `RecordingSession.from_device()`
-  now raises `ValueError` instead of recording every app on the device.
-  Omit `include` to record the device mix, including in wrappers that
-  pass only an `exclude` list.
-- Closing a recorder or session during late interpreter finalization no
-  longer waits for suspended audio threads, a pending tap update or a
-  helper that cannot run on CPython 3.11.
-- Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
-  unstarted thread holding the recorder in memory. On CPython 3.14, this
-  also fixes a hang in `start()`, `stop()`, or `close()`.
-- The CLI no longer risks hanging when Ctrl-C interrupts the watch command
-  as it starts waiting or interrupts an earlier Ctrl-C handler.
-- Ctrl-C during CLI startup no longer replaces an earlier recording with
-  a short or empty take. Once the CLI announces the recording, Ctrl-C
-  still stops and saves it.
-- If a pipe breaks while the CLI announces a recording, it keeps any
-  audio in partial files and leaves previous recordings untouched.
-  Ctrl-C still saves the take if the pipe closes at the same time.
-- Multitrack recording now signals a detected aggregate sample rate or
-  stream format change during capture, even if the format returns to normal
-  before `stop()`. A resampled tap changing only its own rate while a
-  hardware input clocks the recording no longer fails the capture.
+
+### Failure reporting
+
+- Multitrack errors for native drops now report groups and frames per
+  track. If the device is still running or the counts don't divide evenly
+  by the track count, the error reports totals across tracks.
 - A full native ring can now wake `wait_for_capture_failure()` even if
   audio keeps arriving faster than the drain thread can read it. Previously
   the thread checked for dropped or rejected buffers only after catching up.
-- If Core Audio fails to stop a device, the drain thread finishes the audio
-  queued when it sees the stop request. A device that keeps sending audio
-  can no longer keep that thread busy until the shutdown timeout.
-- Sessions and recorders expose `sample_time_discontinuities`. The CLI
-  warns about jumps in the input sample clock, which can indicate gaps
-  even when the recording finishes successfully.
-- When Python can start threads, a single Ctrl-C while the exit hook checks
-  for live recordings, starts stop workers or waits for them no longer
-  aborts the save. In the fallback without threads, an interrupted stop
-  still lets other recorders finish.
 - A thread waiting in `wait_for_capture_failure()` wakes when that capture
   ends, even on a clean stop. Restarting cannot change the result of an
   earlier wait. Interrupting a wait no longer risks blocking failure
@@ -101,45 +105,59 @@ All notable changes to this project will be documented in this file.
 - Calling `wait_for_capture_failure()` from the recording's own callback
   now raises `RuntimeError` if it would wait indefinitely. Check
   `capture_failed` there to avoid holding up `stop()`.
-- `stop()` no longer deletes the audio of a failed recording. When a capture
-  fails (dropped buffers, a vanished tap, a format change, a full disk, or an
-  exception in `on_buffer`), any recorded audio is kept beside the output path
-  in a partial file named like `meeting.wav.3f9a2c1b.partial`, and the error
-  ends with `The recorded audio was kept in <file>`. Multitrack recordings keep
-  every track that recorded audio and delete tracks with none. Existing output
-  files are left untouched. `catap` does not delete kept partial files later,
-  so programs that record to scratch paths may need to delete them after a
-  failure.
-- Recordings are now visible from the start under that `.partial` name instead
-  of a hidden `.tmp` file. A full disk or a killed process leaves a readable
-  file with the audio written so far. If the process was killed, FFmpeg reads
-  it to the end, while Core Audio and `soundfile` stop at 4 GiB. Previously,
-  it appeared empty.
-- WAV writing and callbacks now have separate queues and threads when both
-  are requested. A slow callback can overflow its queue while the WAV keeps
-  all the audio. `stop()` reports the affected queue and keeps recorded
-  audio in partial files as with other capture failures.
-- When the audio device can't be stopped, `stop()` now still drains audio
-  waiting in the native ring to the partial file and `on_buffer`. The recording
-  still fails.
-- When a second Ctrl-C abandons `stop()`, `close()`, or `start()` on its helper
-  thread and the process then exits, interpreter shutdown now waits up to 30
-  seconds in total for the helper thread to finish and print any error.
-  Previously, the error could be lost, and Python occasionally aborted.
-- `needs_cleanup` no longer stays `True` when deleting an unused partial file
-  fails. The error is reported once.
 - `capture_failed` now stays `False` after a failed `start()`. Previously it
   depended on how far `start()` got.
-- Capture failures no longer end with `; discarding output`. `Failed to
-  finalize temporary WAV file` and `Failed to close temporary WAV file` are now
-  `Failed to finalize WAV file` and `Failed to close WAV file`, and `Failed to
-  discard temporary WAV file` is now `Failed to delete unused partial file`.
+- Fixed status queries raising `AttributeError` or `IndexError` while
+  another thread started a recording or recovered from a failed start.
+
+### Interrupts and shutdown
+
+- Ctrl-C during CLI startup cancels the take and leaves previous files
+  alone. Once the CLI starts announcing a recording, Ctrl-C still stops
+  and saves it.
+- If a pipe breaks while the CLI announces a recording, it keeps any
+  audio in partial files and leaves previous recordings untouched.
+  Ctrl-C still saves the take if the pipe closes at the same time.
+- The CLI no longer risks hanging when Ctrl-C interrupts the watch command
+  as it starts waiting or interrupts an earlier Ctrl-C handler.
+- Fixed a canceled start replacing an existing WAV or discarding a later
+  take when Ctrl-C was pressed twice. A recording can now replace a file only after startup
+  succeeds.
+- `record_for()` now closes its own take if Ctrl-C arrives after startup
+  and before it begins waiting.
+- If a second Ctrl-C interrupts `record_for()` while it saves, the next
+  control call on the main thread waits for that cleanup to finish.
+- Fixed a hang when the first Ctrl-C arrived just before the main thread
+  blocked and the second failed to interrupt a stuck `stop()`.
+- A callback that tries to stop its own session can no longer prevent the
+  owning thread from closing it at the end of a `with` block.
+- Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
+  unstarted thread holding the recorder in memory. On CPython 3.14, this
+  also fixes a hang in `start()`, `stop()`, or `close()`.
+- When Python can start threads, the exit hook now defers the first
+  Ctrl-C while it checks for active recordings, starts workers and
+  waits for them. Without threads, the hook still tries to stop the
+  other recordings if Ctrl-C interrupts a stop.
+- If a second Ctrl-C interrupts the wait for `stop()`, `close()` or
+  `start()`, the exit hook now gives background cleanup up to 30 seconds
+  in total to finish and report any errors. Previously, an error could
+  be lost or Python could abort.
+- During late interpreter finalization, closing a recorder or session
+  no longer waits for suspended audio threads, helpers or tap updates.
+  CPython 3.11 could accept a new helper thread but never run it.
+
+### Performance
+
+- The native reader now waits for audio on a private Mach semaphore
+  instead of polling every millisecond. This can lower CPU use and
+  delivery latency. Very small buffers can cost more CPU. See the
+  [performance notes](docs/performance.md) for the tradeoffs.
 - Recording more than once in the same process uses less memory. In local
   testing, the native ring of a second float32 stereo recording took about
   4 MiB instead of 32 MiB at the default `max_pending_buffers`.
-- The IOProc no longer causes a page fault the first time it uses each slot of
-  the native ring for callbacks up to 512 frames in any format, or up to 2,048
-  frames in float32 stereo.
+- Before recording, `catap` touches enough memory in each ring slot for
+  at least 512 frames in every supported format, or 2,048 frames of
+  float32 stereo. This reduces page faults during capture.
 
 ## [0.7.0] - 2026-12-22
 
