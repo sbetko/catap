@@ -3,6 +3,7 @@
 #include "catap_coreaudio.h"
 #include <assert.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdbool.h>
 
 static kern_return_t observe_wait(semaphore_t sem, mach_timespec_t timeout);
@@ -23,12 +24,30 @@ static kern_return_t take_credit(semaphore_t sem) {
     return semaphore_timedwait(sem, (mach_timespec_t){0, 0});
 }
 
+/* In the threaded test each empty read requests exactly one group.
+ * A lost signal must fail the test even if a later timeout finds the audio.
+ * The parent process bounds the test, so slow scheduling is harmless. */
+enum { HANDOFFS = 256 };
+static semaphore_t request;
+
+static kern_return_t wait_for_post(semaphore_t sem, mach_timespec_t timeout) {
+    kern_return_t result;
+    do {
+        result = semaphore_timedwait(sem, timeout);
+    } while (result == KERN_ABORTED || result == KERN_OPERATION_TIMED_OUT);
+    return result;
+}
+
 static kern_return_t observe_wait(semaphore_t sem, mach_timespec_t timeout) {
     if (!timeout.tv_sec && !timeout.tv_nsec) {
         return take_credit(sem);  /* Startup or reset. */
     }
     assert(timeout.tv_sec == 0 && timeout.tv_nsec == 100000000);
     assert(++waits <= 3);
+    if (request != MACH_PORT_NULL) {
+        assert(semaphore_signal(request) == KERN_SUCCESS);
+        return wait_for_post(sem, timeout);
+    }
     if (before_wait) {
         before_wait();
         before_wait = NULL;
@@ -56,6 +75,15 @@ static void send_buffer(uint32_t word, uint32_t channels, uint32_t bytes) {
     uint32_t data[2] = {word, 0};
     AudioBufferList input = {1, {{channels, bytes, data}}};
     assert(catap_recorder_io_proc(0, NULL, &input, NULL, NULL, NULL, recorder) == noErr);
+}
+
+static void *publish_on_request(void *unused) {
+    (void)unused;
+    for (uint32_t i = 1; i <= HANDOFFS; ++i) {
+        assert(wait_for_post(request, (mach_timespec_t){1, 0}) == KERN_SUCCESS);
+        send_buffer(i, 1, 4);
+    }
+    return NULL;
 }
 
 static void publish(void) { send_buffer(1, 1, 4); }
@@ -92,6 +120,18 @@ int main(void) {
     refuse_signal = false;
     assert(catap_recorder_create(&config, &recorder) == CATAP_STATUS_OK);
     assert(take_credit(recorder->ready) == KERN_OPERATION_TIMED_OUT);
+
+    pthread_t writer;
+    assert(semaphore_create(mach_task_self(), &request, SYNC_POLICY_FIFO, 0) == KERN_SUCCESS);
+    assert(pthread_create(&writer, NULL, publish_on_request, NULL) == 0);
+    for (uint32_t i = 1; i <= HANDOFFS; ++i) {
+        expect_read(i, 0);
+        assert(waits == 1 && !recorder->pending);
+    }
+    assert(pthread_join(writer, NULL) == 0);
+    assert(semaphore_destroy(mach_task_self(), request) == KERN_SUCCESS);
+    request = MACH_PORT_NULL;
+    reset();
 
     /* Publish one group after the empty check and a second after the
      * wait succeeds, before the reader clears pending. */

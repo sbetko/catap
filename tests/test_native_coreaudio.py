@@ -129,6 +129,7 @@ def test_native_reader_semaphore_handoffs(tmp_path: Path) -> None:
         [
             "cc",
             "-std=c11",
+            "-fsanitize=thread",
             "-Wall",
             "-Wextra",
             "-Werror",
