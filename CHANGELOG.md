@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Upgrading from 0.7.0
 
 - `catap record` now stops before recording if any requested exclusion
