@@ -7,7 +7,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context, ContextVar
 from pathlib import Path
 from queue import SimpleQueue
@@ -16,6 +17,7 @@ import pytest
 
 import catap._shield as shield_module
 from _fakes import CtrlC
+from catap._recording_support import _LifecycleBusyError
 from catap._shield import _Job, _LifecycleShield
 
 _TIMEOUT_SECONDS = 5.0
@@ -123,6 +125,65 @@ def test_work_runs_on_the_calling_thread_off_the_main_thread() -> None:
     assert workers == [caller]
 
 
+def test_only_one_caller_can_own_the_lifecycle() -> None:
+    shield = _LifecycleShield()
+    together = threading.Barrier(8, timeout=_TIMEOUT_SECONDS)
+
+    def compete(_: int) -> bool:
+        together.wait()
+        # Hold the claim until every other caller has been rejected.
+        try:
+            shield.run(together.wait)
+        except _LifecycleBusyError:
+            together.wait()
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=together.parties) as pool:
+        assert sum(pool.map(compete, range(together.parties))) == 1
+    shield.run(lambda: None)
+
+
+def test_first_interrupt_on_entry_to_the_helper_does_not_abandon_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shield = _LifecycleShield()
+    launch = shield_module._run_on_helper_thread
+    stopped = threading.Event()
+
+    def interrupt_once(*args: object) -> None:
+        monkeypatch.setattr(shield_module, "_run_on_helper_thread", launch)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shield_module, "_run_on_helper_thread", interrupt_once)
+    with pytest.raises(KeyboardInterrupt):
+        shield.run(stopped.set)
+
+    assert shield._abandoned is None
+    assert stopped.is_set()
+
+
+@pytest.mark.parametrize("starting", [True, False])
+def test_interrupt_while_finishing_previous_call_cancels_only_start(
+    ctrl_c: CtrlC, starting: bool
+) -> None:
+    shield = _LifecycleShield()
+    steps: list[str] = []
+
+    def cleanup() -> None:
+        ctrl_c.send()
+        steps.append("settled")
+
+    shield._abandoned = _Job(cleanup, report=True)
+    with pytest.raises(KeyboardInterrupt):
+        shield.run(
+            lambda: steps.append("new work"),
+            undo=(lambda: steps.append("undo")) if starting else None,
+        )
+
+    assert steps == (["settled"] if starting else ["settled", "new work"])
+
+
 def test_work_exception_is_raised_to_the_caller() -> None:
     with pytest.raises(ValueError, match="boom"):
         _LifecycleShield().run(lambda: _raise(ValueError("boom")))
@@ -173,26 +234,29 @@ def test_ctrl_c_after_the_work_returns_still_runs_undo(
     monkeypatch: pytest.MonkeyPatch, interrupts: int
 ) -> None:
     # Interrupt just after a successful helper returns, before the caller
-    # can act on its result. The second interrupt abandons the launch retry.
+    # can act on its result. The second interrupt arrives during rollback.
     shield = _LifecycleShield()
     steps: list[str] = []
     undone = threading.Event()
-    launch = shield_module._start_helper_thread
+    launch = shield_module._start_registered_thread
 
-    def interrupt_after_return(job: _Job, *, fallback: bool = True) -> None:
+    def interrupt_after_return(job: _Job) -> bool:
         nonlocal interrupts
-        launch(job, fallback=fallback)
+        started = launch(job)
         if interrupts:
             if not job.finished:
                 assert job.done.acquire(timeout=_TIMEOUT_SECONDS)
             interrupts -= 1
             raise KeyboardInterrupt
+        return started
 
     def undo() -> None:
         steps.append("undo")
         undone.set()
 
-    monkeypatch.setattr(shield_module, "_start_helper_thread", interrupt_after_return)
+    monkeypatch.setattr(
+        shield_module, "_start_registered_thread", interrupt_after_return
+    )
     with pytest.raises(KeyboardInterrupt):
         shield.run(lambda: steps.append("work"), undo=undo)
     assert interrupts == 0
@@ -240,6 +304,31 @@ def test_next_main_call_finishes_cleanup_even_before_its_thread_starts(
         release.set()
         assert returned.wait(_TIMEOUT_SECONDS)
     assert steps == ["work", "undo", "next"]
+
+
+def test_two_interrupts_release_the_owner_after_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shield = _LifecycleShield()
+    done = threading.Event()
+    owner = weakref.ref(done)
+    attempts = 0
+
+    def interrupt_twice(job: _Job) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise KeyboardInterrupt
+        return False
+
+    monkeypatch.setattr(shield_module, "_start_registered_thread", interrupt_twice)
+    with pytest.raises(KeyboardInterrupt):
+        shield.run(done.set)
+    shield.run(lambda: None)
+    assert done.is_set()
+    del done
+    # The first interrupt's traceback must not keep the caller alive.
+    assert owner() is None
 
 
 def test_late_helper_cannot_leave_work_running_without_a_cleanup_thread(
@@ -396,14 +485,20 @@ def test_ctrl_c_during_undo_is_raised_while_undo_is_still_running(
     assert finished.wait(_TIMEOUT_SECONDS)
 
 
-def test_next_call_waits_for_one_a_second_ctrl_c_abandoned(ctrl_c: CtrlC) -> None:
+@pytest.mark.parametrize("interrupt_recovery", [False, True])
+def test_next_call_waits_for_one_a_second_ctrl_c_abandoned(
+    ctrl_c: CtrlC, interrupt_recovery: bool
+) -> None:
     shield = _LifecycleShield()
+    if interrupt_recovery:
+        shield._abandoned = _Job(ctrl_c.send, report=True)
     next_call_made = threading.Event()
     release = threading.Event()
     steps: list[str] = []
 
     def abandoned() -> None:
-        ctrl_c.send()
+        if not interrupt_recovery:
+            ctrl_c.send()
         ctrl_c.send()
         release.wait(_TIMEOUT_SECONDS)
         steps.append("abandoned call finished")
@@ -425,27 +520,9 @@ def test_next_call_waits_for_one_a_second_ctrl_c_abandoned(ctrl_c: CtrlC) -> Non
     assert steps == ["released", "abandoned call finished", "next call ran"]
 
 
-def _interrupt() -> None:
-    raise KeyboardInterrupt
-
-
-def _interrupt_as_lock_error() -> None:
-    """Fail the way Thread.start() does when Ctrl-C lands in its Event.wait()."""
-    try:
-        raise KeyboardInterrupt
-    finally:
-        raise RuntimeError("release unlocked lock")
-
-
-@pytest.mark.parametrize(
-    ("thread_starts", "interrupt"),
-    [(False, _interrupt), (True, _interrupt), (True, _interrupt_as_lock_error)],
-    ids=["before-the-thread-starts", "after-it-starts", "as-a-lock-error"],
-)
-def test_ctrl_c_inside_thread_start_runs_the_work_once(
-    monkeypatch: pytest.MonkeyPatch,
-    thread_starts: bool,
-    interrupt: Callable[[], None],
+@pytest.mark.parametrize("thread_starts", [False, True])
+def test_interrupted_thread_start_runs_the_work_once(
+    monkeypatch: pytest.MonkeyPatch, thread_starts: bool
 ) -> None:
     interrupted = False
 
@@ -458,7 +535,7 @@ def test_ctrl_c_inside_thread_start_runs_the_work_once(
             interrupted = True
             if thread_starts:
                 super().start()
-            interrupt()
+            raise KeyboardInterrupt
 
     monkeypatch.setattr(threading, "Thread", _InterruptedOnce)
     runs: list[str] = []
@@ -472,6 +549,42 @@ def test_ctrl_c_inside_thread_start_runs_the_work_once(
 class _Unstartable(threading.Thread):
     def start(self) -> None:
         raise RuntimeError("can't create new thread at interpreter shutdown")
+
+
+def test_finalization_never_waits_for_a_new_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shield_module, "is_finalizing", lambda: True)
+    workers: list[threading.Thread] = []
+
+    _LifecycleShield().run(lambda: workers.append(threading.current_thread()))
+
+    assert workers == [threading.main_thread()]
+
+
+@pytest.mark.parametrize("timer", [False, True])
+def test_finalizer_cannot_wait_for_a_frozen_helper(
+    monkeypatch: pytest.MonkeyPatch, timer: bool
+) -> None:
+    monkeypatch.setattr(shield_module, "is_finalizing", lambda: True)
+    shield = _LifecycleShield()
+    if timer:
+        shield.current.interrupted = True
+        shield._caller["owner"] = shield.current
+    else:
+        pending = shield_module._Job(lambda: None, report=True)
+        pending._claim["owner"] = object()
+        shield._abandoned = pending
+
+    def unexpected_wait(*args: object) -> None:
+        pytest.fail("another Python thread cannot run this late")
+
+    monkeypatch.setattr(shield_module.time, "sleep", unexpected_wait)
+    monkeypatch.setattr(shield_module._Job, "wait", unexpected_wait)
+    with pytest.raises(_LifecycleBusyError):
+        shield.run(lambda: pytest.fail("cannot take over the recorder"))
+    with pytest.raises(_LifecycleBusyError):
+        shield.finish(lambda: pytest.fail("cannot finish another call"))
 
 
 def test_work_runs_on_the_main_thread_when_no_thread_can_start(

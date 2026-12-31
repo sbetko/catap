@@ -115,7 +115,7 @@ class _WorkerState:
     """Worker state owned by the drain thread and worker thread."""
 
     work_queue: queue.SimpleQueue[NativeAudioChunk | None]
-    pending_slots: threading.BoundedSemaphore
+    available_slots: int
     output_file: BinaryIO | None = None
     wav_file: _WavWriter | None = None
     pcm_converter: PcmAudioConverter | None = None
@@ -213,33 +213,29 @@ class _AudioWorker:
         self._state = None
         return errors, state.partial_file
 
-    def try_reserve_audio_slot(self) -> bool:
-        """Reserve one queue slot without recording a per-track drop."""
+    def has_room(self) -> bool:
         state = self._state
         if state is None:
             raise RuntimeError("Worker is not started")
-        return state.pending_slots.acquire(blocking=False)
+        with self._stats_lock:
+            return state.available_slots > 0
 
-    def cancel_reserved_audio_slot(self) -> None:
-        """Return an unused slot reserved by ``try_reserve_audio_slot``."""
+    def enqueue(self, chunk: NativeAudioChunk) -> None:
+        """Share the immutable chunk until the worker finishes processing it."""
         state = self._state
         if state is None:
             raise RuntimeError("Worker is not started")
-        state.pending_slots.release()
-
-    def enqueue_reserved(self, chunk: NativeAudioChunk) -> None:
-        """Share the immutable chunk until the worker releases its slot."""
-        state = self._state
-        if state is None:
-            raise RuntimeError("Worker is not started")
-        state.work_queue.put(chunk)
+        with self._stats_lock:
+            assert state.available_slots > 0
+            state.work_queue.put(chunk)
+            state.available_slots -= 1
 
     def _create_state(self, config: _WorkerConfig) -> None:
         """Create worker-owned queueing state and start the worker thread."""
         stream_format = config.stream_format
         state = _WorkerState(
             work_queue=queue.SimpleQueue(),
-            pending_slots=threading.BoundedSemaphore(config.max_pending_buffers),
+            available_slots=config.max_pending_buffers,
         )
         cleanup_failures: list[BaseException] = []
 
@@ -377,8 +373,7 @@ class _AudioWorker:
                     elif wav_file is not None:
                         try:
                             if state.pcm_converter is not None:
-                                state.pcm_converter.convert(chunk.data)
-                                output_data = state.pcm_converter.output_view()
+                                output_data = state.pcm_converter.convert(chunk.data)
                             else:
                                 output_data = chunk.data
                             wav_file.writeframesraw(output_data)
@@ -388,7 +383,8 @@ class _AudioWorker:
                                 state, OSError, "Failed to write WAV data", exc
                             )
                 finally:
-                    state.pending_slots.release()
+                    with self._stats_lock:
+                        state.available_slots += 1
         except BaseException as exc:
             self._record_failure(state, RuntimeError, "Worker thread failed", exc)
         finally:
@@ -445,22 +441,16 @@ class _WorkerGroup:
 
     def enqueue(self, group: Sequence[NativeAudioChunk]) -> Sequence[_AudioWorker]:
         """Return the workers that accepted the group, or none if a queue was full."""
-        for i, worker in enumerate(self.workers):
-            if not worker.try_reserve_audio_slot():
-                for reserved in self.workers[:i]:
-                    reserved.cancel_reserved_audio_slot()
+        # The drain is the only producer. Once a worker has room, only
+        # this thread can use it, so we can check every track before delivery.
+        for worker in self.workers:
+            if not worker.has_room():
                 self.dropped_buffers += 1
                 self.dropped_frames += group[0].frame_count
                 self._failure_event.set()
                 return ()
-        for i, worker in enumerate(self.workers):
-            try:
-                worker.enqueue_reserved(group[worker.track_index])
-            except BaseException:
-                # Earlier chunks already belong to their workers.
-                for reserved in self.workers[i + 1 :]:
-                    reserved.cancel_reserved_audio_slot()
-                raise
+        for worker in self.workers:
+            worker.enqueue(group[worker.track_index])
         return self.workers
 
     def finish(

@@ -813,6 +813,28 @@ def test_needs_cleanup_tracks_failed_tap_destroy(
     assert session.tap_id is None
 
 
+def test_late_close_cannot_wait_for_a_suspended_tap_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeSessionBackend()
+    _install_backend(monkeypatch, backend)
+    app = AudioProcess(12, 222, "us.zoom.xos", "Zoom", True)
+    session = session_module.record_process(app, "take.wav")
+    session.start()
+    # The exit hook has already saved the take. An update still holds
+    # the lock when a late finalizer tries to release the tap.
+    backend.created_recorders[0].stop()
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(session_module, "is_finalizing", lambda: True)
+        with session._tap_lock:
+            closed = pool.submit(session.close)
+            with pytest.raises(RuntimeError, match="interpreter finalization"):
+                closed.result(timeout=3)
+        assert not backend.destroyed_tap_ids
+    session.close()
+    assert backend.destroyed_tap_ids == [77]
+
+
 def test_needs_cleanup_is_false_while_recording_holds_resources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1018,6 +1040,39 @@ def test_record_for_cannot_stop_a_later_take(
     assert backend.destroyed_tap_ids == [101, 102]
 
 
+@pytest.mark.parametrize("multitrack", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+def test_interrupt_before_timer_wait_closes_only_the_accepted_take(
+    monkeypatch: pytest.MonkeyPatch, multitrack: bool, restart: bool
+) -> None:
+    backend = _SequentialTapBackend()
+    _install_backend(monkeypatch, backend)
+    desc = cast(TapDescription, _FakeTapDescription([42]))
+    session = (
+        session_module.MultitrackRecordingSession([desc], ["take.wav"])
+        if multitrack
+        else session_module.RecordingSession(desc, "take.wav")
+    )
+    run = session._shield.run
+
+    def interrupt_on_return(*args: Any, **kwargs: Any) -> None:
+        monkeypatch.setattr(session._shield, "run", run)
+        run(*args, **kwargs)
+        if restart:
+            session.stop()
+            session.start()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(session._shield, "run", interrupt_on_return)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            session.record_for(1)
+        assert session.is_recording is restart
+        assert backend.destroyed_tap_ids == [101]
+    finally:
+        session.close()
+
+
 def test_interrupt_between_timeout_and_cleanup_still_closes_the_take(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1043,14 +1098,22 @@ def test_interrupt_between_timeout_and_cleanup_still_closes_the_take(
     assert backend.destroyed_tap_ids == [77]
 
 
-def test_close_after_two_interrupts_waits_for_the_timer_to_finish_saving(
-    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+@pytest.mark.parametrize("during_start", [False, True])
+def test_second_interrupt_does_not_wait_for_timer_cleanup_but_close_does(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC, during_start: bool
 ) -> None:
     release = threading.Event()
 
     class InterruptedStop(_FakeRecorder):
+        def start(self) -> None:
+            if during_start:
+                ctrl_c.send()
+            super().start()
+
         def stop(self) -> None:
-            ctrl_c.send()
+            # Either rolling back a canceled start or closing after the wait.
+            if not during_start:
+                ctrl_c.send()
             ctrl_c.send()
             assert release.wait(5)
             super().stop()
@@ -1063,7 +1126,6 @@ def test_close_after_two_interrupts_waits_for_the_timer_to_finish_saving(
     with pytest.raises(KeyboardInterrupt):
         session.record_for(1)
     assert session.is_recording
-    # close() must wait even when the timer is still in stop().
     resume = threading.Timer(0.05, release.set)
     resume.start()
     try:

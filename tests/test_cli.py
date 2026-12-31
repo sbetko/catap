@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1140,6 +1140,41 @@ class _SlowStdout:
 
     def flush(self) -> None:
         return None
+
+
+def test_watch_rechecks_for_a_pending_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signals = _FakeSignalModule()
+    closed: list[bool] = []
+
+    class StopQueue(SimpleQueue[None]):
+        def get(self, block: bool = True, timeout: float | None = None) -> None:
+            if timeout == 0:
+                super().get(block=False)
+                return
+            assert timeout is not None
+            assert 0 < timeout <= 0.25
+            if self.empty():
+                # The OS signal arrived just before get() slept. Python only
+                # runs the handler when the empty wait returns.
+                signals.interrupt()
+                assert not self.empty()
+                raise Empty
+            super().get(block=False)
+
+    _set_cli_symbols(
+        monkeypatch,
+        signal=signals,
+        SimpleQueue=StopQueue,
+        catap_events=SimpleNamespace(
+            watch_audio_processes=lambda _: SimpleNamespace(
+                close=lambda: closed.append(True)
+            )
+        ),
+    )
+    assert main(["watch", "--processes"]) == 0
+    assert closed == [True]
 
 
 def test_watch_serialises_concurrent_event_lines(

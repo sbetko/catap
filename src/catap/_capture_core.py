@@ -21,10 +21,11 @@ import stat
 import tempfile
 import threading
 import time
+from _thread import LockType, allocate_lock
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from queue import Empty, SimpleQueue
+from sys import is_finalizing
 from typing import Literal
 
 from catap._capture_engine import (
@@ -68,9 +69,6 @@ from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fou
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 from catap.events import AudioPropertyEvent, kAudioObjectSystemObject
-
-_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
-_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
 
 # A live IOProc outlasts its drain thread if a read fails. Property
 # listeners are optional, and the exit registry holds only weak references.
@@ -269,13 +267,27 @@ class _CapturePolicy:
     verify_aggregate_layout: bool
 
 
+def _wait_interruptibly(wake: LockType, timeout: float | None) -> None:
+    # A signal just before acquire() can remain pending until Python runs
+    # again. Check periodically on the main thread, keeping the same deadline.
+    interval = 0.25
+    if threading.current_thread() is threading.main_thread():
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while timeout is None or interval < timeout <= threading.TIMEOUT_MAX:
+            if wake.acquire(timeout=interval):
+                return
+            if deadline is not None:
+                timeout = max(0.0, deadline - time.monotonic())
+    wake.acquire(timeout=-1 if timeout is None else timeout)
+
+
 class _CaptureFailure:
     """Wake observers of just one capture, including on a clean stop."""
 
     def __init__(self) -> None:
         self.failed = False
         self._resolved = False
-        self._waiters: dict[SimpleQueue[None], None] = {}
+        self._waiters: set[LockType] = set()
 
     def for_start(self) -> _CaptureFailure:
         # A low-level caller can start waiting before the first start().
@@ -287,29 +299,34 @@ class _CaptureFailure:
         self.finish()
 
     def finish(self) -> None:
-        if not self._resolved:
-            self._resolved = True
-            for wake in self._waiters.copy():
-                wake.put(None)
-            self._waiters.clear()
+        self._resolved = True
+        # Use pop() even for the final empty check so it synchronizes
+        # with add() on free-threaded Python. Only the publisher that
+        # removes a waiter may release its lock.
+        while True:
+            try:
+                wake = self._waiters.pop()
+            except KeyError:
+                return
+            wake.release()
 
     def wait(self, timeout: float | None) -> bool:
         if self._resolved or (timeout is not None and timeout <= 0):
             return self.failed
-        # An interrupt in Event.wait() can leave its lock held and block
-        # every worker trying to signal failure. Each waiter gets a private
-        # queue instead. Register before rechecking so the publisher either
-        # copies this entry or the waiter sees the resolved flag.
-        wake: SimpleQueue[None] = SimpleQueue()
+        # On CPython 3.11 and 3.12, SimpleQueue.get() can wait forever
+        # if its deadline expires between lock attempts. Give each caller
+        # a private lock. A publisher only releases it, so an interrupted
+        # waiter cannot block shutdown.
+        wake = allocate_lock()
+        wake.acquire()
         try:
-            self._waiters[wake] = None
+            # Register before rechecking so a concurrent finish either
+            # wakes us or leaves the result visible here.
+            self._waiters.add(wake)
             if not self._resolved:
-                wake.get(timeout=timeout)
-        except Empty:
-            # A failure can be visible before its notification arrives.
-            pass
+                _wait_interruptibly(wake, timeout)
         finally:
-            self._waiters.pop(wake, None)
+            self._waiters.discard(wake)
         return self.failed
 
 
@@ -729,7 +746,10 @@ class _CaptureCore:
         # tracks with no output path from the silence check.
         for worker in callbacks or writers:
             index = worker.track_index
-            if not self._track_has_audio[index] and group[index].data.strip(b"\x00"):
+            if self._track_has_audio[index]:
+                continue
+            data = group[index].data
+            if data.count(0) != len(data):
                 with self._stats_lock:
                     self._track_has_audio[index] = True
 
@@ -740,7 +760,6 @@ class _CaptureCore:
         abort_event: threading.Event,
         done_event: threading.Event,
     ) -> None:
-        next_failure_poll = 0.0
         try:
             while True:
                 drained = self._drain_native_group(native_recorder, abort_event)
@@ -761,14 +780,12 @@ class _CaptureCore:
                             break
                     return
 
-                # Under sustained overload the ring may never empty. Check
-                # between whole groups so a waiting owner can still react.
-                now = time.monotonic()
-                if now >= next_failure_poll:
-                    self._poll_native_capture_failure(native_recorder)
-                    next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
-                if not drained:
-                    stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
+                if native_recorder.capture_failed:
+                    self._capture_failure_event.set()
+                    if not drained:
+                        # Once the native recorder reports a failure, reads skip
+                        # the wait. Avoid spinning while we drain the ring.
+                        stop_event.wait(0.001)
         except BaseException as exc:
             failure = _translate_exception(
                 RuntimeError, f"Drain thread failed: {exc}", exc
@@ -778,15 +795,6 @@ class _CaptureCore:
             self._capture_failure_event.set()
         finally:
             done_event.set()
-
-    def _poll_native_capture_failure(
-        self,
-        native_recorder: NativeCoreAudioRecorder,
-    ) -> None:
-        """Wake the owner when native group or ring counters turn nonzero."""
-        stats = native_recorder.stats()
-        if stats.callback_failures or stats.ring.dropped_chunks:
-            self._capture_failure_event.set()
 
     def _start_drain(self, native_recorder: NativeCoreAudioRecorder) -> None:
         self._drain_stop_event = threading.Event()
@@ -809,10 +817,16 @@ class _CaptureCore:
 
     def _stop_drain(self, *, drain_remaining: bool) -> list[BaseException]:
         errors: list[BaseException] = []
-        if self._drain_stop_event is not None:
-            self._drain_stop_event.set()
         if not drain_remaining and self._drain_abort_event is not None:
             self._drain_abort_event.set()
+        if self._drain_stop_event is not None:
+            self._drain_stop_event.set()
+            if self._native_recorder is not None:
+                try:
+                    self._native_recorder.cancel_wait()
+                except BaseException as exc:
+                    # A timed read can still return. Join it before cleanup.
+                    errors.append(exc)
 
         thread = self._drain_thread
         if thread is not None and thread.is_alive():
@@ -846,8 +860,12 @@ class _CaptureCore:
         capture_session = self._capture_session
         io_proc_destroyed = capture_session is None or capture_session.io_proc_destroyed
         safe_to_close = io_proc_destroyed and drain_quiesced
+        errors: list[BaseException] = []
         if safe_to_close:
-            native_recorder.close()
+            try:
+                native_recorder.close()
+            except BaseException as exc:
+                errors.append(exc)
         else:
             if capture_session is not None:
                 # Keep a process-lifetime reference before clearing the
@@ -857,17 +875,16 @@ class _CaptureCore:
                         (capture_session, native_recorder)
                     )
             native_recorder.abandon()
+            errors.append(
+                RuntimeError(
+                    "Retained native recorder state because cleanup did not confirm "
+                    "both IOProc destruction and drain quiescence."
+                )
+            )
         with _NATIVE_OWNERS_LOCK:
             _NATIVE_OWNERS.discard(self)
         self._native_recorder = None
-        if safe_to_close:
-            return []
-        return [
-            RuntimeError(
-                "Retained native recorder state because cleanup did not confirm "
-                "both IOProc destruction and drain quiescence."
-            )
-        ]
+        return errors
 
     def start(self) -> None:
         """Start the capture, undoing the start if Ctrl-C arrives during it."""
@@ -1352,6 +1369,12 @@ class _CaptureCore:
         self._outer_shield.finish(self._stop)
 
     def _stop(self) -> None:
+        # The exit hook normally runs earlier. During late finalization,
+        # stopping or retrying cleanup can block on suspended audio threads.
+        if is_finalizing():
+            raise _LifecycleBusyError(
+                "Too late to stop or retry cleanup during interpreter finalization"
+            )
         with self._lifecycle_lock:
             if self._lifecycle_state == "idle" and not self.needs_cleanup:
                 raise _NotRecordingError("Not recording")

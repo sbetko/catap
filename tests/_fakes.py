@@ -120,9 +120,9 @@ def enqueue_audio(
 
     Returns False when the worker's queue was full and the buffer was dropped.
     """
-    if not worker.try_reserve_audio_slot():
+    if not worker.has_room():
         return False
-    worker.enqueue_reserved(
+    worker.enqueue(
         NativeAudioChunk(data, num_frames, input_sample_time, worker.track_index)
     )
     return True
@@ -198,14 +198,13 @@ class CtrlC:
         main_thread = threading.main_thread().ident
         assert main_thread is not None
         deadline = time.monotonic() + timeout
+        # The shield checks for pending signals during its timed wait.
+        # A retry can arrive after the first signal was handled and count
+        # as a second Ctrl-C, which abandons the call.
+        signal.pthread_kill(main_thread, signal.SIGINT)
         while self.raised == raised:
             assert time.monotonic() < deadline, "the main thread ignored SIGINT"
-            # A signal that arrives just before the main thread blocks in
-            # Lock.acquire() doesn't wake it, so send another after a while.
-            signal.pthread_kill(main_thread, signal.SIGINT)
-            resend = time.monotonic() + 0.05
-            while self.raised == raised and time.monotonic() < resend:
-                time.sleep(0.001)
+            time.sleep(0.001)
         # Give the main thread a moment to unwind if the exception escaped the
         # shield, before this worker continues.
         time.sleep(0.02)

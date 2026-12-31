@@ -22,12 +22,15 @@ from _coreaudio_structs import (
 from catap._capture_support import _NATIVE_SLOT_FRAME_CAPACITY
 from catap._native_coreaudio import (
     CATAP_STATUS_OK,
+    NativeCoreAudioError,
     NativeCoreAudioLibrary,
     NativeCoreAudioRecorder,
+    NativeCoreAudioUnavailable,
     load_native_coreaudio,
 )
 
 _FAULT_SLOTS = 256
+_NATIVE = Path(__file__).resolve().parents[1] / "native" / "catap_coreaudio"
 
 
 @pytest.fixture(scope="session")
@@ -105,8 +108,42 @@ def _call_io_proc(
 def test_loads_native_library(native_library_path: Path) -> None:
     library = load_native_coreaudio(native_library_path)
 
-    assert library.abi_version() == 2
+    assert library.abi_version() == 4
     assert library.status_name(CATAP_STATUS_OK) == "OK"
+
+
+def test_old_library_reports_its_version_before_binding_new_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class OldLibrary:
+        catap_abi_version = staticmethod(lambda: 3)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: OldLibrary())
+    with pytest.raises(NativeCoreAudioUnavailable, match="version 3; expected 4"):
+        NativeCoreAudioLibrary("old-library.dylib")
+
+
+def test_native_reader_semaphore_handoffs(tmp_path: Path) -> None:
+    program = tmp_path / "reader_wait"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-fsanitize=thread",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(_NATIVE / "include"),
+            str(Path(__file__).with_name("native_reader_wait.c")),
+            "-framework",
+            "CoreAudio",
+            "-o",
+            str(program),
+        ],
+        check=True,
+    )
+    subprocess.run([program], check=True, timeout=5)
 
 
 def _count_page_faults(library_path: Path, frame_count: int, channels: int) -> int:
@@ -145,20 +182,31 @@ def test_io_proc_takes_no_page_fault_on_a_new_ring(
     assert faults < _FAULT_SLOTS // 4
 
 
+def test_only_the_mach_signal_is_exempt_from_clang_checks() -> None:
+    source = (_NATIVE / "src" / "catap_coreaudio.c").read_text()
+    # Also guard the scope on builders too old to run the negative probes.
+    _, exempt = source.split('#pragma clang diagnostic ignored "-Wfunction-effects"')
+    body, end, _ = exempt.partition("#pragma clang diagnostic pop")
+    assert end
+    assert [
+        line.strip() for line in body.splitlines() if line and not line.startswith("#")
+    ] == ["const kern_return_t result = semaphore_signal(recorder->ready);"]
+
+
 @pytest.mark.parametrize(
     ("statement", "offender"),
     [
         ("free(malloc(4));", "malloc"),
         ("pthread_mutex_lock(&lock);", "pthread_mutex_lock"),
         ("callback();", "callback"),
+        ("semaphore_signal(MACH_PORT_NULL);", "semaphore_signal"),
     ],
-    ids=["allocates", "locks", "calls-back"],
+    ids=["allocates", "locks", "calls-back", "unguarded-signal"],
 )
 def test_io_proc_that_could_block_does_not_compile(
     tmp_path: Path, statement: str, offender: str
 ) -> None:
-    native = Path(__file__).resolve().parents[1] / "native" / "catap_coreaudio"
-    source = (native / "src" / "catap_coreaudio.c").read_text()
+    source = (_NATIVE / "src" / "catap_coreaudio.c").read_text()
     broken = tmp_path / "catap_coreaudio.c"
 
     def compile_with(added: str) -> subprocess.CompletedProcess[str]:
@@ -182,7 +230,7 @@ def test_io_proc_that_could_block_does_not_compile(
                 "-Werror",
                 "-fsyntax-only",
                 "-I",
-                str(native / "include"),
+                str(_NATIVE / "include"),
                 str(broken),
             ],
             capture_output=True,
@@ -255,7 +303,7 @@ def test_editable_build_generates_bundled_native_library(tmp_path: Path) -> None
 
     assert build.returncode == 0, build.stdout + build.stderr
     assert bundled_library.is_file()
-    assert load_native_coreaudio(bundled_library).abi_version() == 2
+    assert load_native_coreaudio(bundled_library).abi_version() == 4
 
 
 def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
@@ -272,7 +320,7 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
         "setup.py",
     ):
         shutil.copy2(project_root / filename, source_project / filename)
-    for directory in ("examples", "native", "scripts", "src"):
+    for directory in ("docs", "examples", "native", "scripts", "src"):
         shutil.copytree(
             project_root / directory,
             source_project / directory,
@@ -305,6 +353,8 @@ def test_sdist_excludes_editable_native_build_output(tmp_path: Path) -> None:
     assert any(member.endswith("catap_coreaudio.c") for member in members)
     assert any(member.endswith("catap_coreaudio.h") for member in members)
     assert any(member.endswith("/examples/stream_pcm.py") for member in members)
+    for guide in (project_root / "docs").glob("*.md"):
+        assert any(member.endswith(f"/docs/{guide.name}") for member in members)
 
 
 def test_finalization_leaves_native_state_for_the_os(
@@ -323,6 +373,29 @@ def test_finalization_leaves_native_state_for_the_os(
         recorder.__del__()
         assert recorder.handle.value is not None
     assert recorder.handle.value is None
+
+
+def test_destroy_error_consumes_the_handle_once(
+    monkeypatch: pytest.MonkeyPatch, native_library: NativeCoreAudioLibrary
+) -> None:
+    destroy = native_library.cdll.catap_recorder_destroy
+    recorder = NativeCoreAudioRecorder(
+        slot_count=2,
+        slot_capacity=32,
+        expected_channel_count=[2],
+        bytes_per_frame=[4],
+        library=native_library,
+    )
+
+    def fail_cleanup(handle: ctypes.c_void_p) -> int:
+        assert destroy(handle) == CATAP_STATUS_OK
+        return -6  # CATAP_STATUS_SEMAPHORE_DESTROY_FAILED
+
+    monkeypatch.setattr(native_library.cdll, "catap_recorder_destroy", fail_cleanup)
+    with pytest.raises(NativeCoreAudioError, match="SEMAPHORE_DESTROY_FAILED"):
+        recorder.close()
+    assert recorder.handle.value is None
+    recorder.close()
 
 
 def test_abandoned_recorder_handle_is_not_destroyed() -> None:
@@ -420,6 +493,7 @@ def test_native_recorder_io_proc_copies_core_audio_buffer(
         assert chunk.data == b"abcdefgh"
         assert chunk.frame_count == 2
         assert chunk.input_sample_time == 321.5
+        assert not recorder.capture_failed
         stats = recorder.stats()
         assert stats.captured_chunks == 1
         assert stats.captured_frames == 2
@@ -442,6 +516,7 @@ def test_native_recorder_io_proc_records_layout_failures(
 
         assert _call_io_proc(native_library, recorder, input_data) == 0
         assert recorder.read() is None
+        assert recorder.capture_failed
         stats = recorder.stats()
         assert stats.callback_failures == 1
         assert stats.last_error_name == "UNSUPPORTED_AUDIO_LAYOUT"
@@ -461,17 +536,16 @@ def test_native_recorder_io_proc_publishes_equal_frame_multibuffer_group(
         bytes_per_frame=[4, 2],
         library=native_library,
     ) as recorder:
-        input_data, keepalive = _audio_buffer_list_pointer(
-            (b"abcdefgh", 2),
-            (b"ijkl", 1),
-        )
+        # Include leading, interior and trailing zero bytes. Each chunk
+        # must own its bytes even after the next read reuses the buffer.
+        first = b"\0bcd\0fg\0"
+        second = b"i\0k\0"
+        input_data, keepalive = _audio_buffer_list_pointer((first, 2), (second, 1))
 
         assert _call_io_proc(native_library, recorder, input_data) == 0
         chunks = [recorder.read(), recorder.read()]
-        assert [chunk.data for chunk in chunks if chunk is not None] == [
-            b"abcdefgh",
-            b"ijkl",
-        ]
+        assert [chunk.data for chunk in chunks if chunk is not None] == [first, second]
+        assert all(chunk and isinstance(chunk.data, bytes) for chunk in chunks)
         assert [chunk.buffer_index for chunk in chunks if chunk is not None] == [
             0,
             1,
@@ -560,6 +634,7 @@ def test_native_recorder_io_proc_counts_a_buffer_larger_than_a_slot(
 
         assert _call_io_proc(native_library, recorder, input_data) == 0
         assert recorder.read() is None
+        assert recorder.capture_failed
         stats = recorder.stats()
         assert stats.callback_failures == 0
         assert stats.ring.oversized_chunks == 1
@@ -593,5 +668,6 @@ def test_native_recorder_io_proc_drops_when_ring_is_full(
         chunk = recorder.read()
         assert chunk is not None
         assert chunk.data == b"abcd"
+        assert recorder.capture_failed
         assert first_keepalive
         assert second_keepalive

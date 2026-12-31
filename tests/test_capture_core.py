@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import subprocess
+import sys
 import threading
 import time
 import wave
+from _thread import LockType
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
-from queue import SimpleQueue
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -74,8 +77,10 @@ class _FakeNativeRecorder:
         # Clear it to make the drain thread hang in its next read.
         self.reads_allowed = threading.Event()
         self.reads_allowed.set()
+        self.wait_cancelled = threading.Event()
         self.callback_failures = 0
         self.dropped_chunks = 0
+        self.notification_error = 0
         self.closed = False
         self.abandoned = False
         self._lock = threading.Lock()
@@ -96,12 +101,24 @@ class _FakeNativeRecorder:
         with self._lock:
             self._queued.extend(group)
 
+    @property
+    def capture_failed(self) -> bool:
+        return bool(
+            self.callback_failures or self.dropped_chunks or self.notification_error
+        )
+
+    def cancel_wait(self) -> None:
+        self.wait_cancelled.set()
+
     def read(self) -> NativeAudioChunk | None:
         self.reads_allowed.wait()
         if self.read_error is not None:
             raise self.read_error
         with self._lock:
-            return self._queued.pop(0) if self._queued else None
+            if self._queued:
+                return self._queued.pop(0)
+        self.wait_cancelled.wait(0.001)
+        return None
 
     def stats(self) -> NativeCoreAudioRecorderStats:
         with self._lock:
@@ -110,6 +127,7 @@ class _FakeNativeRecorder:
             captured_chunks=0,
             captured_frames=0,
             callback_failures=self.callback_failures,
+            notification_error=self.notification_error,
             last_error_status=-3 if self.callback_failures else 0,
             last_error_name="UNSUPPORTED_AUDIO_LAYOUT"
             if self.callback_failures
@@ -316,12 +334,13 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
     resume = threading.Event()
     result: list[bool] = []
 
-    class Delayed(SimpleQueue[None]):
-        def get(self, block: bool = True, timeout: float | None = None) -> None:
-            waiting.set()
-            super().get(block, timeout)
-            notified.set()
-            assert resume.wait(5)
+    wait = core_module._wait_interruptibly
+
+    def delayed(wake: LockType, timeout: float | None) -> None:
+        waiting.set()
+        wait(wake, timeout)
+        notified.set()
+        assert resume.wait(5)
 
     def read() -> None:
         result.append(rig.core.wait_for_capture_failure())
@@ -329,7 +348,7 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
     task = threading.Thread(target=read, daemon=True)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(core_module, "SimpleQueue", Delayed)
+            patch.setattr(core_module, "_wait_interruptibly", delayed)
             task.start()
             assert waiting.wait(5)
 
@@ -359,6 +378,104 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
             rig.core.stop()
 
 
+@pytest.mark.parametrize("timeout", [None, 60.0])
+def test_failure_wait_rechecks_for_a_pending_interrupt(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, timeout: float | None
+) -> None:
+    core = build().core
+    waits = 0
+
+    class Wake:
+        def acquire(self, timeout: float = -1) -> bool:
+            nonlocal waits
+            if timeout == -1:
+                return True  # Initial acquisition before registration.
+            assert 0 < timeout <= 0.25
+            waits += 1
+            if waits > 1:
+                raise KeyboardInterrupt
+            return False
+
+    monkeypatch.setattr(core_module, "allocate_lock", Wake)
+    with pytest.raises(KeyboardInterrupt):
+        core.wait_for_capture_failure(timeout)
+    assert waits == 2
+    assert not core._capture_failure_event._waiters
+
+
+def test_interrupt_checks_keep_the_original_timeout(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = build().core
+    times = iter([10.0, 10.375])
+    waits: list[float | None] = []
+
+    class Wake:
+        def acquire(self, timeout: float = -1) -> bool:
+            if timeout == -1:
+                return True
+            waits.append(timeout)
+            return False
+
+    monkeypatch.setattr(core_module, "allocate_lock", Wake)
+    monkeypatch.setattr(core_module, "time", SimpleNamespace(monotonic=times.__next__))
+    assert not core.wait_for_capture_failure(0.5)
+    assert waits == [0.25, 0.125]
+
+
+def test_capture_failure_wakes_every_waiter() -> None:
+    failure = core_module._CaptureFailure()
+    results: list[bool] = []
+
+    def read() -> None:
+        results.append(failure.wait(None))
+
+    readers = [threading.Thread(target=read, daemon=True) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        _wait_until(lambda: len(failure._waiters) == len(readers))
+    finally:
+        failure.set()
+    for reader in readers:
+        reader.join(5)
+    assert results == [True] * len(readers)
+    assert not failure._waiters
+
+
+def test_failure_wait_expires_when_a_signal_handler_runs_past_the_deadline() -> None:
+    # CPython 3.11 and 3.12 can retry a timed queue read with a negative
+    # timeout. Keep the alarm and a possible indefinite wait in a child.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import signal
+import time
+
+from catap._capture_core import _CaptureFailure
+
+handled = False
+
+def slow_handler(signum, frame):
+    global handled
+    time.sleep(0.4)
+    handled = True
+
+failure = _CaptureFailure()
+signal.signal(signal.SIGALRM, slow_handler)
+signal.setitimer(signal.ITIMER_REAL, 0.02)
+assert not failure.wait(0.25)
+assert handled
+assert not failure._waiters
+""",
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
 def test_failure_poll_skips_registration_and_timeouts_unregister(
     build: _Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,7 +483,7 @@ def test_failure_poll_skips_registration_and_timeouts_unregister(
     assert not rig.core.wait_for_capture_failure(0)
     rig.core.start()
     with monkeypatch.context() as patch:
-        patch.setattr(core_module, "SimpleQueue", _raise(AssertionError()))
+        patch.setattr(core_module, "allocate_lock", _raise(AssertionError()))
         assert not rig.core.wait_for_capture_failure(0)
     for _ in range(20):
         assert not rig.core.wait_for_capture_failure(0.00001)
@@ -469,18 +586,21 @@ def test_slow_callback_cannot_drop_wav_groups(
             assert wav.readframes(3) == f"{track}1{track}2{track}3".encode()
 
 
-def test_callback_enqueue_failure_keeps_wavs_and_returns_unused_slots(
+def test_callback_enqueue_failure_keeps_wavs_and_leaves_slots_free(
     build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     rig = build(on_track_buffer=lambda *_: None, max_pending_buffers=1)
     rig.core.start()
     first, second = rig.core._callbacks.workers
     failure = MemoryError("queue allocation failed")
-    monkeypatch.setattr(first, "enqueue_reserved", _raise(failure))
-    rig.native.deliver([b"01", b"11"])
-    assert rig.core.wait_for_capture_failure(timeout=5)
-    assert second.try_reserve_audio_slot()
-    second.cancel_reserved_audio_slot()
+    assert first._state is not None
+    queue = SimpleNamespace(get=first._state.work_queue.get, put=_raise(failure))
+    with monkeypatch.context() as patch:
+        patch.setattr(first._state, "work_queue", queue)
+        rig.native.deliver([b"01", b"11"])
+        assert rig.core.wait_for_capture_failure(timeout=5)
+    assert first.has_room()
+    assert second.has_room()
 
     with pytest.raises(RuntimeError, match="queue allocation failed") as error:
         rig.core.stop()
@@ -545,6 +665,21 @@ def test_interrupted_callback_join_preserves_finalized_wavs_for_retry(
     for i in range(2):
         with wave.open(str(tmp_path / f"track-{i}.wav"), "rb") as wav:
             assert wav.readframes(1) == f"{i}1".encode()
+
+
+def test_late_close_cannot_join_frozen_audio_threads(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The exit hook was interrupted before it claimed the recording.
+    core = build().core
+    core.start()
+    with monkeypatch.context() as patch:
+        patch.setattr("catap._shield.is_finalizing", lambda: True)
+        patch.setattr(core_module, "is_finalizing", lambda: True)
+        with pytest.raises(RuntimeError, match="interpreter finalization"):
+            core.close()
+    assert core.is_recording
+    core.close()
 
 
 @_BOTH_RECORDERS
@@ -793,6 +928,8 @@ def test_native_recorder_is_sized_for_its_tracks_and_attached_as_the_io_proc(
     config: dict[str, object],
 ) -> None:
     rig = build(formats, max_pending_buffers=4)
+    # A different aggregate rate must not change the native ring dimensions.
+    rig.engine.aggregate_sample_rate = 44_100.0
 
     rig.core.start()
 
@@ -893,6 +1030,52 @@ def test_native_recorder_counters_fail_the_capture_and_are_reported_by_stop(
     assert _names(tmp_path) == []
 
 
+def test_notification_failure_preserves_good_audio_and_all_loss_diagnostics(
+    build: _Build, tmp_path: Path
+) -> None:
+    rig = build([_MONO], policy=_RECORDER_POLICY)
+    target = tmp_path / "track-0.wav"
+    target.write_bytes(b"earlier take")
+    rig.core.start()
+    rig.native.notification_error = 53
+    assert rig.core.wait_for_capture_failure(timeout=5)
+    rig.native.deliver([b"\x01\x00"])
+    rig.native.callback_failures = 2
+    rig.native.dropped_chunks = 2
+
+    with pytest.raises(
+        RuntimeError, match=r"notification failed \(Mach error 53\)"
+    ) as exc:
+        rig.core.stop()
+
+    notes = "".join(exc.value.__notes__)
+    assert _ONE_TRACK_REJECTED in notes
+    assert _ONE_TRACK_DROPPED in notes
+    assert target.read_bytes() == b"earlier take"
+    (partial,) = tmp_path.glob("track-0.wav.*.partial")
+    with wave.open(str(partial), "rb") as wav:
+        assert wav.readframes(2) == b"\x01\x00"
+    assert not rig.core.needs_cleanup
+
+
+def test_semaphore_cleanup_error_does_not_discard_a_finished_take(
+    build: _Build, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = build([_MONO], policy=_RECORDER_POLICY)
+    rig.core.start()
+    rig.native.deliver([b"\x01\x00"])
+    monkeypatch.setattr(rig.native, "close", _raise(RuntimeError("destroy failed")))
+
+    with pytest.raises(RuntimeError, match="destroy failed"):
+        rig.core.stop()
+
+    assert not rig.core.capture_failed
+    assert not rig.core.needs_cleanup
+    assert rig.core not in core_module._NATIVE_OWNERS
+    with wave.open(str(tmp_path / "track-0.wav"), "rb") as wav:
+        assert wav.readframes(2) == b"\x01\x00"
+
+
 def test_device_stop_failure_leaves_native_counts_as_totals(
     build: _Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -980,7 +1163,6 @@ def test_busy_drain_reports_loss_before_the_ring_empties_and_keeps_the_tail(
         received.append(group[0].input_sample_time)
 
     monkeypatch.setattr(core, "_enqueue_native_group", collect)
-    monkeypatch.setattr(core_module, "_NATIVE_FAILURE_POLL_INTERVAL_SECONDS", 0.0)
 
     class BusyRing(_FakeNativeRecorder):
         def read(self) -> NativeAudioChunk | None:
@@ -1029,6 +1211,40 @@ def test_drain_that_is_aborted_ends_without_reading_the_native_ring(
     assert done.is_set()
     assert rig.core._drain_failures == []
     assert rig.core.capture_failed is False
+
+
+def test_stop_wakes_a_reader_before_joining_the_drain(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build([_STEREO])
+    entered = threading.Event()
+
+    def wait_for_stop(native: _FakeNativeRecorder) -> None:
+        entered.set()
+        assert native.wait_cancelled.wait(5)
+
+    monkeypatch.setattr(_FakeNativeRecorder, "read", wait_for_stop)
+    rig.core.start()
+    try:
+        assert entered.wait(5)
+    finally:
+        rig.core.stop()
+    assert rig.native.wait_cancelled.is_set()
+
+
+def test_stop_joins_and_closes_even_if_waking_the_reader_raises(
+    build: _Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build([_STEREO])
+    rig.core.start()
+    drain = rig.core._drain_thread
+    assert drain is not None
+    monkeypatch.setattr(rig.native, "cancel_wait", _raise(RuntimeError("wake failed")))
+    with pytest.raises(RuntimeError, match="wake failed"):
+        rig.core.stop()
+    assert not drain.is_alive()
+    assert rig.native.closed
+    assert not rig.core.needs_cleanup
 
 
 def test_drain_thread_has_the_name_that_thread_dumps_show(build: _Build) -> None:
@@ -1342,14 +1558,17 @@ def test_undone_start_leaves_no_files_even_if_its_cleanup_is_retried(
     assert _names(tmp_path) == [f"track-{index}.wav" for index in range(len(formats))]
 
 
+@pytest.mark.parametrize("position", [0, 513, 1023])
 def test_each_track_is_silent_until_it_delivers_a_nonzero_sample(
-    build: _Build,
+    build: _Build, position: int
 ) -> None:
     rig = build()
     rig.core.start()
     assert rig.core.track_captured_only_silence == (True, True)
 
-    rig.native.deliver([b"\x00\x00", b"\x01\x00"])
+    signal = bytearray(1024)
+    signal[position] = 1
+    rig.native.deliver([bytes(1024), bytes(signal)], frame_count=512)
     _wait_until(lambda: rig.core.track_captured_only_silence == (True, False))
 
     assert rig.core.captured_only_silence is False

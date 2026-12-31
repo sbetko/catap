@@ -15,8 +15,9 @@ extern "C" {
 #define CATAP_EXPORT
 #endif
 
-#define CATAP_ABI_VERSION 2u
+#define CATAP_ABI_VERSION 4u
 #define CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME 1u
+#define CATAP_READ_CAPTURE_FAILED 2u
 #define CATAP_MAX_BUFFERS 16u
 
 typedef struct catap_audio_ring catap_audio_ring_t;
@@ -32,6 +33,8 @@ typedef enum catap_status {
     CATAP_STATUS_OUT_OF_MEMORY = -2,
     CATAP_STATUS_UNSUPPORTED_AUDIO_LAYOUT = -3,
     CATAP_STATUS_INVALID_AUDIO_BUFFER = -4,
+    CATAP_STATUS_SEMAPHORE_INIT_FAILED = -5,
+    CATAP_STATUS_SEMAPHORE_DESTROY_FAILED = -6,
 } catap_status_t;
 
 typedef struct catap_audio_chunk_info {
@@ -70,6 +73,7 @@ typedef struct catap_recorder_stats {
     uint64_t captured_frames;
     uint64_t callback_failures;
     int32_t last_error_status;
+    int32_t notification_error; /* Last Mach error from a signal or wait. */
     catap_audio_ring_stats_t ring;
 } catap_recorder_stats_t;
 
@@ -108,8 +112,16 @@ CATAP_EXPORT int32_t catap_recorder_create(
     const catap_recorder_config_t *config,
     catap_recorder_t **out_recorder
 );
-CATAP_EXPORT void catap_recorder_destroy(catap_recorder_t *recorder);
+/* Reset and destroy require a quiescent producer, reader and canceler.
+ * Destroy consumes the handle even if releasing the semaphore fails. */
+CATAP_EXPORT int32_t catap_recorder_destroy(catap_recorder_t *recorder);
 CATAP_EXPORT void catap_recorder_reset(catap_recorder_t *recorder);
+/* Wake a reader and disable further waits until reset. Never call from an IOProc. */
+CATAP_EXPORT void catap_recorder_cancel_wait(catap_recorder_t *recorder);
+/* Single reader. An empty ring permits a timed wait for audio, failure or stop.
+ * On OK or RING_EMPTY, CATAP_READ_CAPTURE_FAILED reports dropped audio,
+ * callback errors or notification errors since reset. The flag can
+ * accompany an intact chunk. */
 CATAP_EXPORT int32_t catap_recorder_read(
     catap_recorder_t *recorder,
     void *destination,

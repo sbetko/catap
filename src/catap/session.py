@@ -6,6 +6,7 @@ import math
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from sys import is_finalizing
 from typing import Self
 
 from catap._recording_support import (
@@ -770,7 +771,8 @@ class RecordingSession:
         """
         Close the session and release any active resources.
 
-        This method is idempotent.
+        Repeated calls are safe. An overlapping start, stop or close can
+        raise RuntimeError.
         """
         self._shield.run(self._shutdown)
 
@@ -911,8 +913,11 @@ class RecordingSession:
 
         self._change_tap(self._tap_owner, change)
 
-    def _destroy_tap(self) -> OSError | None:
+    def _destroy_tap(self) -> OSError | RuntimeError | None:
         """Destroy the active tap, if any, and return any cleanup error."""
+        # Only the finalizing thread can still run Python and release locks.
+        if is_finalizing() and self._tap_lock.locked():
+            return RuntimeError("Tap update suspended during interpreter finalization")
         with self._tap_lock:
             if self._tap_id is not None and self._owns_tap:
                 try:
@@ -1324,7 +1329,11 @@ class MultitrackRecordingSession:
         self._shutdown()
 
     def close(self) -> None:
-        """Close the session and release any active resources. Idempotent."""
+        """Close the session and release any active resources.
+
+        Repeated calls are safe. An overlapping start, stop or close can
+        raise RuntimeError.
+        """
         self._shield.run(self._shutdown)
 
     def _shutdown(self) -> None:
@@ -1395,14 +1404,16 @@ def _record_for(
         raise ValueError("duration must be greater than 0")
 
     recorder: _RecorderLike | _MultitrackRecorderLike | None = None
+    start_call: _Call | None = None
     closer = _LifecycleShield()
     cleanup = _Call()
     closing = False
 
     def start() -> None:
-        nonlocal recorder
+        nonlocal recorder, start_call
         session._start()
         recorder = session._recorder
+        start_call = session._shield.current
 
     def close() -> None:
         # Another thread can stop the session and start a new recording
@@ -1415,15 +1426,17 @@ def _record_for(
         closing = True
         session._shield.finish(close, cleanup)
 
-    session._shield.run(start, undo=session._stop)
     try:
+        session._shield.run(start, undo=session._stop)
         assert recorder is not None
         recorder.wait_for_capture_failure(duration)
         closer.run(finish)
     except BaseException as exc:
-        # Also cover an interrupt after the wait but before the cleanup
-        # helper starts. Never retry a stop that ran or is still running
-        # after a second Ctrl-C.
+        # A signal can arrive as the start call returns. Until this exact
+        # start is accepted, its shield is responsible for rollback.
+        if start_call is None or not start_call.accepted:
+            raise
+        # Never retry a stop that ran or is still running after a second Ctrl-C.
         if closing or closer._abandoned is not None:
             raise
         try:

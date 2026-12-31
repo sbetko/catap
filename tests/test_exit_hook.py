@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import catap._recording_support as support_module
+from _fakes import CtrlC
 
 _CHILD_SCRIPT = Path(__file__).with_name("_exit_hook_child.py")
 _FRAME_COUNT = 2_000
@@ -82,6 +83,15 @@ def test_exit_saves_recording_left_running(
     assert result.returncode == returncode, result.stderr
     # The only traceback is the script's own.
     _assert_saved(result, tmp_path, ["recording.wav"], tracebacks=returncode)
+
+
+def test_close_after_exit_hook_finishes(tmp_path: Path) -> None:
+    result = _run_child("single", "late-close", tmp_path, exit_threads=True)
+
+    assert result.returncode == 0, result.stderr
+    if sys.version_info[:2] == (3, 11):
+        assert "closed during finalization" in result.stdout
+    _assert_saved(result, tmp_path, ["recording.wav"])
 
 
 def test_exit_saves_multitrack_recording_left_running(tmp_path: Path) -> None:
@@ -251,6 +261,28 @@ def test_exit_hook_skips_a_helper_thread_that_never_started(
     monkeypatch.setattr(threading, "enumerate", lambda: [helper])
 
     support_module._stop_live_recorders_at_exit()
+
+
+def test_interrupt_while_checking_for_live_recorders_still_stops_them(
+    monkeypatch: pytest.MonkeyPatch, ctrl_c: CtrlC
+) -> None:
+    recorder = _IdleRecorder()
+    recorder._lifecycle_state = "recording"
+    monkeypatch.setattr(support_module, "_exit_stop_begun", False)
+    monkeypatch.setattr(
+        support_module, "_EXIT_STOP_RECORDERS", weakref.WeakSet([recorder])
+    )
+
+    def check(candidate: _IdleRecorder) -> bool:
+        assert candidate is recorder
+        assert threading.current_thread() is not threading.main_thread()
+        ctrl_c.send()
+        return True
+
+    monkeypatch.setattr(support_module, "_is_live", check)
+    with pytest.raises(KeyboardInterrupt):
+        support_module._stop_live_recorders_at_exit()
+    assert recorder.stop_calls == 1
 
 
 def test_exit_hook_waits_for_a_start_that_is_claiming_its_recorder(

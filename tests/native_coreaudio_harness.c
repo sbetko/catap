@@ -245,10 +245,14 @@ static void check_recorder_edges(void) {
     CHECK(
         catap_recorder_read(NULL, left, 8, &info) == CATAP_STATUS_INVALID_ARGUMENT
     );
+    CHECK(
+        catap_recorder_read(recorder, left, 8, NULL) == CATAP_STATUS_INVALID_ARGUMENT
+    );
     CHECK(catap_recorder_stats(NULL, &stats) == CATAP_STATUS_INVALID_ARGUMENT);
     CHECK(catap_recorder_stats(recorder, NULL) == CATAP_STATUS_INVALID_ARGUMENT);
-    catap_recorder_destroy(NULL);
+    CHECK(catap_recorder_destroy(NULL) == CATAP_STATUS_OK);
     catap_recorder_reset(NULL);
+    catap_recorder_cancel_wait(NULL);
 
     CHECK(catap_recorder_io_proc(0, NULL, NULL, NULL, NULL, NULL, recorder) == noErr);
     CHECK(catap_recorder_stats(recorder, &stats) == CATAP_STATUS_OK);
@@ -320,7 +324,7 @@ static void check_recorder_edges(void) {
     call_io_proc(recorder, 2, group, &time);
     info = read_chunk(recorder, left, 8);
     CHECK(info.buffer_index == 0 && info.input_sample_time == 7.0);
-    CHECK(info.flags == CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME);
+    CHECK(info.flags == (CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME | CATAP_READ_CAPTURE_FAILED));
     info = read_chunk(recorder, right, 4);
     CHECK(info.buffer_index == 1 && info.input_sample_time == 7.0);
 
@@ -329,7 +333,8 @@ static void check_recorder_edges(void) {
     CHECK(stats.ring.dropped_chunks == 4 && stats.ring.dropped_frames == 6);
     CHECK(stats.ring.oversized_chunks == 1 && stats.ring.queued_chunks == 0);
     CHECK(stats.callback_failures == 0);
-    catap_recorder_destroy(recorder);
+    CHECK(stats.notification_error == 0);
+    CHECK(catap_recorder_destroy(recorder) == CATAP_STATUS_OK);
 }
 
 static uint32_t stress_frames(uint32_t sequence) {
@@ -404,17 +409,17 @@ static void run_stress(void) {
             catap_recorder_read(recorder, data, sizeof data, &info);
         if (status == CATAP_STATUS_RING_EMPTY) {
             if (done) {
+                CHECK(info.flags == CATAP_READ_CAPTURE_FAILED);
                 break;
             }
             ++empty_reads;
-            /* The Python reader polls catap_recorder_stats while the IOProc
-             * runs. */
+            /* Stats are also available while the IOProc runs. */
             CHECK(catap_recorder_stats(recorder, &stats) == CATAP_STATUS_OK);
             CHECK(stats.ring.queued_chunks <= stress_config.slot_count);
             continue;
         }
         CHECK(status == CATAP_STATUS_OK);
-        CHECK(info.flags == CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME);
+        CHECK((info.flags & ~CATAP_READ_CAPTURE_FAILED) == CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME);
         const uint32_t sequence = (uint32_t)info.input_sample_time;
         /* Groups are queued whole, so buffers 0 and 1 alternate and share a
          * sequence number, and sequence numbers only increase. */
@@ -452,7 +457,8 @@ static void run_stress(void) {
     CHECK(frames_written == frames_read + stats.ring.dropped_frames);
     /* Fail a run that never filled the ring or never found it empty. */
     CHECK(stats.ring.dropped_chunks > 0 && empty_reads > 0);
-    catap_recorder_destroy(recorder);
+    CHECK(stats.notification_error == 0);
+    CHECK(catap_recorder_destroy(recorder) == CATAP_STATUS_OK);
 }
 
 int main(void) {

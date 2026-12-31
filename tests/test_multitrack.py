@@ -100,6 +100,9 @@ class _ChunkRecorder:
     def __init__(self, chunks: list[NativeAudioChunk]) -> None:
         self._chunks = chunks
 
+    def cancel_wait(self) -> None:
+        pass
+
     def read(self) -> NativeAudioChunk | None:
         return self._chunks.pop(0) if self._chunks else None
 
@@ -703,24 +706,21 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
         assert slow_callback_started.wait(timeout=1)
         assert fast_callback_seen.wait(timeout=1)
 
-        # Confirm the fast track has returned its reservation while the slow
-        # track still owns its only slot.
-        fast = recorder._core._workers[0]
+        # The slow track is still processing its only buffer.
+        fast, slow = recorder._core._workers
+        assert not slow.has_room()
         deadline = time.monotonic() + 1
-        while not fast.try_reserve_audio_slot():
+        while not fast.has_room():
             if time.monotonic() >= deadline:
-                pytest.fail("fast track did not return its worker reservation")
+                pytest.fail("fast track did not finish its buffer")
             threading.Event().wait(0.001)
-        fast.cancel_reserved_audio_slot()
 
         assert recorder._core._drain_native_group(
             cast(Any, second_group), threading.Event()
         )
         assert recorder.capture_failed is True
-        # The first track's reservation must be returned when the last
-        # track cannot take the group. Otherwise the next group also fails.
-        assert fast.try_reserve_audio_slot()
-        fast.cancel_reserved_audio_slot()
+        # Skipping the group must not consume the first track's slot.
+        assert fast.has_room()
     finally:
         release_slow_callback.set()
         worker_errors: list[BaseException] = []
@@ -741,6 +741,8 @@ def _last_group() -> list[NativeAudioChunk]:
 
 
 class _RingRecorder(_ChunkRecorder):
+    capture_failed = False
+
     def __init__(self) -> None:
         super().__init__([])
         self.closed = False
@@ -754,6 +756,7 @@ class _RingRecorder(_ChunkRecorder):
             captured_chunks=0,
             captured_frames=0,
             callback_failures=0,
+            notification_error=0,
             last_error_status=0,
             last_error_name="OK",
             ring=NativeAudioRingStats(
@@ -796,7 +799,7 @@ def test_drain_delivers_group_landing_after_empty_read() -> None:
             return chunk
 
         def stats(self) -> NativeCoreAudioRecorderStats:
-            raise AssertionError("no failure poll is due once stop is set")
+            raise AssertionError("a stopped device needs no backlog snapshot")
 
     native = _LateCallbackRecorder()
     done_event = threading.Event()
