@@ -60,6 +60,13 @@ def _native_recorder_stat_errors(
     """Turn native recorder counters into capture-failure errors."""
     errors: list[RuntimeError] = []
     unit = "audio buffer(s)" if tracks == 1 else "audio buffer group(s)"
+    if stats.notification_error:
+        errors.append(
+            RuntimeError(
+                "Native audio reader notification failed "
+                f"(Mach error {stats.notification_error})."
+            )
+        )
     if stats.callback_failures:
         errors.append(
             RuntimeError(

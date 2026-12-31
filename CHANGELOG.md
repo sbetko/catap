@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- The reader now sleeps on a private Mach semaphore between buffers.
+  This reduces polling and can lower CPU use and delivery latency.
+  Very small buffers can cost more CPU. See the
+  [performance notes](docs/performance.md) for the real-time tradeoff.
+- The bundled native library now uses ABI version 4. If you set
+  `CATAP_NATIVE_COREAUDIO_PATH`, rebuild the library from the same revision
+  or unset the variable to use the bundled copy.
 - If AudioToolbox reports an unexpected byte count after converting a
   buffer, the WAV recording now fails and preserves the previous file.
 - A recording session now refuses to start when a newly created tap is

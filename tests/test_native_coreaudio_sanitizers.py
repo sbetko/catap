@@ -31,6 +31,8 @@ def test_native_harness_passes_under_sanitizers(
             str(_NATIVE / "include"),
             str(_NATIVE / "src" / "catap_coreaudio.c"),
             str(Path(__file__).with_name("native_coreaudio_harness.c")),
+            "-framework",
+            "CoreAudio",
             "-o",
             str(program),
         ],

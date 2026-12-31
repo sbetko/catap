@@ -1,23 +1,24 @@
 #include "catap_coreaudio.h"
 
+#include <mach/mach.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-/* Fail the build if the IOProc or any callee could allocate, lock, or call a
- * function Clang cannot verify as nonblocking. Compilers without the attribute
- * skip the check. */
-#if defined(__has_attribute)
+/* Check the whole IOProc call graph except the one signal below. */
 #if __has_attribute(nonblocking)
 #pragma clang diagnostic error "-Wfunction-effects"
 #define CATAP_NONBLOCKING __attribute__((nonblocking))
-#endif
-#endif
-#ifndef CATAP_NONBLOCKING
+#else
 #define CATAP_NONBLOCKING
 #endif
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
+               "IOProc atomics must be lock-free");
 
 typedef struct catap_audio_slot {
     uint8_t *data;
@@ -46,6 +47,11 @@ struct catap_recorder {
     atomic_ullong captured_frames;
     atomic_ullong callback_failures;
     atomic_int last_error_status;
+    semaphore_t ready;
+    pid_t owner;
+    atomic_uint pending;
+    atomic_int notification_error;
+    atomic_bool stopped;
 };
 
 static uint32_t catap_next_index(const catap_audio_ring_t *ring, uint32_t index) {
@@ -104,6 +110,33 @@ static void catap_record_drop(catap_audio_ring_t *ring, uint32_t frame_count) {
     );
 }
 
+/* The SDK lacks a nonblocking annotation for this call. A private Mach
+ * signal can make the reader runnable without waiting for it to run.
+ * See docs/performance.md for the kernel work we accept here. */
+static kern_return_t catap_signal_reader(catap_recorder_t *recorder) CATAP_NONBLOCKING {
+#if __has_attribute(nonblocking)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wfunction-effects"
+#endif
+    const kern_return_t result = semaphore_signal(recorder->ready);
+#if __has_attribute(nonblocking)
+#pragma clang diagnostic pop
+#endif
+    if (result != KERN_SUCCESS) {
+        atomic_store_explicit(&recorder->notification_error, result, memory_order_release);
+    }
+    return result;
+}
+
+/* At most one outstanding signal for data or loss. Always exchange, even
+ * when pending is set. The reader's acquire exchange then covers every
+ * publication up to that point. A later one sees zero and signals again. */
+static void catap_notify_reader(catap_recorder_t *recorder) {
+    if (!atomic_exchange_explicit(&recorder->pending, 1u, memory_order_release)) {
+        catap_signal_reader(recorder);
+    }
+}
+
 static void catap_recorder_record_failure(
     catap_recorder_t *recorder,
     int32_t status
@@ -114,6 +147,7 @@ static void catap_recorder_record_failure(
     atomic_store_explicit(
         &recorder->last_error_status, status, memory_order_relaxed
     );
+    catap_notify_reader(recorder);
 }
 
 uint32_t catap_abi_version(void) {
@@ -140,6 +174,10 @@ const char *catap_status_name(int32_t status) {
         return "UNSUPPORTED_AUDIO_LAYOUT";
     case CATAP_STATUS_INVALID_AUDIO_BUFFER:
         return "INVALID_AUDIO_BUFFER";
+    case CATAP_STATUS_SEMAPHORE_INIT_FAILED:
+        return "SEMAPHORE_INIT_FAILED";
+    case CATAP_STATUS_SEMAPHORE_DESTROY_FAILED:
+        return "SEMAPHORE_DESTROY_FAILED";
     default:
         return "UNKNOWN";
     }
@@ -203,6 +241,11 @@ int32_t catap_audio_ring_create(
             ring->storage + ((size_t)index * (size_t)slot_capacity);
         memset(ring->slots[index].data, 0, touched_bytes);
     }
+
+    /* Writing data pointers touches every metadata page except possibly
+     * the tail of the last slot. Force that page in before the first wrap. */
+    volatile catap_audio_slot_t *last = &ring->slots[slot_count];
+    last->info.input_sample_time = 0;
 
     atomic_init(&ring->write_index, 0u);
     atomic_init(&ring->read_index, 0u);
@@ -388,29 +431,73 @@ int32_t catap_recorder_create(
     atomic_init(&recorder->callback_failures, 0u);
     atomic_init(&recorder->last_error_status, CATAP_STATUS_OK);
 
+    atomic_init(&recorder->pending, 0);
+    atomic_init(&recorder->stopped, false);
+    atomic_init(&recorder->notification_error, KERN_SUCCESS);
+    recorder->owner = getpid();
+    if (semaphore_create(mach_task_self(), &recorder->ready, SYNC_POLICY_FIFO, 0)
+        != KERN_SUCCESS) {
+        catap_audio_ring_destroy(recorder->ring);
+        free(recorder);
+        return CATAP_STATUS_SEMAPHORE_INIT_FAILED;
+    }
+    /* Resolve the actual post path and consume its credit before HAL starts. */
+    if (catap_signal_reader(recorder) != KERN_SUCCESS ||
+        semaphore_timedwait(recorder->ready, (mach_timespec_t){0, 0}) != KERN_SUCCESS) {
+        catap_recorder_destroy(recorder);
+        return CATAP_STATUS_SEMAPHORE_INIT_FAILED;
+    }
     *out_recorder = recorder;
     return CATAP_STATUS_OK;
 }
 
-void catap_recorder_destroy(catap_recorder_t *recorder) {
+int32_t catap_recorder_destroy(catap_recorder_t *recorder) {
     if (recorder == NULL) {
-        return;
+        return CATAP_STATUS_OK;
+    }
+    /* A Mach port name may identify an unrelated right in a forked child. */
+    int32_t status = CATAP_STATUS_OK;
+    if (recorder->owner == getpid() &&
+        semaphore_destroy(mach_task_self(), recorder->ready) != KERN_SUCCESS) {
+        status = CATAP_STATUS_SEMAPHORE_DESTROY_FAILED;
     }
     catap_audio_ring_destroy(recorder->ring);
     free(recorder);
+    return status;
 }
 
 void catap_recorder_reset(catap_recorder_t *recorder) {
-    if (recorder == NULL) {
+    if (recorder == NULL || recorder->owner != getpid()) {
         return;
     }
+    /* The producer, reader and canceler must all be idle. Discard any
+     * unused data and stop credits before reusing the recorder. */
+    kern_return_t result;
+    do {
+        result = semaphore_timedwait(recorder->ready, (mach_timespec_t){0, 0});
+    } while (result == KERN_SUCCESS || result == KERN_ABORTED);
+    atomic_store_explicit(
+        &recorder->notification_error,
+        result == KERN_OPERATION_TIMED_OUT ? KERN_SUCCESS : result,
+        memory_order_relaxed
+    );
+    atomic_store_explicit(&recorder->pending, 0, memory_order_relaxed);
     catap_audio_ring_reset(recorder->ring);
+    atomic_store_explicit(&recorder->stopped, false, memory_order_relaxed);
     atomic_store_explicit(&recorder->captured_chunks, 0u, memory_order_relaxed);
     atomic_store_explicit(&recorder->captured_frames, 0u, memory_order_relaxed);
     atomic_store_explicit(&recorder->callback_failures, 0u, memory_order_relaxed);
     atomic_store_explicit(
         &recorder->last_error_status, CATAP_STATUS_OK, memory_order_relaxed
     );
+}
+
+void catap_recorder_cancel_wait(catap_recorder_t *recorder) {
+    if (recorder != NULL && recorder->owner == getpid() &&
+        !atomic_exchange_explicit(&recorder->stopped, true, memory_order_release)) {
+        /* A producer may have set pending without signaling yet. */
+        catap_signal_reader(recorder);
+    }
 }
 
 int32_t catap_recorder_read(
@@ -422,9 +509,48 @@ int32_t catap_recorder_read(
     if (recorder == NULL) {
         return CATAP_STATUS_INVALID_ARGUMENT;
     }
-    return catap_audio_ring_try_read(
-        recorder->ring, destination, destination_capacity, out_info
-    );
+    catap_audio_ring_t *ring = recorder->ring;
+    bool expired = false;
+    for (;;) {
+        const int32_t status = catap_audio_ring_try_read(
+            ring, destination, destination_capacity, out_info
+        );
+        if (status == CATAP_STATUS_RING_EMPTY) {
+            out_info->flags = 0;
+        } else if (status != CATAP_STATUS_OK) {
+            return status;
+        }
+        /* Report failures even with a backlog or an empty ring.
+         * Keep good audio available for the normal and final drains. */
+        if (atomic_load_explicit(&recorder->notification_error, memory_order_acquire) ||
+            atomic_load_explicit(&recorder->callback_failures, memory_order_relaxed) ||
+            atomic_load_explicit(&ring->dropped_chunks, memory_order_relaxed)) {
+            out_info->flags |= CATAP_READ_CAPTURE_FAILED;
+            return status;
+        }
+        if (status == CATAP_STATUS_OK || expired ||
+            atomic_load_explicit(&recorder->stopped, memory_order_acquire) ||
+            recorder->owner != getpid()) {
+            return status;
+        }
+
+        /* A refused post can strand the last group, failure or stop.
+         * The 100 ms backstop returns control even if the channel failed. */
+        const kern_return_t result =
+            semaphore_timedwait(recorder->ready, (mach_timespec_t){0, 100000000});
+        if (result == KERN_SUCCESS) {
+            /* Only a consumed signal lets us clear pending. Recheck the
+             * ring after clearing it, even if the signal was for old data. */
+            atomic_exchange_explicit(&recorder->pending, 0u, memory_order_acquire);
+        } else if (result == KERN_OPERATION_TIMED_OUT) {
+            expired = true;
+        } else if (result != KERN_ABORTED) {
+            atomic_store_explicit(
+                &recorder->notification_error, result, memory_order_release
+            );
+        }
+        /* Always recheck the ring, including after an interrupted wait. */
+    }
 }
 
 int32_t catap_recorder_stats(
@@ -435,6 +561,8 @@ int32_t catap_recorder_stats(
         return CATAP_STATUS_INVALID_ARGUMENT;
     }
 
+    out_stats->notification_error =
+        atomic_load_explicit(&recorder->notification_error, memory_order_acquire);
     out_stats->captured_chunks =
         atomic_load_explicit(&recorder->captured_chunks, memory_order_relaxed);
     out_stats->captured_frames =
@@ -545,6 +673,7 @@ OSStatus catap_recorder_io_proc(
             (unsigned long long)oversized_count,
             memory_order_relaxed
         );
+        catap_notify_reader(recorder);
         return noErr;
     }
 
@@ -556,6 +685,7 @@ OSStatus catap_recorder_io_proc(
         for (uint32_t index = 0; index < buffer_count; ++index) {
             catap_record_drop(recorder->ring, frame_counts[index]);
         }
+        catap_notify_reader(recorder);
         return noErr;
     }
 
@@ -599,5 +729,6 @@ OSStatus catap_recorder_io_proc(
         (unsigned long long)group_frame_count * (unsigned long long)buffer_count,
         memory_order_relaxed
     );
+    catap_notify_reader(recorder);
     return noErr;
 }

@@ -12,13 +12,14 @@ from typing import Final
 
 _LIBRARY_NAME: Final = "libcatap_coreaudio.dylib"
 _ENV_LIBRARY_PATH: Final = "CATAP_NATIVE_COREAUDIO_PATH"
-_ABI_VERSION: Final = 2
+_ABI_VERSION: Final = 4
 
 CATAP_MAX_BUFFERS: Final = 16
 
 CATAP_STATUS_OK: Final = 0
 CATAP_STATUS_RING_EMPTY: Final = 2
 CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME: Final = 1
+CATAP_READ_CAPTURE_FAILED: Final = 2
 
 
 class NativeCoreAudioUnavailable(RuntimeError):
@@ -71,6 +72,7 @@ class _RecorderStats(ctypes.Structure):
         ("captured_frames", ctypes.c_uint64),
         ("callback_failures", ctypes.c_uint64),
         ("last_error_status", ctypes.c_int32),
+        ("notification_error", ctypes.c_int32),
         ("ring", _AudioRingStats),
     ]
 
@@ -106,6 +108,7 @@ class NativeCoreAudioRecorderStats:
     callback_failures: int
     last_error_status: int
     last_error_name: str
+    notification_error: int
     ring: NativeAudioRingStats
 
 
@@ -120,19 +123,19 @@ class NativeCoreAudioLibrary:
             raise NativeCoreAudioUnavailable(
                 f"Failed to load native Core Audio dylib at {self.path}: {exc}"
             ) from exc
-        self._bind()
+        # Check before looking up symbols a previous build may not export.
+        self._cdll.catap_abi_version.argtypes = []
+        self._cdll.catap_abi_version.restype = ctypes.c_uint32
         version = self.abi_version()
         if version != _ABI_VERSION:
             raise NativeCoreAudioUnavailable(
                 "Unsupported native Core Audio ABI version "
                 f"{version}; expected {_ABI_VERSION}"
             )
+        self._bind()
 
     def _bind(self) -> None:
         lib = self._cdll
-
-        lib.catap_abi_version.argtypes = []
-        lib.catap_abi_version.restype = ctypes.c_uint32
 
         lib.catap_status_name.argtypes = [ctypes.c_int32]
         lib.catap_status_name.restype = ctypes.c_char_p
@@ -144,7 +147,10 @@ class NativeCoreAudioLibrary:
         lib.catap_recorder_create.restype = ctypes.c_int32
 
         lib.catap_recorder_destroy.argtypes = [ctypes.c_void_p]
-        lib.catap_recorder_destroy.restype = None
+        lib.catap_recorder_destroy.restype = ctypes.c_int32
+
+        lib.catap_recorder_cancel_wait.argtypes = [ctypes.c_void_p]
+        lib.catap_recorder_cancel_wait.restype = None
 
         lib.catap_recorder_read.argtypes = [
             ctypes.c_void_p,
@@ -220,7 +226,7 @@ class NativeCoreAudioRecorder:
                 "Native recorder supports 1 to "
                 f"{CATAP_MAX_BUFFERS} buffers, got {len(channel_counts)}"
             )
-        # The config crosses the ABI as UInt32 fields; ctypes would silently
+        # Ring sizes cross the ABI as UInt32 fields; ctypes would silently
         # truncate larger values into a tiny (or invalid) ring.
         for name, value in (
             ("slot_count", slot_count),
@@ -234,6 +240,7 @@ class NativeCoreAudioRecorder:
         self._library = load_native_coreaudio() if library is None else library
         self._handle = ctypes.c_void_p()
         self._read_buffer = ctypes.create_string_buffer(slot_capacity)
+        self.capture_failed = False
         config = _RecorderConfig(
             slot_count=slot_count,
             slot_capacity=slot_capacity,
@@ -265,7 +272,9 @@ class NativeCoreAudioRecorder:
         if handle.value is None:
             return
         self._handle = ctypes.c_void_p()
-        self._library.cdll.catap_recorder_destroy(handle)
+        # Destroy consumes the handle even on a semaphore cleanup error.
+        status = self._library.cdll.catap_recorder_destroy(handle)
+        self._library.raise_for_status(status)
 
     def abandon(self) -> None:
         """Leak native state that Core Audio may still reference.
@@ -292,12 +301,17 @@ class NativeCoreAudioRecorder:
         if hasattr(self, "_handle") and hasattr(self, "_library"):
             self.close()
 
-    def read(self) -> NativeAudioChunk | None:
-        """Return the oldest captured chunk, or None when there is none.
+    def cancel_wait(self) -> None:
+        """Wake the reader for a prompt stop, including the final drain."""
+        self._library.cdll.catap_recorder_cancel_wait(self._handle)
 
-        Call this from one thread at a time: the native ring supports one
-        reader, and every call reads into the same buffer before copying the
-        chunk out of it.
+    def read(self) -> NativeAudioChunk | None:
+        """Return the oldest chunk or None if the ring stays empty.
+
+        If the ring is empty, the reader can wait for audio, failure,
+        cancellation or a timeout. Either result can set ``capture_failed``.
+        Only one thread may read at a time. Each call reuses the same
+        buffer and copies the audio into bytes before returning a chunk.
         """
         info = _AudioChunkInfo()
         status = int(
@@ -308,13 +322,16 @@ class NativeCoreAudioRecorder:
                 info,
             )
         )
+        flags = info.flags
+        if flags & CATAP_READ_CAPTURE_FAILED:
+            self.capture_failed = True
         if status == CATAP_STATUS_RING_EMPTY:
             return None
         self._library.raise_for_status(status)
 
         sample_time = (
             info.input_sample_time
-            if info.flags & CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME
+            if flags & CATAP_CHUNK_HAS_INPUT_SAMPLE_TIME
             else None
         )
         return NativeAudioChunk(
@@ -338,6 +355,7 @@ class NativeCoreAudioRecorder:
             callback_failures=stats.callback_failures,
             last_error_status=stats.last_error_status,
             last_error_name=self._library.status_name(stats.last_error_status),
+            notification_error=stats.notification_error,
             ring=_ring_stats_from_native(stats.ring),
         )
 

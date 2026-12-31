@@ -618,11 +618,13 @@ system-audio-capture entitlement.
 3. Aggregate device: creates a private Core Audio aggregate device containing
    the tap, matching Apple's documented tap-capture path. `catap` destroys the
    aggregate when recording stops.
-4. Audio capture: registers the bundled native dylib's `AudioDeviceIOProc`
-   and copies tap audio into a preallocated native ring.
-5. A Python drain thread feeds a worker for each requested WAV and a worker
-   for each callback track. Both workers share immutable audio bytes when
-   a track goes to both destinations.
+4. The native `AudioDeviceIOProc` copies each group of buffers into a
+   preallocated ring. A private Mach semaphore wakes the reader when
+   audio arrives or the capture loses a group.
+5. A Python drain thread waits in native code with the GIL released. It
+   feeds a worker for each requested WAV and a worker for each callback
+   track. Both workers share immutable audio bytes when a track goes to
+   both destinations.
 
 See [`docs/core-audio-notes.md`](https://github.com/sbetko/catap/blob/main/docs/core-audio-notes.md) for Core Audio
 details and [`docs/performance.md`](https://github.com/sbetko/catap/blob/main/docs/performance.md) for the callback and

@@ -20,7 +20,6 @@ import os
 import stat
 import tempfile
 import threading
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,9 +68,6 @@ from catap.audio_buffer import AudioBuffer, AudioStreamFormat, _format_id_to_fou
 from catap.bindings.tap import AudioTapNotFoundError
 from catap.drift import DriftCompensationQuality
 from catap.events import AudioPropertyEvent, kAudioObjectSystemObject
-
-_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
-_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
 
 # A live IOProc outlasts its drain thread if a read fails. Property
 # listeners are optional, and the exit registry holds only weak references.
@@ -744,7 +740,6 @@ class _CaptureCore:
         abort_event: threading.Event,
         done_event: threading.Event,
     ) -> None:
-        next_failure_poll = 0.0
         try:
             while True:
                 drained = self._drain_native_group(native_recorder, abort_event)
@@ -765,14 +760,12 @@ class _CaptureCore:
                             break
                     return
 
-                # Under sustained overload the ring may never empty. Check
-                # between whole groups so a waiting owner can still react.
-                now = time.monotonic()
-                if now >= next_failure_poll:
-                    self._poll_native_capture_failure(native_recorder)
-                    next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
-                if not drained:
-                    stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
+                if native_recorder.capture_failed:
+                    self._capture_failure_event.set()
+                    if not drained:
+                        # Once the native recorder reports a failure, reads skip
+                        # the wait. Avoid spinning while we drain the ring.
+                        stop_event.wait(0.001)
         except BaseException as exc:
             failure = _translate_exception(
                 RuntimeError, f"Drain thread failed: {exc}", exc
@@ -782,15 +775,6 @@ class _CaptureCore:
             self._capture_failure_event.set()
         finally:
             done_event.set()
-
-    def _poll_native_capture_failure(
-        self,
-        native_recorder: NativeCoreAudioRecorder,
-    ) -> None:
-        """Wake the owner when native group or ring counters turn nonzero."""
-        stats = native_recorder.stats()
-        if stats.callback_failures or stats.ring.dropped_chunks:
-            self._capture_failure_event.set()
 
     def _start_drain(self, native_recorder: NativeCoreAudioRecorder) -> None:
         self._drain_stop_event = threading.Event()
@@ -813,10 +797,16 @@ class _CaptureCore:
 
     def _stop_drain(self, *, drain_remaining: bool) -> list[BaseException]:
         errors: list[BaseException] = []
-        if self._drain_stop_event is not None:
-            self._drain_stop_event.set()
         if not drain_remaining and self._drain_abort_event is not None:
             self._drain_abort_event.set()
+        if self._drain_stop_event is not None:
+            self._drain_stop_event.set()
+            if self._native_recorder is not None:
+                try:
+                    self._native_recorder.cancel_wait()
+                except BaseException as exc:
+                    # A timed read can still return. Join it before cleanup.
+                    errors.append(exc)
 
         thread = self._drain_thread
         if thread is not None and thread.is_alive():
@@ -850,8 +840,12 @@ class _CaptureCore:
         capture_session = self._capture_session
         io_proc_destroyed = capture_session is None or capture_session.io_proc_destroyed
         safe_to_close = io_proc_destroyed and drain_quiesced
+        errors: list[BaseException] = []
         if safe_to_close:
-            native_recorder.close()
+            try:
+                native_recorder.close()
+            except BaseException as exc:
+                errors.append(exc)
         else:
             if capture_session is not None:
                 # Keep a process-lifetime reference before clearing the
@@ -861,17 +855,16 @@ class _CaptureCore:
                         (capture_session, native_recorder)
                     )
             native_recorder.abandon()
+            errors.append(
+                RuntimeError(
+                    "Retained native recorder state because cleanup did not confirm "
+                    "both IOProc destruction and drain quiescence."
+                )
+            )
         with _NATIVE_OWNERS_LOCK:
             _NATIVE_OWNERS.discard(self)
         self._native_recorder = None
-        if safe_to_close:
-            return []
-        return [
-            RuntimeError(
-                "Retained native recorder state because cleanup did not confirm "
-                "both IOProc destruction and drain quiescence."
-            )
-        ]
+        return errors
 
     def start(self) -> None:
         """Start the capture, undoing the start if Ctrl-C arrives during it."""

@@ -100,6 +100,9 @@ class _ChunkRecorder:
     def __init__(self, chunks: list[NativeAudioChunk]) -> None:
         self._chunks = chunks
 
+    def cancel_wait(self) -> None:
+        pass
+
     def read(self) -> NativeAudioChunk | None:
         return self._chunks.pop(0) if self._chunks else None
 
@@ -738,6 +741,8 @@ def _last_group() -> list[NativeAudioChunk]:
 
 
 class _RingRecorder(_ChunkRecorder):
+    capture_failed = False
+
     def __init__(self) -> None:
         super().__init__([])
         self.closed = False
@@ -751,6 +756,7 @@ class _RingRecorder(_ChunkRecorder):
             captured_chunks=0,
             captured_frames=0,
             callback_failures=0,
+            notification_error=0,
             last_error_status=0,
             last_error_name="OK",
             ring=NativeAudioRingStats(
@@ -793,7 +799,7 @@ def test_drain_delivers_group_landing_after_empty_read() -> None:
             return chunk
 
         def stats(self) -> NativeCoreAudioRecorderStats:
-            raise AssertionError("no failure poll is due once stop is set")
+            raise AssertionError("a stopped device needs no backlog snapshot")
 
     native = _LateCallbackRecorder()
     done_event = threading.Event()
