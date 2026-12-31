@@ -224,6 +224,16 @@ def test_find_process_by_name_prefers_exact_name_match(
     )
 
 
+def test_find_process_by_name_ignores_whitespace_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = process_module.AudioProcess(1, os.getpid() + 1, None, "Music Helper", True)
+    monkeypatch.setattr(process_module, "list_audio_processes", lambda: [app])
+
+    assert process_module.find_process_by_name(" ") is None
+    assert process_module.find_process_by_name(" Helper") is app
+
+
 def test_find_process_by_name_raises_on_ambiguous_partial_match(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

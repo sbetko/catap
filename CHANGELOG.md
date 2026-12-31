@@ -4,16 +4,88 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- A recording session now refuses to start when a newly created tap is
+  missing a requested process exclusion. This can happen if an excluded
+  app has quit since the session was built. Create a fresh session after
+  an app restarts.
+- Fixed `set_processes()` rejecting a session's own process tap when Core
+  Audio added a bundle ID. A bundle-ID session still refuses process
+  changes after the app quits. Changing mute now keeps the requested
+  sources for the next take.
+- Process and device names made up entirely of whitespace no longer
+  select an app or device by partial match.
+- Prevented a mute change and a process change from overwriting each other.
+  Concurrent live tap changes on one session can now raise `RuntimeError`.
+  A single Ctrl-C on the main thread lets an update finish before raising.
+- Fixed overlapping session starts leaving a hidden recording running,
+  and an earlier `record_for()` stopping a later take. Overlapping control
+  calls can now raise `RuntimeError` while the first is still in progress.
+  To keep each timer tied to its recording, `record_for()` no longer calls
+  session subclass overrides of `start()`, `wait_for_capture_failure()` or
+  `close()`.
+- Fixed a canceled start replacing an existing WAV or discarding a later
+  take when Ctrl-C was pressed twice. A file can now be saved only after
+  the outermost start has succeeded.
+- If a second Ctrl-C interrupts `record_for()` while it saves, the next
+  control call on the main thread waits for that cleanup to finish.
+- Fixed a hang when the first Ctrl-C arrived just before the main thread
+  blocked and the second failed to interrupt a stuck `stop()`.
+- A callback that tries to stop its own session can no longer prevent the
+  owning thread from closing it at the end of a `with` block.
+- Fixed status queries raising `AttributeError` or `IndexError` while
+  another thread started a recording or recovered from a failed start.
+- Multitrack errors for a full native ring now report dropped groups and
+  frames per track, matching the units used for the WAV and callback
+  queues. Previously the error summed the frames across all tracks.
+- Empty strings as Python output paths or directories now raise `ValueError`.
+  With a callback they could silently disable a WAV. An empty directory
+  could replace files in the current folder. Use `None` to stream a track
+  without saving it, or `"."` to select the current directory.
+- Multitrack sessions now reject hard links to the same output file when
+  you build the session, before creating any taps. Startup rechecks paths
+  in case the files or current directory changed.
+- `catap record` now stops before recording if any requested exclusion
+  cannot be resolved. Previously, a missing app name, PID or audio object
+  ID produced a warning and the command recorded without that exclusion.
+  Scripts that listed optional exclusions must now omit absent processes.
+- An empty `include` in `record_device()` or `RecordingSession.from_device()`
+  now raises `ValueError` instead of recording every app on the device.
+  Omit `include` to record the device mix, including in wrappers that
+  pass only an `exclude` list.
 - Pressing Ctrl-C just as a lifecycle helper starts no longer leaves an
   unstarted thread holding the recorder in memory. On CPython 3.14, this
   also fixes a hang in `start()`, `stop()`, or `close()`.
+- The CLI no longer risks hanging when Ctrl-C interrupts the watch command
+  as it starts waiting or interrupts an earlier Ctrl-C handler.
+- Ctrl-C during CLI startup no longer replaces an earlier recording with
+  a short or empty take. Once the CLI announces the recording, Ctrl-C
+  still stops and saves it.
+- If a pipe breaks while the CLI announces a recording, it keeps any
+  audio in partial files and leaves previous recordings untouched.
+  Ctrl-C still saves the take if the pipe closes at the same time.
 - Multitrack recording now signals a detected aggregate sample rate or
   stream format change during capture, even if the format returns to normal
   before `stop()`. A resampled tap changing only its own rate while a
   hardware input clocks the recording no longer fails the capture.
+- A full native ring can now wake `wait_for_capture_failure()` even if
+  audio keeps arriving faster than the drain thread can read it. Previously
+  the thread checked for dropped or rejected buffers only after catching up.
+- If Core Audio fails to stop a device, the drain thread finishes the audio
+  queued when it sees the stop request. A device that keeps sending audio
+  can no longer keep that thread busy until the shutdown timeout.
 - Sessions and recorders expose `sample_time_discontinuities`. The CLI
   warns about jumps in the input sample clock, which can indicate gaps
   even when the recording finishes successfully.
+- A single Ctrl-C while the exit hook launches or waits for its stop
+  workers no longer aborts saving active recordings. In the fallback
+  without threads, an interrupted stop still lets other recorders finish.
+- A thread waiting in `wait_for_capture_failure()` wakes when that capture
+  ends, even on a clean stop. Restarting cannot change the result of an
+  earlier wait. Interrupting a wait no longer risks blocking failure
+  reporting and shutdown.
+- Calling `wait_for_capture_failure()` from the recording's own callback
+  now raises `RuntimeError` if it would wait indefinitely. Check
+  `capture_failed` there to avoid holding up `stop()`.
 - `stop()` no longer deletes the audio of a failed recording. When a capture
   fails (dropped buffers, a vanished tap, a format change, a full disk, or an
   exception in `on_buffer`), any recorded audio is kept beside the output path

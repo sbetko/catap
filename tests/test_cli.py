@@ -8,7 +8,9 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from queue import SimpleQueue
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -62,10 +64,10 @@ def test_capture_wait_skips_waiter_when_stop_was_already_requested() -> None:
             del timeout
             raise AssertionError("failure waiter should not be called")
 
-    stop_event = threading.Event()
-    stop_event.set()
+    stop: SimpleQueue[None] = SimpleQueue()
+    stop.put(None)
 
-    cli._wait_for_stop_or_capture_failure(_UnexpectedWaiter(), stop_event, None)
+    cli._wait_for_stop_or_capture_failure(_UnexpectedWaiter(), stop, None)
 
 
 def test_capture_wait_preserves_monotonic_duration_deadline(
@@ -86,7 +88,7 @@ def test_capture_wait_preserves_monotonic_duration_deadline(
 
     cli._wait_for_stop_or_capture_failure(
         _AdvancingWaiter(),
-        threading.Event(),
+        SimpleQueue(),
         0.25,
     )
 
@@ -327,6 +329,33 @@ def test_record_reports_unsupported_format_without_traceback(
     assert "Traceback" not in captured.err
 
 
+def test_broken_pipe_announcing_live_tap_closes_the_session(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _Session(_SuccessfulSession):
+        closed = False
+        incomplete = False
+
+        def _mark_incomplete(self) -> None:
+            self.incomplete = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    def announce() -> None:
+        raise BrokenPipeError("pipe closed")
+
+    session = _Session(object(), "test.wav")
+    previous = signal.getsignal(signal.SIGINT)
+    code = cli._run_capture(session, 0.01, on_started=announce, on_stopped=lambda: None)
+
+    assert code == 1
+    assert session.closed
+    assert session.incomplete
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert "Recording error: pipe closed" in capsys.readouterr().err
+
+
 def test_record_reports_runtime_error_during_stop_without_traceback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -561,6 +590,44 @@ def test_record_does_not_warn_when_capture_has_audio(
     assert "contained only silence" not in captured.err
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--system", "-e", "Missing"],
+        ["--system", "--exclude-pid", "999"],
+        ["--system", "--exclude-audio-id", "99"],
+        ["--system", "-e", "Music", "-e", "Missing"],
+        ["--system", "--exclude-pid", "111", "--exclude-audio-id", "99"],
+        ["--device", "Speakers", "-e", "Missing"],
+    ],
+)
+def test_record_refuses_to_capture_without_every_exclusion(
+    args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    music = AudioProcess(11, 111, "com.apple.Music", "Music", True)
+
+    def unexpected_tap(*args: object, **kwargs: object) -> None:
+        pytest.fail("An unresolved exclusion must prevent tap creation")
+
+    _set_cli_symbols(
+        monkeypatch,
+        find_process_by_name=lambda name: music if name == "Music" else None,
+        list_audio_processes=lambda: [music],
+        _resolve_device_output_stream=lambda *_: SimpleNamespace(
+            device_name="Speakers", stream_index=0
+        ),
+        build_system_tap_description=unexpected_tap,
+        build_device_tap_description=unexpected_tap,
+    )
+
+    assert main(["record", *args]) == 1
+    captured = capsys.readouterr()
+    assert "No audio process found" in captured.err
+    assert "Excluding:" not in captured.out
+
+
 def test_system_record_can_exclude_by_pid_and_audio_object_id(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -593,6 +660,8 @@ def test_system_record_can_exclude_by_pid_and_audio_object_id(
             "--exclude-pid",
             "111",
             "--exclude-audio-id",
+            "11",
+            "--exclude-audio-id",
             "12",
             "-d",
             "0.001",
@@ -604,6 +673,7 @@ def test_system_record_can_exclude_by_pid_and_audio_object_id(
 
     assert exit_code == 0
     assert seen == {"excluded": (music, tone)}
+    assert captured.out.count("Excluding:") == 2
     assert "Excluding: Music (PID: 111, Audio ID: 11)" in captured.out
     assert "Excluding: Unknown (PID: 222, Audio ID: 12)" in captured.out
 
@@ -842,7 +912,12 @@ class _FakeSignalModule:
     def interrupt(self) -> None:
         handler = self.handlers[0]
         assert callable(handler)
-        handler(signal.SIGINT, None)
+        # Model an interrupt while Event.wait() or an earlier handler holds
+        # the event lock. Acquiring it again would hang the test process.
+        with patch.object(
+            threading.Event, "set", side_effect=AssertionError("reentrant Event.set")
+        ):
+            handler(signal.SIGINT, None)
 
 
 class _NonReentrantStdout:
@@ -938,7 +1013,39 @@ def test_recording_warns_about_sample_time_jumps_after_saving(
 
 
 @pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
-def test_recording_interrupt_handler_only_sets_stop_event(
+def test_ctrl_c_during_startup_closes_without_publishing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    signals = _FakeSignalModule()
+    calls: list[str] = []
+
+    class _Session(_InterruptibleSession):
+        def start(self) -> None:
+            signals.interrupt()
+
+        def _mark_incomplete(self) -> None:
+            calls.append("incomplete")
+
+        def stop(self) -> None:
+            calls.append("stop")
+
+        def close(self) -> None:
+            calls.append("close")
+
+    session = _Session()
+    _install_interruptible_recording(monkeypatch, session, signals)
+
+    assert main(argv) == 1
+    assert "canceled during startup" in capsys.readouterr().err
+    assert calls == ["incomplete", "close"]
+    assert session.wait_calls == 0
+    assert signals.handlers[-1] == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+def test_recording_interrupt_handler_only_requests_stop(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
 ) -> None:
@@ -984,6 +1091,40 @@ def test_recording_prints_stopping_message_once_after_interrupt(
     recorded = captured.out.index("Recorded 0.01 seconds\n")
     assert recording < stopping < recorded
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("argv", _RECORDING_COMMANDS)
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_pipe_closing_on_ctrl_c_still_stops_and_reports_any_save_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    save_fails: bool,
+) -> None:
+    calls = []
+
+    class _Session(_InterruptibleSession):
+        def stop(self) -> None:
+            calls.append("stop")
+            if save_fails:
+                raise OSError("Audio kept in meeting.wav.tmp.partial")
+
+        def close(self) -> None:
+            calls.append("close")
+
+    def broken() -> None:
+        raise BrokenPipeError("pipe closed")
+
+    signals = _FakeSignalModule()
+    session = _Session(on_wait=signals.interrupt)
+    _install_interruptible_recording(monkeypatch, session, signals)
+    stdout = _NonReentrantStdout(interrupt_on="\nStopping recording", interrupt=broken)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    assert main(argv) == 1
+    assert calls == ["stop", "close"]
+    error = capsys.readouterr().err
+    assert ("meeting.wav.tmp.partial" if save_fails else "pipe closed") in error
 
 
 class _SlowStdout:

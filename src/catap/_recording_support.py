@@ -21,59 +21,11 @@ _RecordingFailure: TypeAlias = OSError | RuntimeError
 _ErrorT = TypeVar("_ErrorT", bound=BaseException)
 
 _DEFAULT_MAX_PENDING_BUFFERS = 256
-_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS = 0.001
-_NATIVE_FAILURE_POLL_INTERVAL_SECONDS = 0.1
-
-
-def _run_native_drain_loop(
-    stop_event: threading.Event,
-    abort_event: threading.Event,
-    done_event: threading.Event,
-    *,
-    drain: Callable[[], bool],
-    poll_failure: Callable[[], None],
-    record_failure: Callable[[RuntimeError], None],
-) -> None:
-    """Drain audio from the native ring to the workers until stopped or aborted.
-
-    ``drain`` reads until the ring is empty or ``abort_event`` is set and
-    returns whether it read anything. On a clean stop, callers set ``stop_event``
-    only after stopping the audio device, so one final ``drain()`` pass catches
-    any last buffer written before the IOProc stopped. ``abort_event`` skips that
-    final pass.
-    """
-    next_failure_poll = 0.0
-    try:
-        while True:
-            drained = drain()
-            if abort_event.is_set():
-                return
-            if stop_event.is_set():
-                drain()
-                return
-            now = time.monotonic()
-            if now >= next_failure_poll:
-                poll_failure()
-                next_failure_poll = now + _NATIVE_FAILURE_POLL_INTERVAL_SECONDS
-            if not drained:
-                stop_event.wait(_NATIVE_DRAIN_IDLE_INTERVAL_SECONDS)
-    except BaseException as exc:
-        failure = _translate_exception(
-            RuntimeError,
-            f"Drain thread failed: {exc}",
-            exc,
-        )
-        assert isinstance(failure, RuntimeError)
-        record_failure(failure)
-    finally:
-        done_event.set()
-
 
 # Shared with _shield.py so the exit hook can find and join helper threads.
 _HELPER_THREAD_NAME = "catap-lifecycle"
 # Total time the interpreter-exit hook waits for live recorders to stop.
 _EXIT_STOP_TIMEOUT_SECONDS = 30.0
-_EXIT_STOP_RETRY_INTERVAL_SECONDS = 0.01
 
 
 class _LifecycleBusyError(RuntimeError):
@@ -98,7 +50,7 @@ class _ExitStoppable(Protocol):
     @property
     def needs_cleanup(self) -> bool: ...
 
-    def stop(self) -> None: ...
+    def _stop_at_exit(self) -> None: ...
 
 
 def _is_live(recorder: _ExitStoppable) -> bool:
@@ -137,19 +89,14 @@ def _stop_recorder_at_exit(recorder: _ExitStoppable) -> None:
     In the unthreaded fallback, an uncaught exception on the main thread
     would skip stopping the remaining recorders.
     """
-    while True:
-        try:
-            recorder.stop()
-        except _LifecycleBusyError:
-            # A start() or stop() is still running on another thread. Let it
-            # finish, then stop whatever it left live.
-            time.sleep(_EXIT_STOP_RETRY_INTERVAL_SECONDS)
-            continue
-        except _NotRecordingError:
-            pass  # It left nothing live.
-        except Exception:
-            traceback.print_exc()
-        return
+    try:
+        recorder._stop_at_exit()
+    except _NotRecordingError:
+        pass  # An earlier call left nothing live.
+    except BaseException:
+        # Even a Ctrl-C in the unthreaded fallback must leave the
+        # other recordings a chance to finish.
+        traceback.print_exc()
 
 
 def _stop_live_recorders_at_exit() -> None:
@@ -167,6 +114,17 @@ def _stop_live_recorders_at_exit() -> None:
             recorder for recorder in _EXIT_STOP_RECORDERS if _is_live(recorder)
         ]
 
+    if recorders:
+        # Ctrl-C while launching or joining the stop workers would let the
+        # interpreter tear them down before they can finish the files.
+        from catap._shield import _LifecycleShield
+
+        _LifecycleShield().run(lambda: _finish_at_exit(recorders))
+    else:
+        _finish_at_exit(recorders)
+
+
+def _finish_at_exit(recorders: Sequence[_ExitStoppable]) -> None:
     threads: list[threading.Thread] = []
     unthreaded: list[_ExitStoppable] = []
     for recorder in recorders:
@@ -193,7 +151,11 @@ def _stop_live_recorders_at_exit() -> None:
     for thread in threading.enumerate():
         # Skip unstarted threads (for example after Ctrl-C in Thread.start()),
         # because join() raises RuntimeError on them.
-        if thread.name == _HELPER_THREAD_NAME and thread.is_alive():
+        if (
+            thread.name == _HELPER_THREAD_NAME
+            and thread is not threading.current_thread()
+            and thread.is_alive()
+        ):
             thread.join(max(0.0, deadline - time.monotonic()))
 
     unfinished = sum(thread.is_alive() for thread in threads)
@@ -236,17 +198,78 @@ def _output_path_key(path: Path) -> str:
     return _caseless_key(str(path.resolve(strict=False)))
 
 
+def _normalize_track_output_paths(
+    output_paths: str | Path | Sequence[str | Path | None],
+    track_count: int,
+    on_track_buffer: Callable[[int, AudioBuffer], None] | None,
+) -> list[Path | None]:
+    """Require a destination or callback on every track."""
+    if isinstance(output_paths, (str, Path)):
+        output_paths = [output_paths] if output_paths else []
+    if len(output_paths) != track_count:
+        raise ValueError(
+            f"Expected {track_count} output paths (input streams first, "
+            f"then taps), got {len(output_paths)}"
+        )
+
+    paths: list[Path | None] = []
+    for index, path in enumerate(output_paths):
+        if path == "":
+            raise ValueError(f"output_paths[{index}] must not be empty")
+        paths.append(Path(path) if path is not None else None)
+
+    _validate_distinct_output_paths(paths)
+    if on_track_buffer is None and None in paths:
+        missing = [index for index, path in enumerate(paths) if path is None]
+        raise ValueError(
+            "Every track needs an output path unless on_track_buffer is set; "
+            f"track(s) {missing} have neither"
+        )
+    return paths
+
+
+def _validate_distinct_output_paths(paths: Sequence[Path | None]) -> None:
+    """Check both names and hard links when building or restarting a capture."""
+    # With no other path to collide with, let setup report any open error.
+    if sum(path is not None for path in paths) < 2:
+        return
+    names: dict[str, int] = {}
+    files: dict[tuple[int, int], int] = {}
+    for index, path in enumerate(paths):
+        if path is None:
+            continue
+        try:
+            key = _output_path_key(path)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                f"Could not resolve output path for track {index}: {path}: {exc}"
+            ) from exc
+        previous = names.setdefault(key, index)
+        if previous == index:
+            # Same identity check as Path.samefile(), with one stat per path.
+            with contextlib.suppress(OSError):
+                info = path.stat()
+                previous = files.setdefault((info.st_dev, info.st_ino), index)
+        if previous != index:
+            raise ValueError(
+                "Output paths for tracks "
+                f"{previous} and {index} refer to the same output file: "
+                f"{paths[previous]} and {path}"
+            )
+
+
 def _validate_recording_target(
     output_path: str | Path | None,
     on_buffer: Callable[[AudioBuffer], None] | None,
 ) -> Path | None:
     """Normalize the recording target and reject target-less captures."""
-    normalized_output_path = Path(output_path) if output_path else None
-    if normalized_output_path is None and on_buffer is None:
+    if output_path == "":
+        raise ValueError("output_path must not be empty. Use None to stream only.")
+    if output_path is None and on_buffer is None:
         raise ValueError(
             "output_path must be provided unless on_buffer is set for streaming mode"
         )
-    return normalized_output_path
+    return Path(output_path) if output_path is not None else None
 
 
 def _validate_max_pending_buffers(value: int) -> int:

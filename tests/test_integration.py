@@ -270,7 +270,7 @@ def test_record_system_audio_smoke(tmp_path) -> None:
 
 
 def test_record_multitrack_smoke(tmp_path) -> None:
-    """Two players recorded as separate sample-synchronized tracks."""
+    """Two players produce separate files with equal frame counts."""
     if not RUN_INTEGRATION:
         pytest.skip("set CATAP_RUN_INTEGRATION=1 to run integration smoke tests")
 
@@ -323,14 +323,14 @@ def test_record_multitrack_smoke(tmp_path) -> None:
             assert wav_file.getframerate() > 0
             frame_counts.add(wav_file.getnframes())
     assert len(frame_counts) == 1, (
-        f"multitrack outputs are not sample-locked: {frame_counts}"
+        f"multitrack outputs have different frame counts: {frame_counts}"
     )
 
 
 def test_record_multitrack_with_microphone_delivers_aligned_tracks(
     tmp_path,
 ) -> None:
-    """A real microphone track stays aligned with a non-silent tap track."""
+    """Check track lengths, rates, microphone activity and the digital tone."""
     if not RUN_TONE_INTEGRATION:
         pytest.skip(
             "set CATAP_RUN_TONE_INTEGRATION=1 to run the microphone multitrack test"
@@ -489,14 +489,12 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
     tap_id = create_process_tap(description)
     tap_is_live = True
     output_path = tmp_path / "disappearing-tap.wav"
-    start_returned = threading.Event()
-
-    class _SignalingRecordingSession(RecordingSession):
-        def start(self) -> None:
-            super().start()
-            start_returned.set()
-
-    session = _SignalingRecordingSession.from_tap(tap_id, output_path)
+    # Wait for actual delivery, including zero-valued audio, so the test
+    # also verifies that the prefix survives loss of the source.
+    received = threading.Event()
+    session = RecordingSession.from_tap(
+        tap_id, output_path, on_buffer=lambda _: received.set()
+    )
     failures: list[BaseException] = []
 
     def record() -> None:
@@ -508,8 +506,8 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
     recording_thread = threading.Thread(target=record)
     try:
         recording_thread.start()
-        assert start_returned.wait(timeout=3.0), (
-            failures[0] if failures else "capture did not start"
+        assert received.wait(timeout=3.0), (
+            failures[0] if failures else "no input buffer arrived"
         )
         assert session.is_recording
 
@@ -528,6 +526,9 @@ def test_record_for_wakes_when_existing_tap_disappears(tmp_path) -> None:
         assert "disappeared" in str(failures[0]).lower()
         assert session.capture_failed
         assert not output_path.exists()
+        (kept,) = tmp_path.glob("*.partial")
+        with wave.open(str(kept), "rb") as wav_file:
+            assert wav_file.getnframes() == session.frames_recorded > 0
     finally:
         if tap_is_live:
             destroy_process_tap(tap_id)

@@ -413,15 +413,21 @@ def test_public_names() -> None:
     ]
 
 
-@pytest.mark.parametrize("output_path", [None, ""])
-def test_constructor_requires_output_path_or_on_buffer(output_path: str | None) -> None:
+def test_constructor_requires_output_path_or_on_buffer() -> None:
     with pytest.raises(
         ValueError,
         match=_exactly(
             "output_path must be provided unless on_buffer is set for streaming mode"
         ),
     ):
-        AudioRecorder(_TAP_ID, output_path)
+        AudioRecorder(_TAP_ID, None)
+
+
+def test_empty_path_cannot_silently_disable_the_file() -> None:
+    with pytest.raises(ValueError, match="output_path must not be empty"):
+        AudioRecorder(_TAP_ID, "")
+    with pytest.raises(ValueError, match="output_path must not be empty"):
+        AudioRecorder(_TAP_ID, "", _ignore)
 
 
 def test_output_path_is_kept_as_a_path() -> None:
@@ -432,7 +438,6 @@ def test_output_path_is_kept_as_a_path() -> None:
         "/music/take.wav"
     )
     assert AudioRecorder(_TAP_ID, None, _ignore).output_path is None
-    assert AudioRecorder(_TAP_ID, "", _ignore).output_path is None
 
 
 @pytest.mark.parametrize("value", [0, -1])
@@ -2492,15 +2497,11 @@ def test_stop_is_refused_while_another_thread_is_stopping(
 
     with pytest.raises(RuntimeError) as second_stop:
         recorder.stop()
-    # Note: needs_cleanup is already true while the other stop() is running,
-    # so start() reports pending cleanup instead of a stop in progress.
     with pytest.raises(RuntimeError) as start:
         recorder.start()
 
     assert str(second_stop.value) == "Recorder is already starting or stopping"
-    assert str(start.value) == (
-        "Recorder has pending cleanup; call stop() before restarting"
-    )
+    assert str(start.value) == "Recorder is already starting or stopping"
     release.set()
     stopping.join(timeout=5)
     assert recorder.needs_cleanup is False
@@ -2552,16 +2553,13 @@ def test_start_is_refused_while_another_thread_is_opening_the_capture(
     starting.start()
     assert entered.wait(timeout=5)
 
-    # Note: needs_cleanup is already true this early in the other start(),
-    # so a second start() reports pending cleanup instead of a start in
-    # progress.
+    # The in-flight start still owns cleanup. An overlapping call should
+    # not tell the caller to stop it.
     assert recorder.needs_cleanup is True
     with pytest.raises(RuntimeError) as start:
         recorder.start()
 
-    assert str(start.value) == (
-        "Recorder has pending cleanup; call stop() before restarting"
-    )
+    assert str(start.value) == "Recorder is already starting or stopping"
     release.set()
     starting.join(timeout=5)
     assert recorder.is_recording is True

@@ -131,6 +131,30 @@ def test_exit_saves_two_recordings_left_running(tmp_path: Path) -> None:
     _assert_saved(result, tmp_path, ["recording-0.wav", "recording-1.wav"])
 
 
+@_needs_exit_threads
+def test_ctrl_c_during_exit_waits_for_stop(tmp_path: Path) -> None:
+    result = _run_child("multitrack", "interrupt", tmp_path, exit_threads=True)
+
+    assert result.returncode == 0, result.stderr
+    assert "KeyboardInterrupt" in result.stderr
+    _assert_saved(result, tmp_path, ["track-0.wav", "track-1.wav"], tracebacks=1)
+
+
+def test_ctrl_c_without_exit_threads_still_saves_other_recordings(
+    tmp_path: Path,
+) -> None:
+    result = _run_child("pair", "interrupt", tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "KeyboardInterrupt" in result.stderr
+    kept, saved = sorted(tmp_path.iterdir())
+    assert kept.suffix == ".partial"
+    assert saved.name == "recording-1.wav"
+    for path in (kept, saved):
+        with wave.open(str(path), "rb") as wav_file:
+            assert wav_file.getnframes() == _FRAME_COUNT
+
+
 @pytest.mark.parametrize("scenario", ["fail", "abandoned"])
 @pytest.mark.parametrize("exit_threads", [False, True])
 def test_exit_reports_a_stop_that_fails(
@@ -211,7 +235,7 @@ class _IdleRecorder:
         self.needs_cleanup = False
         self.stop_calls = 0
 
-    def stop(self) -> None:
+    def _stop_at_exit(self) -> None:
         self.stop_calls += 1
         self._lifecycle_state = "idle"
 

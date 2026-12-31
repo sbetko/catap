@@ -16,9 +16,9 @@
   output device, tap format) through `AudioObjectAddPropertyListener`,
   delivered on a catap dispatcher thread.
 - Record a single tap through a private aggregate device, or multiple taps
-  (plus an optional input device) through a shared aggregate as
-  sample-synchronized tracks. The IOProc receives one buffer per aggregate
-  input stream and enqueues each callback as an atomic group.
+  (plus an optional input device) through a shared aggregate. The IOProc
+  receives one buffer per input stream and enqueues each callback as an
+  atomic group.
 - Record packed, interleaved linear PCM through the bundled native IOProc.
 - Optionally set Core Audio's drift-compensation quality (`minimum` through
   `maximum`) for every tap in a capture aggregate, leaving Core Audio's
@@ -45,6 +45,50 @@ any property read can go undetected.
 Unsupported tap formats fail at startup. Core Audio reports an unsatisfiable
 description (such as a global non-mixdown tap) by returning tap ID 0, which
 `create_process_tap` turns into an error.
+
+## Recovering an unfinished WAV
+
+Use this after a process died **during recording**, once it has exited.
+Keep the original `.partial` file. A partial left by a normal `stop()` error
+usually already has a finished header. Try a copy with a `.wav` extension
+first.
+
+If the duration is wrong or the end is missing, use
+[FFmpeg](https://ffmpeg.org/ffmpeg-formats.html) to write a fresh header.
+Check the input codec first, replacing the example filename with yours.
+
+```sh
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels \
+  "meeting.wav.3f9a2c1b.partial"
+```
+
+For `pcm_s16le` input, run the command below. For `pcm_s24le` or
+`pcm_s32le`, substitute that codec after `-c:a` to keep the sample depth.
+Choose a fresh output path with enough space for a second copy.
+
+```sh
+ffmpeg -n -ignore_length 1 -i "meeting.wav.3f9a2c1b.partial" \
+  -map 0:a:0 -c:a pcm_s16le -rf64 auto "recovered.wav"
+```
+
+`-n` protects an existing output. FFmpeg reads past the unfinished length,
+can discard a trailing fraction of a frame and switches to RF64 for large
+files. It can warn about the placeholder length or a corrupt final packet.
+Check the recovered duration and listen near the end. Recovery cannot
+restore audio that never reached disk.
+
+## Multitrack timing
+
+All tracks share the aggregate device's sample clock. Within a continuous
+recording, `AudioBuffer.input_sample_time` gives a buffer's position on
+that clock when available. A clock reset may repeat earlier positions.
+Each track has its own worker, so callbacks can run at different times.
+
+The audio within those buffers can have different delays. In a local test
+on macOS 27.0.1 at 48 kHz, the same signal appeared about 48 frames (1 ms)
+later on the second app tap than on the first. The offset changed with
+drift-compensation quality and the choice of clock. Measure with a shared
+reference signal on your route before compensating for any delay.
 
 ## Unsupported
 

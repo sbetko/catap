@@ -250,7 +250,7 @@ def find_audio_device_by_uid(uid: str) -> AudioDevice | None:
 
 def find_audio_device_by_name(name: str) -> AudioDevice | None:
     """Find a device by exact or uniquely partial name match."""
-    if not name:
+    if not name or name.isspace():
         return None
 
     query = name.casefold()

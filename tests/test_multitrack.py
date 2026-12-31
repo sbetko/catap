@@ -65,7 +65,8 @@ def _start_test_workers(recorder: MultitrackAudioRecorder) -> None:
     output_paths = _anchor_output_paths(recorder.output_paths)
     recorder._core._start_workers(output_paths)
     recorder._core._is_recording = True
-    recorder._core._reached_recording = True
+    recorder._core._start_call = recorder._core._shield.current
+    recorder._core._start_call.accepted = True
     recorder._core._lifecycle_state = "recording"
 
 
@@ -131,6 +132,13 @@ def test_single_output_path_counts_as_one_track(tmp_path: Path) -> None:
 def test_empty_string_as_output_paths_is_no_paths() -> None:
     with pytest.raises(ValueError, match=r"Expected 1 output paths .* got 0$"):
         MultitrackAudioRecorder([11], "", on_track_buffer=lambda index, buffer: None)
+
+
+def test_empty_path_cannot_silently_disable_one_track() -> None:
+    with pytest.raises(ValueError, match=r"output_paths\[1\] must not be empty"):
+        MultitrackAudioRecorder(
+            [11, 12], ["mix.wav", ""], on_track_buffer=lambda *_: None
+        )
 
 
 def test_rejects_input_device_without_stream_count(tmp_path: Path) -> None:
@@ -617,7 +625,7 @@ def test_drain_rejects_unequal_frame_group() -> None:
     )
 
     with pytest.raises(RuntimeError, match="unequal frame counts"):
-        recorder._core._drain_native_recorder(
+        recorder._core._drain_native_group(
             cast(Any, native),
             threading.Event(),
         )
@@ -689,7 +697,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
     )
 
     try:
-        assert recorder._core._drain_native_recorder(
+        assert recorder._core._drain_native_group(
             cast(Any, first_group), threading.Event()
         )
         assert slow_callback_started.wait(timeout=1)
@@ -705,7 +713,7 @@ def test_worker_queue_admits_or_drops_whole_group() -> None:
             threading.Event().wait(0.001)
         fast.cancel_reserved_audio_slot()
 
-        assert recorder._core._drain_native_recorder(
+        assert recorder._core._drain_native_group(
             cast(Any, second_group), threading.Event()
         )
         assert recorder.capture_failed is True
@@ -1257,14 +1265,14 @@ def test_absolute_paths_record_from_a_deleted_working_directory(
 
 def test_start_interrupted_right_after_its_claim_returns_to_idle(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _InterruptingEvent:
-        def clear(self) -> None:
-            raise KeyboardInterrupt
+    def interrupt() -> None:
+        raise KeyboardInterrupt
 
     recorder = MultitrackAudioRecorder([11, 12], _paths(tmp_path, 2))
     recorder._core._capture_engine = cast(Any, _UntouchedEngine())
-    recorder._core._capture_failure_event = cast(Any, _InterruptingEvent())
+    monkeypatch.setattr(recorder._core._capture_failure_event, "for_start", interrupt)
 
     with pytest.raises(KeyboardInterrupt):
         recorder.start()
@@ -1556,6 +1564,49 @@ def test_commit_does_not_delete_a_backup_modified_in_place(
     recorder.stop()
     assert not recorder.needs_cleanup
     assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
+
+
+@pytest.mark.parametrize("has_audio", [True, False])
+def test_cli_broken_pipe_does_not_publish_an_unfinished_take(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    has_audio: bool,
+) -> None:
+    outputs = _paths(tmp_path, 2)
+    outputs[0].write_bytes(b"previous take")
+    original = _file_identity(outputs[0])
+    recorder, _ = _two_track_recorder(monkeypatch, outputs)
+
+    def fail() -> None:
+        if has_audio:
+            _give_each_track_one_frame(recorder)
+        raise BrokenPipeError("pipe closed")
+
+    result = cli._run_capture(
+        recorder, 0, on_started=fail, on_stopped=lambda: pytest.fail("unexpected save")
+    )
+    error = capsys.readouterr().err
+    assert result == 1
+    assert "pipe closed" in error
+    assert "Traceback" not in error
+    assert not recorder.is_recording
+    assert not recorder.needs_cleanup
+    assert recorder.capture_failed
+    assert _file_identity(outputs[0]) == original
+    assert not outputs[1].exists()
+    if has_audio:
+        kept = _partial_paths(outputs)
+        assert _kept_in(kept) in error
+        assert _saved_frames(kept) == [b"\x01\x00", b"\x02\x00"]
+    else:
+        assert list(tmp_path.iterdir()) == [outputs[0]]
+
+    recorder.start()
+    _give_each_track_one_frame(recorder)
+    recorder.stop()
+    assert _saved_frames(outputs) == [b"\x01\x00", b"\x02\x00"]
+    assert not recorder.capture_failed
 
 
 @pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])

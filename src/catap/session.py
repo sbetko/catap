@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Self
@@ -13,7 +14,7 @@ from catap._recording_support import (
     _caseless_key,
     _close_on_exit,
     _combine_errors,
-    _output_path_key,
+    _normalize_track_output_paths,
     _validate_max_pending_buffers,
     _validate_recording_target,
 )
@@ -24,7 +25,7 @@ from catap._session_backend import (
     _RecorderLike,
     _SessionBackend,
 )
-from catap._shield import _LifecycleShield
+from catap._shield import _Call, _LifecycleShield
 from catap.audio_buffer import AudioBuffer, AudioStreamFormat
 from catap.bindings._coreaudio import kAudioHardwareBadObjectError
 from catap.bindings.device import AudioDevice, AudioDeviceStream
@@ -50,6 +51,16 @@ class AudioProcessNotFoundError(LookupError):
 
 class AudioDeviceNotFoundError(LookupError):
     """Raised when a named audio device cannot be found."""
+
+
+class _AllDeviceApps(tuple[()]):
+    """An omitted filter must be distinct from an explicitly empty tuple."""
+
+    def __repr__(self) -> str:
+        return "<all apps>"
+
+
+_ALL_DEVICE_APPS = _AllDeviceApps()
 
 
 def _resolve_process(
@@ -117,6 +128,22 @@ def _resolve_device_stream(
         f"{stream_index}; available: "
         f"{[output_stream.stream_index for output_stream in output_streams]}"
     )
+
+
+def _verify_exclusions(
+    backend: _SessionBackend,
+    tap_id: int,
+    requested: TapDescription,
+) -> None:
+    # Core Audio can create a tap successfully while silently dropping
+    # process IDs that have expired. Check before the recorder sees audio.
+    if requested.is_exclusive and (expected := requested.processes):
+        live = backend.get_tap_description(tap_id)
+        if not live.is_exclusive or not set(expected).issubset(live.processes):
+            raise RuntimeError(
+                "Core Audio did not apply every exclusion. "
+                "Check the running apps and create a new recording session."
+            )
 
 
 def _recorder_requires_cleanup(
@@ -267,7 +294,10 @@ class RecordingSession:
         self._owns_tap = True
         self._tap_id: int | None = None
         self._recorder: _RecorderLike | None = None
-        self._shield = _LifecycleShield()
+        self._shield = _LifecycleShield("Session is already starting or stopping")
+        self._tap_changes = _LifecycleShield("The tap is already being updated")
+        self._tap_lock = threading.Lock()
+        self._tap_owner = object()
 
     @classmethod
     def from_process(
@@ -424,7 +454,7 @@ class RecordingSession:
         output_path: str | Path | None = None,
         *,
         stream: int | None = None,
-        include: str | Sequence[str | AudioProcess] = (),
+        include: str | Sequence[str | AudioProcess] = _ALL_DEVICE_APPS,
         exclude: str | Sequence[str | AudioProcess] = (),
         mute: bool | TapMuteBehavior = False,
         visible: bool = False,
@@ -442,7 +472,7 @@ class RecordingSession:
             output_path: Path to write a WAV file, or None for streaming mode
             stream: Output stream index on the device (default: first output
                 stream; ignored when ``device`` is already a stream)
-            include: App or apps to record on the device
+            include: One or more apps to record. Omit to select the device mix.
             exclude: App or apps to exclude on the device (mutually exclusive
                 with ``include``)
             mute: Mute behavior for the tapped audio
@@ -454,12 +484,14 @@ class RecordingSession:
         Raises:
             AudioDeviceNotFoundError: If a named device cannot be found
             AudioProcessNotFoundError: If a named app cannot be found
-            ValueError: If both ``include`` and ``exclude`` are given, or the
-                requested stream does not exist
+            ValueError: If ``include`` is empty, both filters are given, or
+                the requested stream does not exist
         """
         backend = _DEFAULT_SESSION_BACKEND
         device_stream = _resolve_device_stream(device, stream, backend)
         included_processes = _resolve_processes(include, backend)
+        if not included_processes and include is not _ALL_DEVICE_APPS:
+            raise ValueError("include must select at least one app")
         excluded_processes = _resolve_processes(exclude, backend)
         tap_description = backend.build_device_tap_description(
             device_stream,
@@ -499,15 +531,15 @@ class RecordingSession:
         """
         Create a session recording apps by bundle ID (macOS 26+).
 
-        Unlike process-object taps, bundle-ID taps do not require the target
-        apps to be running audio clients yet, and with ``restore`` enabled
-        the tap re-attaches to apps that exit and restart during the capture.
+        With the default ``restore=True``, apps can start or restart during
+        capture. With ``restore=False``, start the apps playing first. A tap
+        can keep delivering silence after the app exits.
 
         Args:
             bundle_ids: One or more bundle IDs to tap (for example,
                 ``"com.apple.Music"``)
             output_path: Path to write a WAV file, or None for streaming mode
-            restore: Let the tap re-attach to apps when they restart
+            restore: Follow apps that start or restart during capture
             mute: Mute behavior for the tapped audio
             mono: Mix the capture down to mono instead of stereo
             visible: Make the tap visible to other audio clients
@@ -582,7 +614,8 @@ class RecordingSession:
     @property
     def is_recording(self) -> bool:
         """True while audio capture is active."""
-        return self._recorder is not None and self._recorder.is_recording
+        recorder = self._recorder
+        return recorder is not None and recorder.is_recording
 
     @property
     def needs_cleanup(self) -> bool:
@@ -592,18 +625,23 @@ class RecordingSession:
         cleanup succeeds, so a tap created with ``mute=True`` keeps its
         process muted until a retry completes.
         """
-        return not self.is_recording and (
-            (self._recorder is not None and self._recorder.needs_cleanup)
-            or self._tap_id is not None
+        recorder = self._recorder
+        if recorder is not None and recorder.is_recording:
+            return False
+        return self._tap_id is not None or (
+            recorder is not None and recorder.needs_cleanup
         )
 
     @property
     def capture_failed(self) -> bool:
         """True once a live or background capture failure was detected."""
-        return self._recorder is not None and self._recorder.capture_failed
+        recorder = self._recorder
+        return recorder is not None and recorder.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
         """Wait for a passive failure signal from the active recorder.
+
+        Return False on timeout or clean end of this capture.
 
         The wait never stops the session. The owning thread must still call
         :meth:`stop` or :meth:`close` to release Core Audio objects and report
@@ -625,9 +663,8 @@ class RecordingSession:
     @property
     def frames_recorded(self) -> int:
         """Frames accepted by the WAV writer, or by the callback worker if streaming."""
-        if self._recorder is None:
-            return 0
-        return self._recorder.frames_recorded
+        recorder = self._recorder
+        return recorder.frames_recorded if recorder is not None else 0
 
     @property
     def captured_only_silence(self) -> bool:
@@ -637,23 +674,20 @@ class RecordingSession:
         granted System Audio Recording permission to the app hosting this
         process, so Core Audio delivered zeroed buffers.
         """
-        if self._recorder is None:
-            return True
-        return self._recorder.captured_only_silence
+        recorder = self._recorder
+        return recorder.captured_only_silence if recorder is not None else True
 
     @property
     def duration_seconds(self) -> float:
         """Recorded duration in seconds."""
-        if self._recorder is None:
-            return 0.0
-        return self._recorder.duration_seconds
+        recorder = self._recorder
+        return recorder.duration_seconds if recorder is not None else 0.0
 
     @property
     def stream_format(self) -> AudioStreamFormat | None:
         """Native callback stream format, once known."""
-        if self._recorder is None:
-            return None
-        return self._recorder.stream_format
+        recorder = self._recorder
+        return recorder.stream_format if recorder is not None else None
 
     @property
     def max_pending_buffers(self) -> int:
@@ -666,13 +700,9 @@ class RecordingSession:
 
         Raises:
             OSError: If the tap or recorder cannot be started
-            RuntimeError: If already recording
+            RuntimeError: If already recording or an exclusion is missing
         """
-        self._shield.run(self._start, undo=self._undo_start)
-
-    def _undo_start(self) -> None:
-        """Stop and clean up after an interrupted start(), discarding output."""
-        self._shutdown("stop", discard=True)
+        self._shield.run(self._start, undo=self._stop)
 
     def _start(self) -> None:
         if self.is_recording:
@@ -682,12 +712,17 @@ class RecordingSession:
                 "Session has pending tap cleanup; call close() before restarting"
             )
 
+        requested = self.tap_description
         try:
             if self._existing_tap_id is not None:
                 tap_id = self._existing_tap_id
             else:
-                tap_id = self._backend.create_process_tap(self.tap_description)
+                tap_id = self._backend.create_process_tap(requested)
+            # Core Audio can reuse an ID. Publish a fresh identity first.
+            self._tap_owner = object()
             self._tap_id = tap_id
+            if self._owns_tap:
+                _verify_exclusions(self._backend, tap_id, requested)
             recorder = self._backend.create_recorder(
                 tap_id,
                 self.output_path,
@@ -696,7 +731,7 @@ class RecordingSession:
                 drift_compensation_quality=self.drift_compensation_quality,
             )
             self._recorder = recorder
-            recorder.start()
+            recorder._start_in_session(self._shield)
         except BaseException as exc:
             if not _recorder_requires_cleanup(self._recorder):
                 cleanup_error = self._destroy_tap()
@@ -708,6 +743,10 @@ class RecordingSession:
                     )
                 self._recorder = None
             raise
+
+    def _mark_incomplete(self) -> None:
+        """The CLI failed before it could complete this take."""
+        self._shield.current.incomplete = True
 
     def stop(self) -> None:
         """
@@ -733,19 +772,16 @@ class RecordingSession:
 
         This method is idempotent.
         """
-        self._shield.run(lambda: self._shutdown("close"))
+        self._shield.run(self._shutdown)
 
-    def _shutdown(self, action: str, *, discard: bool = False) -> None:
+    def _shutdown(self, action: str = "close") -> None:
         recorder = self._recorder
         errors: list[BaseException] = []
 
         if _recorder_requires_cleanup(recorder):
             assert recorder is not None
             try:
-                if discard:
-                    recorder._undo_start()
-                else:
-                    recorder.stop()
+                recorder.stop()
             except BaseException as exc:
                 errors.append(exc)
             if _recorder_requires_cleanup(recorder) and not errors:
@@ -772,34 +808,50 @@ class RecordingSession:
         Raises:
             ValueError: If duration is not finite and positive
         """
-        if not math.isfinite(duration):
-            raise ValueError("duration must be finite")
-        if duration <= 0:
-            raise ValueError("duration must be greater than 0")
-
-        self.start()
-        try:
-            self.wait_for_capture_failure(duration)
-        except BaseException as exc:
-            try:
-                self.close()
-            except BaseException as cleanup_exc:
-                _add_secondary_failure(
-                    exc,
-                    "Cleanup failure while recording for a fixed duration",
-                    cleanup_exc,
-                )
-            raise
-        else:
-            self.close()
-
+        _record_for(self, duration)
         return self
 
-    def _require_live_tap(self) -> int:
-        """Return the live tap's ID or explain why there is none."""
-        if self._tap_id is None:
-            raise RuntimeError("Session has no live tap to modify; call start() first")
-        return self._tap_id
+    def _change_tap(
+        self,
+        owner: object,
+        update: Callable[[TapDescription], tuple[AudioProcess, ...] | None],
+    ) -> None:
+        """Apply an edit to the same live tap, even if an ID gets reused."""
+
+        def live_tap() -> int:
+            if self._tap_id is None:
+                raise RuntimeError(
+                    "Session has no live tap to modify; call start() first"
+                )
+            if owner is not self._tap_owner:
+                raise RuntimeError("Session changed during tap update")
+            return self._tap_id
+
+        def apply() -> None:
+            with self._tap_lock:
+                description = self._backend.get_tap_description(live_tap())
+            # Allow teardown while looking up processes.
+            sources = update(description)
+            with self._tap_lock:
+                tap_id = live_tap()
+                live = description
+                if self._owns_tap and sources is None:
+                    # A mute change must not save Core Audio's transient
+                    # process or bundle list as the next take's selection.
+                    requested = self.tap_description
+                    description.is_exclusive = requested.is_exclusive
+                    description.processes = requested.processes
+                    if description.bundle_ids or requested.bundle_ids:
+                        description.bundle_ids = requested.bundle_ids
+                    live = self._backend.get_tap_description(tap_id)
+                    live.mute_behavior = description.mute_behavior
+                self._backend.set_tap_description(tap_id, live)
+                self.tap_description = description
+                if sources is not None:
+                    self.source_processes = sources
+                    self.source_process = sources[0] if sources else None
+
+        self._tap_changes.run(apply)
 
     def set_processes(self, processes: str | Sequence[str | AudioProcess]) -> None:
         """Retarget the live tap at a different set of processes.
@@ -808,67 +860,68 @@ class RecordingSession:
         continues seamlessly with the new process set. Accepts a single app
         name or a sequence. This operation is limited to inclusive process-list
         taps: on an exclusive tap the process list means exclusions, while
-        bundle-ID taps use a separate target list. Requires System Audio
-        Recording permission.
+        bundle-ID taps use a separate target list. For an existing tap
+        opened via ``from_tap``, the live description determines which edits
+        are allowed. Requires System Audio Recording permission.
 
         Raises:
-            RuntimeError: If the session has no live tap
-            ValueError: If the live tap is exclusive or targets bundle IDs
+            RuntimeError: If the tap is unavailable, busy or changed during the update
+            ValueError: If the session uses an exclusion list or bundle IDs
             AudioProcessNotFoundError: If a named app cannot be found
             PermissionError: If Core Audio refuses the modification
         """
-        tap_id = self._require_live_tap()
-        description = self._backend.get_tap_description(tap_id)
-        if description.bundle_ids:
-            raise ValueError(
-                "set_processes() cannot retarget a bundle-ID tap; create a "
-                "new bundle-ID session instead"
-            )
-        if description.is_exclusive:
-            raise ValueError(
-                "set_processes() only supports inclusive taps; this tap's "
-                "process list represents exclusions"
-            )
 
-        resolved = _resolve_processes(processes, self._backend)
-        description.processes = [process.audio_object_id for process in resolved]
-        self._backend.set_tap_description(tap_id, description)
-        self.tap_description = description
-        self.source_processes = tuple(resolved)
-        self.source_process = resolved[0] if resolved else None
+        # Read user-supplied sequences on the calling thread.
+        owner = self._tap_owner
+        targets = tuple(_as_sequence(processes))
+
+        def retarget(description: TapDescription) -> tuple[AudioProcess, ...]:
+            requested = self.tap_description if self._owns_tap else description
+            if requested.bundle_ids:
+                raise ValueError(
+                    "set_processes() cannot retarget a bundle-ID tap; create a "
+                    "new bundle-ID session instead"
+                )
+            if requested.is_exclusive or description.is_exclusive:
+                raise ValueError(
+                    "set_processes() only supports inclusive taps; this tap's "
+                    "process list represents exclusions"
+                )
+
+            resolved = _resolve_processes(targets, self._backend)
+            # Core Audio can add bundle IDs even to a process-list tap.
+            # Leaving them in place would keep the previous apps selected.
+            if description.bundle_ids:
+                description.bundle_ids = []
+            description.processes = [process.audio_object_id for process in resolved]
+            return tuple(resolved)
+
+        self._change_tap(owner, retarget)
 
     def set_mute_behavior(self, mute: bool | TapMuteBehavior) -> None:
         """Change the live tap's mute behavior mid-capture.
 
         Raises:
-            RuntimeError: If the session has no live tap
+            RuntimeError: If the tap is unavailable, busy or changed during the update
             PermissionError: If Core Audio refuses the modification
         """
-        tap_id = self._require_live_tap()
-        description = self._backend.get_tap_description(tap_id)
-        description.mute_behavior = _normalize_mute_behavior(mute)
-        self._backend.set_tap_description(tap_id, description)
-        self.tap_description = description
+
+        def change(description: TapDescription) -> None:
+            description.mute_behavior = _normalize_mute_behavior(mute)
+
+        self._change_tap(self._tap_owner, change)
 
     def _destroy_tap(self) -> OSError | None:
         """Destroy the active tap, if any, and return any cleanup error."""
-        if self._tap_id is None:
-            return None
-
-        tap_id = self._tap_id
-
-        if not self._owns_tap:
+        with self._tap_lock:
+            if self._tap_id is not None and self._owns_tap:
+                try:
+                    self._backend.destroy_process_tap(self._tap_id)
+                except OSError as exc:
+                    if getattr(exc, "status", None) != kAudioHardwareBadObjectError:
+                        return exc
             self._tap_id = None
             return None
-
-        try:
-            self._backend.destroy_process_tap(tap_id)
-        except OSError as exc:
-            if getattr(exc, "status", None) != kAudioHardwareBadObjectError:
-                return exc
-
-        self._tap_id = None
-        return None
 
     def __enter__(self) -> Self:
         """Start recording when entering a context manager."""
@@ -896,46 +949,6 @@ def _sanitize_track_filename(name: str) -> str:
     return cleaned or "track"
 
 
-def _normalize_track_output_paths(
-    output_paths: Sequence[str | Path | None],
-    *,
-    on_track_buffer: Callable[[int, AudioBuffer], None] | None,
-) -> list[Path | None]:
-    """Normalize multitrack output paths and reject unsafe aliases."""
-    normalized: list[Path | None] = []
-    keyed_paths: dict[str, tuple[int, Path]] = {}
-    missing: list[int] = []
-
-    for index, raw_path in enumerate(output_paths):
-        if raw_path is None:
-            normalized.append(None)
-            missing.append(index)
-            continue
-        if isinstance(raw_path, str) and not raw_path:
-            raise ValueError(f"output_paths[{index}] must not be empty")
-
-        path = Path(raw_path)
-        key = _output_path_key(path)
-        prior = keyed_paths.get(key)
-        if prior is not None:
-            prior_index, prior_path = prior
-            raise ValueError(
-                f"output_paths[{prior_index}] ({prior_path}) and "
-                f"output_paths[{index}] ({path}) refer to the same "
-                "output file"
-            )
-        keyed_paths[key] = (index, path)
-        normalized.append(path)
-
-    if missing and on_track_buffer is None:
-        raise ValueError(
-            "Every track needs an output path unless on_track_buffer is set; "
-            f"track(s) {missing} have neither"
-        )
-
-    return normalized
-
-
 def _derive_track_paths(
     output_dir: str | Path,
     labels: Sequence[str],
@@ -960,13 +973,11 @@ def _derive_track_paths(
 
 
 class MultitrackRecordingSession:
-    """Record several sources as sample-synchronized tracks.
+    """Record separate tracks on one aggregate device clock.
 
-    One tap is created per source and every tap is captured through a
-    single aggregate device, so all tracks share one clock. Optionally a
-    hardware input device (microphone) records alongside the taps as extra
-    tracks. Track order is the aggregate's stream order: input-device
-    tracks first, then taps.
+    Each source has its own tap. Optional input-device tracks come first,
+    followed by the taps in aggregate stream order. Sources can have
+    different delays even when their sample times match.
 
     If any track fails (a dropped buffer group, a vanished tap, or a format
     change), no track is saved. Each track's recorded audio is kept in a
@@ -998,27 +1009,16 @@ class MultitrackRecordingSession:
             raise ValueError("At least one tap description is required")
         if track_labels is not None:
             track_labels = _as_sequence(track_labels)
-        if isinstance(output_paths, Path):
-            output_paths = [output_paths]
-        else:
-            output_paths = _as_sequence(output_paths)
-
         expected_tracks = input_stream_count + len(tap_descriptions)
-        if len(output_paths) != expected_tracks:
-            raise ValueError(
-                f"Expected {expected_tracks} output paths (input streams "
-                f"first, then taps), got {len(output_paths)}"
-            )
+        self.output_paths = _normalize_track_output_paths(
+            output_paths, expected_tracks, on_track_buffer
+        )
         if track_labels is not None and len(track_labels) != expected_tracks:
             raise ValueError(
                 f"Expected {expected_tracks} track labels, got {len(track_labels)}"
             )
 
         self.tap_descriptions = list(tap_descriptions)
-        self.output_paths = _normalize_track_output_paths(
-            output_paths,
-            on_track_buffer=on_track_buffer,
-        )
         self.track_labels: tuple[str, ...] = (
             tuple(track_labels)
             if track_labels is not None
@@ -1035,7 +1035,7 @@ class MultitrackRecordingSession:
 
         self._tap_ids: list[int] = []
         self._recorder: _MultitrackRecorderLike | None = None
-        self._shield = _LifecycleShield()
+        self._shield = _LifecycleShield("Session is already starting or stopping")
         self.source_processes: tuple[AudioProcess, ...] = ()
         self.input_device: AudioDevice | None = None
 
@@ -1123,6 +1123,8 @@ class MultitrackRecordingSession:
         if output_paths is not None:
             resolved_paths: str | Path | Sequence[str | Path | None] = output_paths
         elif output_dir is not None:
+            if output_dir == "":
+                raise ValueError("output_dir must not be empty")
             output_directory = Path(output_dir)
             resolved_paths = _derive_track_paths(output_directory, labels)
         elif on_track_buffer is not None:
@@ -1169,23 +1171,28 @@ class MultitrackRecordingSession:
     @property
     def is_recording(self) -> bool:
         """True while audio capture is active."""
-        return self._recorder is not None and self._recorder.is_recording
+        recorder = self._recorder
+        return recorder is not None and recorder.is_recording
 
     @property
     def needs_cleanup(self) -> bool:
         """True when a failed stop or close still owns retryable resources."""
-        return not self.is_recording and (
-            (self._recorder is not None and self._recorder.needs_cleanup)
-            or bool(self._tap_ids)
-        )
+        recorder = self._recorder
+        if recorder is not None and recorder.is_recording:
+            return False
+        return bool(self._tap_ids) or (recorder is not None and recorder.needs_cleanup)
 
     @property
     def capture_failed(self) -> bool:
         """True once a live or background capture failure was detected."""
-        return self._recorder is not None and self._recorder.capture_failed
+        recorder = self._recorder
+        return recorder is not None and recorder.capture_failed
 
     def wait_for_capture_failure(self, timeout: float | None = None) -> bool:
-        """Wait for failure without stopping or cleaning up the session."""
+        """Wait for failure without stopping or cleaning up the session.
+
+        Return False on timeout or clean end of this capture.
+        """
         recorder = self._recorder
         if recorder is None:
             raise RuntimeError("Recording has not started")
@@ -1202,37 +1209,36 @@ class MultitrackRecordingSession:
     @property
     def frames_recorded(self) -> int:
         """Frames accepted by the first WAV writer, or first callback if streaming."""
-        if self._recorder is None:
-            return 0
-        return self._recorder.frames_recorded
+        recorder = self._recorder
+        return recorder.frames_recorded if recorder is not None else 0
 
     @property
     def duration_seconds(self) -> float:
         """Recorded duration in seconds."""
-        if self._recorder is None:
-            return 0.0
-        return self._recorder.duration_seconds
+        recorder = self._recorder
+        return recorder.duration_seconds if recorder is not None else 0.0
 
     @property
     def stream_formats(self) -> list[AudioStreamFormat]:
         """Per-track stream formats, once known."""
-        if self._recorder is None:
-            return []
-        return self._recorder.stream_formats
+        recorder = self._recorder
+        return recorder.stream_formats if recorder is not None else []
 
     @property
     def captured_only_silence(self) -> bool:
         """True while every track holds only zeros."""
-        if self._recorder is None:
-            return True
-        return self._recorder.captured_only_silence
+        recorder = self._recorder
+        return recorder.captured_only_silence if recorder is not None else True
 
     @property
     def track_captured_only_silence(self) -> tuple[bool, ...]:
         """Per-track silence flags, in track order."""
-        if self._recorder is None:
-            return tuple(True for _ in range(self.track_count))
-        return self._recorder.track_captured_only_silence
+        recorder = self._recorder
+        return (
+            recorder.track_captured_only_silence
+            if recorder is not None
+            else tuple(True for _ in range(self.track_count))
+        )
 
     @property
     def max_pending_buffers(self) -> int:
@@ -1244,13 +1250,10 @@ class MultitrackRecordingSession:
 
         Raises:
             OSError: If the taps or recorder cannot be started
-            RuntimeError: If already recording or cleanup is pending
+            RuntimeError: If already recording, cleanup is pending or an
+                exclusion is missing
         """
-        self._shield.run(self._start, undo=self._undo_start)
-
-    def _undo_start(self) -> None:
-        """Stop and clean up after an interrupted start(), discarding output."""
-        self._shutdown(discard=True)
+        self._shield.run(self._start, undo=self._stop)
 
     def _start(self) -> None:
         if self.is_recording:
@@ -1267,6 +1270,7 @@ class MultitrackRecordingSession:
             for tap_description in self.tap_descriptions:
                 tap_id = self._backend.create_process_tap(tap_description)
                 tap_ids.append(tap_id)
+                _verify_exclusions(self._backend, tap_id, tap_description)
             self._tap_ids = tap_ids
 
             recorder = self._backend.create_multitrack_recorder(
@@ -1279,7 +1283,7 @@ class MultitrackRecordingSession:
                 drift_compensation_quality=self.drift_compensation_quality,
             )
             self._recorder = recorder
-            recorder.start()
+            recorder._start_in_session(self._shield)
         except BaseException as exc:
             self._tap_ids = tap_ids
             if not _recorder_requires_cleanup(self._recorder):
@@ -1291,6 +1295,10 @@ class MultitrackRecordingSession:
                     )
                 self._recorder = None
             raise
+
+    def _mark_incomplete(self) -> None:
+        """The CLI failed before it could complete this take."""
+        self._shield.current.incomplete = True
 
     def stop(self) -> None:
         """Stop recording and destroy every tap.
@@ -1319,17 +1327,14 @@ class MultitrackRecordingSession:
         """Close the session and release any active resources. Idempotent."""
         self._shield.run(self._shutdown)
 
-    def _shutdown(self, *, discard: bool = False) -> None:
+    def _shutdown(self) -> None:
         recorder = self._recorder
         errors: list[BaseException] = []
 
         if _recorder_requires_cleanup(recorder):
             assert recorder is not None
             try:
-                if discard:
-                    recorder._undo_start()
-                else:
-                    recorder.stop()
+                recorder.stop()
             except BaseException as exc:
                 errors.append(exc)
             if _recorder_requires_cleanup(recorder) and not errors:
@@ -1361,27 +1366,7 @@ class MultitrackRecordingSession:
         Raises:
             ValueError: If duration is not finite and positive
         """
-        if not math.isfinite(duration):
-            raise ValueError("duration must be finite")
-        if duration <= 0:
-            raise ValueError("duration must be greater than 0")
-
-        self.start()
-        try:
-            self.wait_for_capture_failure(duration)
-        except BaseException as exc:
-            try:
-                self.close()
-            except BaseException as cleanup_exc:
-                _add_secondary_failure(
-                    exc,
-                    "Cleanup failure while recording for a fixed duration",
-                    cleanup_exc,
-                )
-            raise
-        else:
-            self.close()
-
+        _record_for(self, duration)
         return self
 
     def __enter__(self) -> MultitrackRecordingSession:
@@ -1398,6 +1383,62 @@ class MultitrackRecordingSession:
             self.close, exc, "Cleanup failure while exiting multitrack session"
         )
         return False
+
+
+def _record_for(
+    session: RecordingSession | MultitrackRecordingSession, duration: float
+) -> None:
+    """Wait on the recorder created by this call and close only that take."""
+    if not math.isfinite(duration):
+        raise ValueError("duration must be finite")
+    if duration <= 0:
+        raise ValueError("duration must be greater than 0")
+
+    recorder: _RecorderLike | _MultitrackRecorderLike | None = None
+    closer = _LifecycleShield()
+    cleanup = _Call()
+    closing = False
+
+    def start() -> None:
+        nonlocal recorder
+        session._start()
+        recorder = session._recorder
+
+    def close() -> None:
+        # Another thread can stop the session and start a new recording
+        # during the wait. Check identity inside the same guard as shutdown.
+        if session._recorder is recorder:
+            session._shutdown()
+
+    def finish() -> None:
+        nonlocal closing
+        closing = True
+        session._shield.finish(close, cleanup)
+
+    session._shield.run(start, undo=session._stop)
+    try:
+        assert recorder is not None
+        recorder.wait_for_capture_failure(duration)
+        closer.run(finish)
+    except BaseException as exc:
+        # Also cover an interrupt after the wait but before the cleanup
+        # helper starts. Never retry a stop that ran or is still running
+        # after a second Ctrl-C.
+        if closing or closer._abandoned is not None:
+            raise
+        try:
+            closer.run(finish)
+        except BaseException as cleanup_exc:
+            _add_secondary_failure(
+                exc,
+                "Cleanup failure while recording for a fixed duration",
+                cleanup_exc,
+            )
+        raise
+    finally:
+        # If two interrupts returned control to the main thread, its next
+        # call can wait for this timer's helper without claiming the session.
+        cleanup.interrupted = closer._abandoned is not None
 
 
 def record_process(
@@ -1491,7 +1532,7 @@ def record_device(
     output_path: str | Path | None = None,
     *,
     stream: int | None = None,
-    include: str | Sequence[str | AudioProcess] = (),
+    include: str | Sequence[str | AudioProcess] = _ALL_DEVICE_APPS,
     exclude: str | Sequence[str | AudioProcess] = (),
     mute: bool | TapMuteBehavior = False,
     visible: bool = False,
@@ -1531,7 +1572,7 @@ def record_multitrack(
     drift_compensation_quality: DriftCompensationQuality | None = None,
 ) -> MultitrackRecordingSession:
     """
-    Create a session recording each app as its own synchronized track.
+    Create a session recording apps on separate tracks with a shared clock.
 
     Optionally records an input device (microphone) alongside the apps.
     See ``MultitrackRecordingSession.from_processes`` for details.
