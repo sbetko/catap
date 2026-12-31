@@ -20,10 +20,11 @@ import os
 import stat
 import tempfile
 import threading
+import time
+from _thread import LockType, allocate_lock
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from queue import Empty, SimpleQueue
 from sys import is_finalizing
 from typing import Literal
 
@@ -56,7 +57,6 @@ from catap._recording_support import (
     _PublicationError,
     _translate_exception,
     _validate_distinct_output_paths,
-    _wait_interruptibly,
 )
 from catap._recording_worker import (
     _AudioWorker,
@@ -267,13 +267,27 @@ class _CapturePolicy:
     verify_aggregate_layout: bool
 
 
+def _wait_interruptibly(wake: LockType, timeout: float | None) -> None:
+    # A signal just before acquire() can remain pending until Python runs
+    # again. Check periodically on the main thread, keeping the same deadline.
+    interval = 0.25
+    if threading.current_thread() is threading.main_thread():
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while timeout is None or interval < timeout <= threading.TIMEOUT_MAX:
+            if wake.acquire(timeout=interval):
+                return
+            if deadline is not None:
+                timeout = max(0.0, deadline - time.monotonic())
+    wake.acquire(timeout=-1 if timeout is None else timeout)
+
+
 class _CaptureFailure:
     """Wake observers of just one capture, including on a clean stop."""
 
     def __init__(self) -> None:
         self.failed = False
         self._resolved = False
-        self._waiters: dict[SimpleQueue[None], None] = {}
+        self._waiters: set[LockType] = set()
 
     def for_start(self) -> _CaptureFailure:
         # A low-level caller can start waiting before the first start().
@@ -285,29 +299,33 @@ class _CaptureFailure:
         self.finish()
 
     def finish(self) -> None:
-        if not self._resolved:
-            self._resolved = True
-            for wake in self._waiters.copy():
-                wake.put(None)
-            self._waiters.clear()
+        self._resolved = True
+        # A timeout or another publisher can claim the same waiter.
+        # Only the thread that removes it may release its lock.
+        while self._waiters:
+            try:
+                wake = self._waiters.pop()
+            except KeyError:
+                break
+            wake.release()
 
     def wait(self, timeout: float | None) -> bool:
         if self._resolved or (timeout is not None and timeout <= 0):
             return self.failed
-        # An interrupt in Event.wait() can leave its lock held and block
-        # every worker trying to signal failure. Each waiter gets a private
-        # queue instead. Register before rechecking so the publisher either
-        # copies this entry or the waiter sees the resolved flag.
-        wake: SimpleQueue[None] = SimpleQueue()
+        # On CPython 3.11 and 3.12, SimpleQueue.get() can wait forever
+        # if its deadline expires between lock attempts. Give each caller
+        # a private lock. A publisher only releases it, so an interrupted
+        # waiter cannot block shutdown.
+        wake = allocate_lock()
+        wake.acquire()
         try:
-            self._waiters[wake] = None
+            # Register before rechecking so a concurrent finish either
+            # wakes us or leaves the result visible here.
+            self._waiters.add(wake)
             if not self._resolved:
                 _wait_interruptibly(wake, timeout)
-        except Empty:
-            # A failure can be visible before its notification arrives.
-            pass
         finally:
-            self._waiters.pop(wake, None)
+            self._waiters.discard(wake)
         return self.failed
 
 

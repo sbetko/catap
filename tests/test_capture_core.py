@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import subprocess
+import sys
 import threading
 import time
 import wave
+from _thread import LockType
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
-from queue import SimpleQueue
 from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
@@ -332,12 +334,13 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
     resume = threading.Event()
     result: list[bool] = []
 
-    class Delayed(SimpleQueue[None]):
-        def get(self, block: bool = True, timeout: float | None = None) -> None:
-            waiting.set()
-            super().get(block, timeout)
-            notified.set()
-            assert resume.wait(5)
+    wait = core_module._wait_interruptibly
+
+    def delayed(wake: LockType, timeout: float | None) -> None:
+        waiting.set()
+        wait(wake, timeout)
+        notified.set()
+        assert resume.wait(5)
 
     def read() -> None:
         result.append(rig.core.wait_for_capture_failure())
@@ -345,7 +348,7 @@ def test_delayed_waiter_cannot_read_the_next_capture_failure(
     task = threading.Thread(target=read, daemon=True)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(core_module, "SimpleQueue", Delayed)
+            patch.setattr(core_module, "_wait_interruptibly", delayed)
             task.start()
             assert waiting.wait(5)
 
@@ -382,17 +385,18 @@ def test_failure_wait_rechecks_for_a_pending_interrupt(
     core = build().core
     waits = 0
 
-    class Wake(SimpleQueue[None]):
-        def get(self, block: bool = True, timeout: float | None = None) -> None:
+    class Wake:
+        def acquire(self, timeout: float = -1) -> bool:
             nonlocal waits
-            assert timeout is not None
+            if timeout == -1:
+                return True  # Initial acquisition before registration.
             assert 0 < timeout <= 0.25
             waits += 1
             if waits > 1:
                 raise KeyboardInterrupt
-            super().get(block=False)  # Simulate an empty first interval.
+            return False
 
-    monkeypatch.setattr(core_module, "SimpleQueue", Wake)
+    monkeypatch.setattr(core_module, "allocate_lock", Wake)
     with pytest.raises(KeyboardInterrupt):
         core.wait_for_capture_failure(timeout)
     assert waits == 2
@@ -406,17 +410,70 @@ def test_interrupt_checks_keep_the_original_timeout(
     times = iter([10.0, 10.375])
     waits: list[float | None] = []
 
-    class Wake(SimpleQueue[None]):
-        def get(self, block: bool = True, timeout: float | None = None) -> None:
+    class Wake:
+        def acquire(self, timeout: float = -1) -> bool:
+            if timeout == -1:
+                return True
             waits.append(timeout)
-            super().get(block=False)
+            return False
 
-    monkeypatch.setattr(core_module, "SimpleQueue", Wake)
-    monkeypatch.setattr(
-        "catap._recording_support.time", SimpleNamespace(monotonic=times.__next__)
-    )
+    monkeypatch.setattr(core_module, "allocate_lock", Wake)
+    monkeypatch.setattr(core_module, "time", SimpleNamespace(monotonic=times.__next__))
     assert not core.wait_for_capture_failure(0.5)
     assert waits == [0.25, 0.125]
+
+
+def test_capture_failure_wakes_every_waiter() -> None:
+    failure = core_module._CaptureFailure()
+    results: list[bool] = []
+
+    def read() -> None:
+        results.append(failure.wait(None))
+
+    readers = [threading.Thread(target=read, daemon=True) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        _wait_until(lambda: len(failure._waiters) == len(readers))
+    finally:
+        failure.set()
+    for reader in readers:
+        reader.join(5)
+    assert results == [True] * len(readers)
+    assert not failure._waiters
+
+
+def test_failure_wait_expires_when_a_signal_handler_runs_past_the_deadline() -> None:
+    # CPython 3.11 and 3.12 can retry a timed queue read with a negative
+    # timeout. Keep the alarm and a possible indefinite wait in a child.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import signal
+import time
+
+from catap._capture_core import _CaptureFailure
+
+handled = False
+
+def slow_handler(signum, frame):
+    global handled
+    time.sleep(0.1)
+    handled = True
+
+failure = _CaptureFailure()
+signal.signal(signal.SIGALRM, slow_handler)
+signal.setitimer(signal.ITIMER_REAL, 0.02)
+assert not failure.wait(0.05)
+assert handled
+assert not failure._waiters
+""",
+        ],
+        check=True,
+        timeout=10,
+    )
 
 
 def test_failure_poll_skips_registration_and_timeouts_unregister(
@@ -426,7 +483,7 @@ def test_failure_poll_skips_registration_and_timeouts_unregister(
     assert not rig.core.wait_for_capture_failure(0)
     rig.core.start()
     with monkeypatch.context() as patch:
-        patch.setattr(core_module, "SimpleQueue", _raise(AssertionError()))
+        patch.setattr(core_module, "allocate_lock", _raise(AssertionError()))
         assert not rig.core.wait_for_capture_failure(0)
     for _ in range(20):
         assert not rig.core.wait_for_capture_failure(0.00001)

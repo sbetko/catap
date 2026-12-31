@@ -1150,6 +1150,9 @@ def test_watch_rechecks_for_a_pending_interrupt(
 
     class StopQueue(SimpleQueue[None]):
         def get(self, block: bool = True, timeout: float | None = None) -> None:
+            if timeout == 0:
+                super().get(block=False)
+                return
             assert timeout is not None
             assert 0 < timeout <= 0.25
             if self.empty():

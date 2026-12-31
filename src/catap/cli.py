@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from typing import Protocol
 
 from catap import (
@@ -36,7 +36,6 @@ from catap import (
 from catap._recording_support import (
     _BackupCleanupError,
     _PublicationError,
-    _wait_interruptibly,
 )
 from catap.session import (
     build_bundle_tap_description,
@@ -632,7 +631,16 @@ def _watch(
             return 1
 
         _print_line("Watching for Core Audio changes... (Ctrl-C to stop)")
-        _wait_interruptibly(stop)
+        # Check for Ctrl-C during setup without a timed first get()
+        # (see _CaptureFailure.wait). Then give Python a chance to run a
+        # handler even if the signal arrived just before get() blocked.
+        timeout = 0.0
+        while True:
+            try:
+                stop.get(timeout=timeout)
+                break
+            except Empty:
+                timeout = 0.25
         _print_line("\nStopping watch...")
         return 0
     finally:
