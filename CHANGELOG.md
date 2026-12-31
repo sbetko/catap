@@ -43,6 +43,9 @@ All notable changes to this project will be documented in this file.
   Previously, a hidden `.tmp` file could appear empty after a crash.
   If the process dies before the WAV header is complete, some readers
   stop near 4 GiB. [Recover the complete frames with FFmpeg](docs/core-audio-notes.md#recovering-an-unfinished-wav).
+- When closing a large WAV, catap writes the 64-bit sizes before changing
+  the file signature to RF64. If the size write fails, readers can still
+  open the partial file as an unfinished WAV.
 - If a multitrack save fails, `catap` now checks file identities before
   restoring earlier recordings or deleting backups. It leaves uncertain
   paths alone and reports them separately. Saving to a vacant path requires

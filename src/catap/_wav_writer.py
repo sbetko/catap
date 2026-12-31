@@ -112,7 +112,6 @@ class _WavWriter:
                 self._patch(file, _RIFF_SIZE_OFFSET, struct.pack("<I", riff_size))
                 self._patch(file, _DATA_SIZE_OFFSET, struct.pack("<I", data_size))
             else:
-                self._patch(file, 0, b"RF64" + struct.pack("<I", _U32_MAX))
                 self._patch(
                     file,
                     _JUNK_OFFSET,
@@ -126,7 +125,10 @@ class _WavWriter:
                         0,
                     ),
                 )
-                self._patch(file, _DATA_SIZE_OFFSET, struct.pack("<I", _U32_MAX))
+                # The 32-bit sizes already hold the RF64 sentinel. Keep RIFF
+                # until ds64 is complete so a failed size write still leaves
+                # a chunk that readers can skip in an unfinished WAV.
+                self._patch(file, 0, b"RF64")
             if pad:
                 self._patch(file, _HEADER.size + data_size, b"\x00")
         finally:

@@ -48,10 +48,11 @@ description (such as a global non-mixdown tap) by returning tap ID 0, which
 
 ## Recovering an unfinished WAV
 
-Use this after a process died **during recording**, once it has exited.
-Keep the original `.partial` file. A partial left by a normal `stop()` error
-usually already has a finished header. Try a copy with a `.wav` extension
-first.
+Wait for cleanup to finish or the recording process to exit. Keep the
+original `.partial` file and try opening a copy with a `.wav` extension.
+Most `stop()` errors leave a complete header. If the process died during
+recording or `stop()` couldn't finish the header, the length may be wrong.
+A damaged file signature can prevent even FFmpeg from opening the file.
 
 If the duration is wrong or the end is missing, use
 [FFmpeg](https://ffmpeg.org/ffmpeg-formats.html) to write a fresh header.

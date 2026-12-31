@@ -302,6 +302,32 @@ def test_full_disk_leaves_every_whole_frame_readable(
     assert data_header == b"data" + struct.pack("<I", 3 * whole_frames)
 
 
+@pytest.mark.parametrize("accepted", [0, 19])
+def test_failed_ds64_patch_leaves_an_unfinished_riff(
+    monkeypatch: pytest.MonkeyPatch, accepted: int
+) -> None:
+    file = _PayloadCountingFile()
+    writer = _WavWriter(
+        cast(BinaryIO, file), nchannels=2, sampwidth=2, framerate=48_000
+    )
+    _write_payload(writer, 1 << 32)
+    write = file.write
+
+    def fail_in_ds64(data: bytes | memoryview) -> int:
+        if file.tell() == 12 + accepted:
+            raise OSError(errno.ENOSPC, "full disk")
+        return write(data[:accepted] if file.tell() == 12 else data)
+
+    monkeypatch.setattr(file, "write", fail_in_ds64)
+    with pytest.raises(OSError, match="full disk"):
+        writer.close()
+
+    # A RIFF reader can skip the incomplete size chunk and read PCM.
+    frame = b"\x01\x00\x02\x00"
+    with wave.open(io.BytesIO(file.read_kept(0, _HEADER_SIZE) + frame)) as wav:
+        assert wav.readframes(1) == frame
+
+
 def test_recording_past_4_gib_is_written_as_rf64() -> None:
     # 6 h 12 m 50 s of 48 kHz stereo 16-bit audio, just past the WAV limit.
     data_size = 192_000 * (6 * 3600 + 12 * 60 + 50)
