@@ -64,7 +64,7 @@ jobs:
             3.15
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Lint
         run: uv run --group dev ruff check .
@@ -141,7 +141,7 @@ jobs:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install dependencies
         run: uv sync --group dev
